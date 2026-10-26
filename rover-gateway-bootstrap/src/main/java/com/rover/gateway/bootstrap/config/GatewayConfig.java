@@ -102,6 +102,20 @@ public class GatewayConfig {
                 GatewayDefaults.REQUEST_IDLE_TIMEOUT_SECONDS);
     }
 
+    public int getMaxWebSocketConnectionsOrDefault() {
+        return GatewayDefaults.positiveOrDefault(
+                gatewayProperties().getServer().getMaxWebSocketConnections(),
+                GatewayDefaults.defaultMaxWebSocketConnections());
+    }
+
+    public int getStreamIdleTimeoutSecondsOrDefault() {
+        return GatewayDefaults.positiveOrDefault(
+                gatewayProperties().getProxy().getStreamIdleTimeoutSeconds(),
+                GatewayDefaults.intPropertyOrDefault(
+                        GatewaySystemProperties.STREAM_IDLE_TIMEOUT_SECONDS,
+                        GatewayDefaults.STREAM_IDLE_TIMEOUT_SECONDS));
+    }
+
     /** 用户在 YAML 里填了正数，才写进 -D，给连接池、闸门、空闲超时和半截请求超时读。 */
     public void exportPositiveOverrides() {
         putIfPositive(GatewaySystemProperties.MAX_INFLIGHT, gatewayProperties().getServer().getMaxInflight());
@@ -118,8 +132,14 @@ public class GatewayConfig {
                 GatewaySystemProperties.REQUEST_IDLE_TIMEOUT_SECONDS,
                 gatewayProperties().getServer().getRequestIdleTimeoutSeconds());
         putIfPositive(
+                GatewaySystemProperties.MAX_WEBSOCKET_CONNECTIONS,
+                gatewayProperties().getServer().getMaxWebSocketConnections());
+        putIfPositive(
                 GatewaySystemProperties.OUTBOUND_IDLE_TIMEOUT_SECONDS,
                 gatewayProperties().getProxy().getIdleTimeoutSeconds());
+        putIfPositive(
+                GatewaySystemProperties.STREAM_IDLE_TIMEOUT_SECONDS,
+                gatewayProperties().getProxy().getStreamIdleTimeoutSeconds());
     }
 
     private static void putIfPositive(String key, int value) {
@@ -379,6 +399,8 @@ public class GatewayConfig {
         private int idleTimeoutSeconds;
         /** 请求没收齐时，客户端多久不送字节就关连接（秒）。0=默认 30 */
         private int requestIdleTimeoutSeconds;
+        /** 活跃 WebSocket 会话上限。0=默认 max(64, CPU×8) */
+        private int maxWebSocketConnections;
     }
 
     @Data
@@ -393,6 +415,8 @@ public class GatewayConfig {
         private int maxPendingAcquires;
         /** 出站池闲连接读空闲超时（秒）。0=默认 60 */
         private int idleTimeoutSeconds;
+        /** SSE/WS 无数据期间的超时（秒）。0=默认 60 */
+        private int streamIdleTimeoutSeconds;
     }
 
     @Data

@@ -71,6 +71,7 @@ final class NettyUpstreamClient {
     private final int maxConnectionsPerEventLoop;
     private final int maxPendingAcquires;
     private final int idleTimeoutSeconds;
+    private final int streamIdleTimeoutSeconds;
     private final AtomicLong requestTimeoutMillis;
     private final AtomicInteger inFlight = new AtomicInteger();
     private final ConcurrentHashMap<PoolKey, FixedChannelPool> pools = new ConcurrentHashMap<>();
@@ -89,6 +90,9 @@ final class NettyUpstreamClient {
         this.idleTimeoutSeconds = GatewayDefaults.intPropertyOrDefault(
                 GatewaySystemProperties.OUTBOUND_IDLE_TIMEOUT_SECONDS,
                 GatewayDefaults.OUTBOUND_IDLE_TIMEOUT_SECONDS);
+        this.streamIdleTimeoutSeconds = Integer.getInteger(
+                GatewaySystemProperties.STREAM_IDLE_TIMEOUT_SECONDS,
+                GatewayDefaults.STREAM_IDLE_TIMEOUT_SECONDS);
         log.info("Netty 出站连接池: maxConnectionsPerEventLoop={}, maxPendingAcquires={}, idleTimeoutSeconds={}",
                 maxConnectionsPerEventLoop, maxPendingAcquires, idleTimeoutSeconds);
     }
@@ -416,6 +420,7 @@ final class NettyUpstreamClient {
             return;
         }
         cancelTimeout(exchange);
+        removeStreamBackpressure(exchange);
         exchange.body.abort();
         HttpProxyClient.ProxyResult result;
         if (!writeClientError) {
@@ -438,6 +443,7 @@ final class NettyUpstreamClient {
             return;
         }
         cancelTimeout(exchange);
+        removeStreamBackpressure(exchange);
         clearStarted(exchange.clientCtx);
         release(exchange, !keepAlive);
         finish(exchange.result, HttpProxyClient.ProxyResult.upstream(
@@ -475,6 +481,10 @@ final class NettyUpstreamClient {
         ScheduledFuture<?> timeout = exchange.timeout;
         if (timeout != null) {
             timeout.cancel(false);
+        }
+        ScheduledFuture<?> streamIdleTimeout = exchange.streamIdleTimeout;
+        if (streamIdleTimeout != null) {
+            streamIdleTimeout.cancel(false);
         }
     }
 
@@ -570,6 +580,10 @@ final class NettyUpstreamClient {
 
     /** 透传上游响应头，并标记客户端响应已经开始。 */
     static void writeResponseHeaders(ChannelHandlerContext ctx, HttpResponse upstream) {
+        writeResponseHeaders(ctx, upstream, false);
+    }
+
+    static void writeResponseHeaders(ChannelHandlerContext ctx, HttpResponse upstream, boolean flush) {
         DefaultHttpResponse response = new DefaultHttpResponse(HttpVersion.HTTP_1_1, upstream.status());
         for (Map.Entry<String, String> header : upstream.headers()) {
             if (!HopByHopHeaders.isHopByHop(header.getKey())) {
@@ -579,11 +593,13 @@ final class NettyUpstreamClient {
         String contentLength = upstream.headers().get(HttpHeaderNames.CONTENT_LENGTH);
         if (contentLength != null) {
             response.headers().set(HttpHeaderNames.CONTENT_LENGTH, contentLength);
+        } else if (flush && HttpUtil.isKeepAlive(response)) {
+            HttpUtil.setTransferEncodingChunked(response, true);
         }
         ctx.channel().attr(RESPONSE_STATUS).set(upstream.status().code());
         ctx.channel().attr(RESPONSE_STARTED).set(Boolean.TRUE);
         // 头先入队，等 body / LastHttpContent 再 flush，小包少一次 syscall。
-        writeOn(ctx, response, false);
+        writeOn(ctx, response, flush);
     }
 
     /** 始终切回客户端 Channel 所属 EventLoop 执行写操作。 */
@@ -657,21 +673,31 @@ final class NettyUpstreamClient {
                 if (msg instanceof HttpResponse response) {
                     exchange.statusCode = response.status().code();
                     exchange.keepAlive = HttpUtil.isKeepAlive(response);
-                    writeResponseHeaders(exchange.clientCtx, response);
+                    exchange.eventStream = isEventStream(response);
+                    if (exchange.eventStream) {
+                        cancelTimeout(exchange);
+                        touchStreamIdleTimeout(exchange);
+                        installStreamBackpressure(exchange);
+                    }
+                    writeResponseHeaders(exchange.clientCtx, response, exchange.eventStream);
                     return;
                 }
                 if (msg instanceof HttpContent content) {
                     int size = content.content().readableBytes();
-                    if (exchange.received + size > GatewayDefaults.MAX_RESPONSE_BODY_BYTES) {
+                    if (!exchange.eventStream
+                            && exchange.received + size > GatewayDefaults.MAX_RESPONSE_BODY_BYTES) {
                         fail(exchange, new HttpProxyClient.ResponseTooLargeException(
                                 GatewayDefaults.MAX_RESPONSE_BODY_BYTES));
                         return;
                     }
                     exchange.received += size;
+                    if (exchange.eventStream) {
+                        touchStreamIdleTimeout(exchange);
+                    }
                     boolean last = msg instanceof LastHttpContent;
                     if (size > 0) {
                         ByteBuf chunk = content.content().retain();
-                        writeOn(exchange.clientCtx, new DefaultHttpContent(chunk), last);
+                        writeOn(exchange.clientCtx, new DefaultHttpContent(chunk), last || exchange.eventStream);
                     }
                     if (last) {
                         writeOn(exchange.clientCtx, LastHttpContent.EMPTY_LAST_CONTENT, true);
@@ -704,6 +730,67 @@ final class NettyUpstreamClient {
         }
     }
 
+    private static boolean isEventStream(HttpResponse response) {
+        String contentType = response.headers().get(HttpHeaderNames.CONTENT_TYPE);
+        if (contentType == null) {
+            return false;
+        }
+        int semicolon = contentType.indexOf(';');
+        String mediaType = semicolon < 0 ? contentType : contentType.substring(0, semicolon);
+        return "text/event-stream".equalsIgnoreCase(mediaType.trim());
+    }
+
+    private void touchStreamIdleTimeout(Exchange exchange) {
+        if (streamIdleTimeoutSeconds <= 0 || exchange.done.get()) {
+            return;
+        }
+        ScheduledFuture<?> previous = exchange.streamIdleTimeout;
+        if (previous != null) {
+            previous.cancel(false);
+        }
+        exchange.streamIdleTimeout = exchange.upstream.eventLoop().schedule(
+                () -> fail(exchange, new TimeoutException("event stream idle timeout")),
+                streamIdleTimeoutSeconds,
+                TimeUnit.SECONDS);
+    }
+
+    private static void installStreamBackpressure(Exchange exchange) {
+        String name = "roverSseBackpressure";
+        exchange.clientCtx.channel().eventLoop().execute(() -> {
+            if (exchange.clientCtx.pipeline().get(name) == null) {
+                exchange.clientCtx.pipeline().addLast(name,
+                        new StreamBackpressureHandler(exchange.upstream));
+                exchange.upstream.eventLoop().execute(
+                        () -> exchange.upstream.config().setAutoRead(exchange.clientCtx.channel().isWritable()));
+            }
+        });
+    }
+
+    private static void removeStreamBackpressure(Exchange exchange) {
+        if (exchange.eventStream) {
+            String name = "roverSseBackpressure";
+            exchange.clientCtx.channel().eventLoop().execute(() -> {
+                if (exchange.clientCtx.pipeline().get(name) != null) {
+                    exchange.clientCtx.pipeline().remove(name);
+                }
+            });
+        }
+    }
+
+    private static final class StreamBackpressureHandler extends ChannelInboundHandlerAdapter {
+        private final Channel upstream;
+
+        private StreamBackpressureHandler(Channel upstream) {
+            this.upstream = upstream;
+        }
+
+        @Override
+        public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+            upstream.eventLoop().execute(() -> upstream.config().setAutoRead(ctx.channel().isWritable()));
+            ctx.fireChannelWritabilityChanged();
+        }
+    }
+
     private static final class Exchange {
         final ChannelHandlerContext clientCtx;
         final ChannelPool pool;
@@ -714,8 +801,10 @@ final class NettyUpstreamClient {
         final InboundBodyPipe body;
         final AtomicBoolean done = new AtomicBoolean();
         volatile ScheduledFuture<?> timeout;
+        volatile ScheduledFuture<?> streamIdleTimeout;
         volatile int statusCode = 502;
         volatile boolean keepAlive = true;
+        volatile boolean eventStream;
         int received;
 
         /** 保存一次客户端到上游转发所需的全部状态。 */

@@ -91,7 +91,7 @@ Screenshots use real local processes and simulated HTTP traffic.
 - Current version: `1.0.0-SNAPSHOT` single-node preview.
 - Nameserver is an in-memory soft-state registry; clients re-register after restart.
 - Group-aware discovery and weighted version routing are supported through `targets`; `group` is a routing filter, not a tenant security boundary.
-- Gateway does not proxy WebSocket/SSE or terminate client HTTPS. Discovery recovers through re-registration and query reconciliation; Nameserver HA and persistence-based recovery are not implemented.
+- Gateway proxies SSE and WebSocket (WebSocket upstreams use `ws://`) but does not terminate client HTTPS. Discovery recovers through re-registration and query reconciliation; Nameserver HA and persistence-based recovery are not implemented.
 - Defaults favor local or trusted-network startup. Across a trust boundary, restrict bind addresses and configure protocol/admin tokens plus outer TLS/ACL controls.
 - SDK artifacts are not published to Maven Central yet; build from source until the first public SDK release.
 

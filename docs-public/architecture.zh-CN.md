@@ -348,8 +348,10 @@ HTTP 请求
 服务发现不在请求热路径上：请求路由读取 Gateway 本地缓存，不会为每个请求同步查询 Nameserver。
 
 当前默认路径：入站头到了就开始转发，请求体走管道；上游响应按块回写（默认 Netty 出站）。空 GET 仍以一帧完整
-请求发往上游。JDK 出站路径会先收齐请求体再转发。默认请求体上限为 1 MiB，响应体硬上限为 16 MiB。面向普通
-HTTP/1.1 API，不提供 WebSocket、SSE。
+请求发往上游。JDK 出站路径会先收齐请求体再转发。默认请求体上限为 1 MiB，普通响应体硬上限为 16 MiB。SSE
+按 `text/event-stream` 识别，逐块 flush，不受普通响应体上限和整个响应总时长限制；无数据超过
+`proxy.streamIdleTimeoutSeconds` 后关闭。WebSocket 在同一监听端口完成 HTTP Upgrade，握手后使用专属非池化连接双向转发，
+默认每 Gateway 活跃会话上限为 `max(64, CPU×8)`；目前上游仅支持 `ws://`，客户端 HTTPS/WSS 需由外部 TLS 入口终止。
 
 入站 EventLoop 与出站 Channel 使用同一套 I/O：`server.ioTransport` 默认 `auto`。Linux 选 Epoll，macOS 上直接
 运行进程选 KQueue，原生库不可用时退 NIO。官方参考压测在 Docker Desktop 的 Linux 容器里跑，因此 `auto` 记为

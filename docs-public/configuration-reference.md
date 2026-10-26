@@ -120,6 +120,7 @@ model names are normalized and truncated, so tag cardinality stays bounded.
 | `rover.gateway.server.maxInflight` | `max(64, CPU×8)` | In-flight gate. Omit or `0` uses the default. Excess requests get 503 with `INFLIGHT_LIMIT` | Restart; or `-Drover.gateway.maxInflight`. A positive YAML value wins |
 | `rover.gateway.server.idleTimeoutSeconds` | `60` | Inbound Keep-Alive reader-idle timeout. Close only when the connection is idle and not handling a request. No 408. Omit or `0` uses the default | Restart; or `-Drover.gateway.server.idleTimeoutSeconds` |
 | `rover.gateway.server.requestIdleTimeoutSeconds` | `30` | While a request is still arriving, close the connection if the client sends no more bytes for this long (also tears down upstream). Each chunk resets the timer. After the body is complete, `proxy.requestTimeoutMillis` applies. Omit or `0` uses the default | Restart; or `-Drover.gateway.server.requestIdleTimeoutSeconds` |
+| `rover.gateway.server.maxWebSocketConnections` | `max(64, CPU×8)` | Maximum active WebSocket sessions per Gateway; excess upgrades receive `503`. Omit or `0` uses the default | Restart; or `-Drover.gateway.server.maxWebSocketConnections` |
 | `rover.gateway.metrics.enabled` | `true` | Startup metrics switch; `false` skips inflight/record on the hot path. 503 reject counters still increment | Restart; YAML-only when Admin is off |
 | `rover.gateway.metrics.windowSeconds` | `300` | Metrics sliding window (seconds) | Restart / runtime |
 | `rover.gateway.trace.enabled` | `true` | Startup timeline switch; `false` skips `markPhase` and minted trace IDs | Restart; YAML-only when Admin is off |
@@ -131,6 +132,7 @@ model names are normalized and truncated, so tag cardinality stays bounded.
 | `rover.gateway.proxy.maxConnectionsPerEventLoop` | `64` | Max connections in each pool (one pool per EventLoop × upstream `host:port`). Omit or `0` uses the default. Rough total is this value × worker count (workers default to about CPU×2) | Restart; or `-Drover.gateway.proxy.maxConnectionsPerEventLoop` |
 | `rover.gateway.proxy.maxPendingAcquires` | `256` | Max waiters when a pool is full. Omit or `0` uses the default | Restart; or `-Drover.gateway.proxy.maxPendingAcquires` |
 | `rover.gateway.proxy.idleTimeoutSeconds` | `60` | Idle timeout for pooled upstream connections. In-flight exchanges are not evicted. Omit or `0` uses the default | Restart; or `-Drover.gateway.proxy.idleTimeoutSeconds` |
+| `rover.gateway.proxy.streamIdleTimeoutSeconds` | `60` | No-data timeout for SSE and WebSocket; events and WebSocket ping/pong reset it. Omit or `0` uses the default | Restart; or `-Drover.gateway.proxy.streamIdleTimeoutSeconds` |
 | `rover.gateway.discovery.type` | `STATIC` in code / `nameserver` in example | `static`, `nameserver`, or `nacos` | Restart |
 | `rover.gateway.discovery.nameserver.address` | `127.0.0.1:8888` | Nameserver TCP address | Restart |
 | `rover.gateway.discovery.nameserver.reconcileIntervalMs` | `30000` | Local-cache reconciliation interval | Restart |

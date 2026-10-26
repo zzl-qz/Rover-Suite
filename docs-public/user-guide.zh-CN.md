@@ -269,7 +269,8 @@ Rover-Suite 当前面向小团队的单机或可信网络部署，不是面向�
 - 如果 Gateway 启动时 Nameserver 不可用，初始订阅失败后可能等到下一次对账才补齐，默认最长约 30 秒。
 - `group` 是注册中心的通用业务分组（可隔离环境/租户/机房），版本化路由（`targets`）只是**复用它作为灰度维度**，它不是专门的版本字段。按 group 路由可用：Gateway 按 `serviceName + group` 订阅与查询，多组推送按 `serviceName + group` 分键彼此隔离且互不回落。它仍是业务分组维度，不是硬租户边界。具体说明见[服务注册指南](./service-registration.zh-CN.md#23-当前分组边界)。
 - Gateway 只返回健康实例。当某服务的所有实例都不健康时，候选列表为空，请求得到 `503 NO_UPSTREAM`，**没有**「全不健康就退回全部缓存」的 fail-open 兜底。某个 `group`（版本）没有健康实例时同样严格 503，绝不静默改投另一个版本，因此「没有可接流实例」与「上游返回 5xx」在指标上始终可区分。
-- Gateway 面向普通 HTTP/1.1：入站头到了就开始转发，请求体走管道；默认 Netty 出站按块回写上游响应。不支持 WebSocket、SSE。默认请求体上限 1 MiB，响应体硬上限 16 MiB。
+- Gateway 代理普通 HTTP/1.1 与 SSE；SSE 依据上游 `text/event-stream` 识别，按块 flush，无总响应体大小上限，并由 `proxy.streamIdleTimeoutSeconds` 控制无数据超时。默认请求体上限 1 MiB，普通响应体硬上限 16 MiB。
+- Gateway 代理 WebSocket HTTP Upgrade，握手后双向转发帧；活跃会话数由 `server.maxWebSocketConnections` 限制。当前上游仅支持 `ws://`；客户端 HTTPS/WSS 需由外层代理终止 TLS。
 - 网关进程不终止客户端 HTTPS，也不在默认出站路径上对上游做 TLS。
 - 静态上游 URL 只保留 scheme、host 与 port，不保留 URL 基路径。
 

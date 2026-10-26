@@ -333,7 +333,7 @@ public class GatewayHttpServer {
                             var pipeline = ch.pipeline()
                                     .addLast(new HttpServerCodec())
                                     .addLast(new IdleStateHandler(inboundIdleSeconds, 0, 0, TimeUnit.SECONDS))
-                                    .addLast(new InboundIdleCloser())
+                                    .addLast("inboundIdleCloser", new InboundIdleCloser())
                                     .addLast(new HttpServerKeepAliveHandler())
                                     .addLast(new CorsHandler(corsSettings));
                             GatewayHttpServerHandler handler = new GatewayHttpServerHandler(

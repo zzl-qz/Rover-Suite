@@ -108,6 +108,7 @@ Agent 外部遥测使用 `rover.agent.telemetry.sources`（默认空）与 `rove
 | `rover.gateway.server.maxInflight` | `max(64, CPU×8)` | 整机在途闸门。不写或 `0` 用默认。超限 503，原因头 `INFLIGHT_LIMIT` | 重启；也可用 `-Drover.gateway.maxInflight`。YAML 正数优先 |
 | `rover.gateway.server.idleTimeoutSeconds` | `60` | 入站 Keep-Alive 读空闲超时。闲着且这根连接上没有正在处理的请求才关掉，不回 408。不写或 `0` 用默认 | 重启；也可用 `-Drover.gateway.server.idleTimeoutSeconds` |
 | `rover.gateway.server.requestIdleTimeoutSeconds` | `30` | 请求还没收齐时，客户端多久不送字节就关连接（顺带拆上游）。每个 chunk 会重置计时。body 收齐后改等 `proxy.requestTimeoutMillis`。不写或 `0` 用默认 | 重启；也可用 `-Drover.gateway.server.requestIdleTimeoutSeconds` |
+| `rover.gateway.server.maxWebSocketConnections` | `max(64, CPU×8)` | 每个 Gateway 允许的最大活跃 WebSocket 会话数；超限返回 `503`。YAML 写 `0` 使用默认 | 重启；也可用 `-Drover.gateway.server.maxWebSocketConnections` |
 | `rover.gateway.metrics.enabled` | `true` | 启动时指标总开关；`false` 热路径不记 inflight/record。503 拒绝计数仍记 | 重启；Admin 关闭时只认 YAML |
 | `rover.gateway.metrics.windowSeconds` | `300` | 指标滑动窗口（秒） | 重启 / 运行时 |
 | `rover.gateway.trace.enabled` | `true` | 启动时时间线开关；`false` 不 `markPhase`、不造 traceId | 重启；Admin 关闭时只认 YAML |
@@ -119,6 +120,7 @@ Agent 外部遥测使用 `rover.agent.telemetry.sources`（默认空）与 `rove
 | `rover.gateway.proxy.maxConnectionsPerEventLoop` | `64` | 每个 EventLoop、每个后端 `host:port` 各一个连接池，池内最多这么多条。不写或 `0` 用默认。总连接大约是该值 × worker 数（worker 默认约 CPU×2） | 重启；也可用 `-Drover.gateway.proxy.maxConnectionsPerEventLoop` |
 | `rover.gateway.proxy.maxPendingAcquires` | `256` | 单个池满了以后最多排队等连接的请求数。不写或 `0` 用默认 | 重启；也可用 `-Drover.gateway.proxy.maxPendingAcquires` |
 | `rover.gateway.proxy.idleTimeoutSeconds` | `60` | 出站池闲连接读空闲超时。还在转发（等上游）时不踢。不写或 `0` 用默认 | 重启；也可用 `-Drover.gateway.proxy.idleTimeoutSeconds` |
+| `rover.gateway.proxy.streamIdleTimeoutSeconds` | `60` | SSE/WS 无数据读空闲超时；SSE event、WS ping/pong 都会重置。超时关闭两端；YAML 写 `0` 使用默认 | 重启；也可用 `-Drover.gateway.proxy.streamIdleTimeoutSeconds` |
 | `rover.gateway.discovery.type` | `STATIC`（代码默认）/ 示例为 `nameserver` | `static`、`nameserver` 或 `nacos` | 重启 |
 | `rover.gateway.discovery.nameserver.address` | `127.0.0.1:8888` | Nameserver TCP 地址 | 重启 |
 | `rover.gateway.discovery.nameserver.reconcileIntervalMs` | `30000` | 本地实例缓存周期对账间隔 | 重启 |

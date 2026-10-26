@@ -43,8 +43,10 @@ final class GatewayConfigValidator {
         validateNotNegative("proxy.maxPendingAcquires", gateway.getProxy().getMaxPendingAcquires());
         validateNotNegative("server.maxInflight", gateway.getServer().getMaxInflight());
         validateNotNegative("server.idleTimeoutSeconds", gateway.getServer().getIdleTimeoutSeconds());
+        validateNotNegative("server.maxWebSocketConnections", gateway.getServer().getMaxWebSocketConnections());
         validateNotNegative("server.requestIdleTimeoutSeconds", gateway.getServer().getRequestIdleTimeoutSeconds());
         validateNotNegative("proxy.idleTimeoutSeconds", gateway.getProxy().getIdleTimeoutSeconds());
+        validateNotNegative("proxy.streamIdleTimeoutSeconds", gateway.getProxy().getStreamIdleTimeoutSeconds());
         validatePositive("proxy.connectTimeoutMillis", config.getConnectTimeoutMillisOrDefault());
         validatePositive("proxy.requestTimeoutMillis", config.getRequestTimeoutMillisOrDefault());
         validateProxyOutbound(config.getProxyOutboundOrDefault());

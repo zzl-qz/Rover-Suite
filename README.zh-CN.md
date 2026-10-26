@@ -91,7 +91,7 @@ Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的�
 - 当前版本：`1.0.0-SNAPSHOT` 单机预览版。
 - Nameserver 当前是纯内存软状态，重启后的实例由客户端重新注册。
 - 已支持按组发现和 `targets` 加权版本路由；`group` 是路由过滤维度，不是租户安全边界。
-- Gateway 不代理 WebSocket/SSE，也不终止客户端 HTTPS。发现链路依赖重新注册与查询对账恢复；尚未实现 Nameserver 高可用和持久化恢复。
+- Gateway 支持 SSE 与 WebSocket 反向代理（上游 WebSocket 使用 `ws://`），但不终止客户端 HTTPS。发现链路依赖重新注册与查询对账恢复；尚未实现 Nameserver 高可用和持久化恢复。
 - 默认配置适合本地或可信网络零配置启动；跨越信任边界时，请收紧监听地址并配置协议、管理面 token 和外层 TLS/ACL。
 - SDK 构件暂未发布到 Maven Central；第一个公开 SDK 版本发布前，请从源码构建。
 

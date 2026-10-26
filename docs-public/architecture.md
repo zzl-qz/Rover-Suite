@@ -372,7 +372,10 @@ the Nameserver synchronously for every request.
 The default path starts the proxy when inbound headers arrive and pipes the request body. Default Netty outbound
 writes the upstream response in chunks. An empty GET is still sent as one complete outbound request. The JDK
 outbound path waits until the request body is complete. The default request-body limit is 1 MiB and the hard
-response-body limit is 16 MiB. The path targets ordinary HTTP/1.1 APIs and does not provide WebSocket or SSE.
+response-body limit is 16 MiB. SSE is detected by `text/event-stream`, flushed per chunk, and uses an idle timeout
+instead of the ordinary total response timeout and size limit. WebSocket uses the same listener for HTTP Upgrade,
+then a dedicated non-pooled connection relays frames in both directions. Active sessions are bounded per Gateway;
+upstream WebSocket currently supports `ws://` only. Client HTTPS/WSS must terminate at an outer TLS proxy.
 
 Inbound EventLoops and outbound Channels use the same I/O family. `server.ioTransport` defaults to `auto`: Epoll
 on Linux, KQueue when the process runs on macOS, and NIO if native libraries are missing. The published reference

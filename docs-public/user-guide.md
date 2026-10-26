@@ -317,9 +317,12 @@ public control plane. The deployer chooses hardening when exposing control ports
   than a hard tenant boundary. See
   [Service Registration](./service-registration.md#23-current-group-boundary).
 - Gateway returns only healthy instances. When every instance of a service is unhealthy the candidate list is empty and the request gets `503 NO_UPSTREAM`; there is no fail-open fallback to the full cached list. A `group` (version) with no healthy instance is rejected the same way and is never silently diverted to another version, so "no instance to route to" and "upstream returned 5xx" stay distinguishable in metrics.
-- Gateway targets ordinary HTTP/1.1: inbound headers start the proxy and the request body is piped; default Netty
-  outbound writes the upstream response in chunks. WebSocket and SSE are not supported. The default request-body
-  limit is 1 MiB and the hard response-body limit is 16 MiB.
+- Gateway proxies ordinary HTTP/1.1 and SSE. It identifies SSE from upstream `text/event-stream`, flushes each
+  chunk, removes the ordinary response-size cap, and uses `proxy.streamIdleTimeoutSeconds` for no-data timeout.
+  The default request-body limit is 1 MiB and the hard response-body limit for ordinary responses is 16 MiB.
+- Gateway proxies WebSocket HTTP Upgrade and relays frames in both directions after the handshake. Active sessions
+  are bounded by `server.maxWebSocketConnections`. Upstream WebSocket currently supports `ws://`; terminate client
+  HTTPS/WSS at an outer TLS proxy.
 - The Gateway process does not terminate client HTTPS, and the default outbound path does not speak TLS to upstreams.
 - Static upstream URLs preserve only scheme, host, and port; URL base paths are not preserved.
 

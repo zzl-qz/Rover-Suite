@@ -19,6 +19,8 @@ rover:
       # maxInflight: 64
       # 入站 Keep-Alive 读空闲超时，闲着且没在处理请求才关。不写或 0=60
       # idleTimeoutSeconds: 60
+      # 活跃 WebSocket 会话上限。不写或 0=max(64, CPU×8)
+      # maxWebSocketConnections: 256
       # 请求没收齐时，客户端多久不送字节就关连接。不写或 0=30
       # requestIdleTimeoutSeconds: 30
     metrics:
@@ -38,6 +40,8 @@ rover:
       # maxPendingAcquires: 256
       # 出站池闲连接超时，没在转发才踢。不写或 0=60
       # idleTimeoutSeconds: 60
+      # SSE/WS 无数据期间超时。不写或 0=60；WS ping/pong 也算活动
+      # streamIdleTimeoutSeconds: 60
     filters:
       enabled: true
       pluginDir: plugins

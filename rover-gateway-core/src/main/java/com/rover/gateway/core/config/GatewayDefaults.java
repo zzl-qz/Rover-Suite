@@ -26,6 +26,8 @@ public final class GatewayDefaults {
     public static final int REQUEST_IDLE_TIMEOUT_SECONDS = 30;
     /** 出站池里闲连接读空闲超时（秒）。池里暖着、没在转发才踢。 */
     public static final int OUTBOUND_IDLE_TIMEOUT_SECONDS = 60;
+    /** SSE 无数据期间的超时；0 表示不限制。 */
+    public static final int STREAM_IDLE_TIMEOUT_SECONDS = 60;
     public static final long RECONCILE_INTERVAL_MILLIS = 30_000L;
     public static final int METRICS_WINDOW_SECONDS = 300;
     public static final long TRACE_SLOW_THRESHOLD_MILLIS = 100L;
@@ -35,6 +37,11 @@ public final class GatewayDefaults {
     /** 在途闸门默认：CPU×8，下限 64。 */
     public static int defaultMaxInflight() {
         return Math.max(64, Runtime.getRuntime().availableProcessors() * 8);
+    }
+
+    /** WebSocket 活跃会话默认与入站在途闸门一致。 */
+    public static int defaultMaxWebSocketConnections() {
+        return defaultMaxInflight();
     }
 
     /** 没填或填 0/负数时用默认。YAML 里 0 表示「跟出厂走」。 */

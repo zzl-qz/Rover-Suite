@@ -67,6 +67,8 @@ public class HttpProxyClient {
     private final HttpClient httpClient;
     /** Netty 出站；outbound=netty 时走这条，JDK 客户端留着可切回。 */
     private final NettyUpstreamClient nettyClient;
+    /** WebSocket 需要专用连接，不能从普通 HTTP 连接池借用。 */
+    private final WebSocketProxyClient webSocketClient;
     /** 单次请求超时，可热更新。 */
     private final java.util.concurrent.atomic.AtomicLong requestTimeoutMillis;
 
@@ -83,11 +85,13 @@ public class HttpProxyClient {
         this.requestTimeoutMillis = new java.util.concurrent.atomic.AtomicLong(DEFAULT_REQUEST_TIMEOUT_MILLIS);
         this.httpClient = null;
         this.nettyClient = null;
+        this.webSocketClient = null;
     }
 
     /** 指定连接/请求超时构造。出站实现看 -Drover.gateway.proxy.outbound，默认 netty。 */
     public HttpProxyClient(int connectTimeoutMillis, int requestTimeoutMillis) {
         this.requestTimeoutMillis = new java.util.concurrent.atomic.AtomicLong(requestTimeoutMillis);
+        this.webSocketClient = new WebSocketProxyClient(connectTimeoutMillis, requestTimeoutMillis);
         if (useNettyOutbound()) {
             this.httpClient = null;
             this.nettyClient = new NettyUpstreamClient(connectTimeoutMillis, requestTimeoutMillis);
@@ -134,6 +138,9 @@ public class HttpProxyClient {
         if (nettyClient != null) {
             nettyClient.close();
         }
+        if (webSocketClient != null) {
+            webSocketClient.close();
+        }
     }
 
     /**
@@ -167,6 +174,12 @@ public class HttpProxyClient {
             String targetUrl,
             InboundBodyPipe body,
             boolean writeClientError) {
+        if (WebSocketProxyClient.isWebSocketRequest(request)) {
+            if (webSocketClient == null) {
+                return CompletableFuture.completedFuture(ProxyResult.gateway(502, 0, false, false));
+            }
+            return webSocketClient.forwardAsync(ctx, request, targetUrl, body, writeClientError);
+        }
         // netty 模式
         if (nettyClient != null) {
             return nettyClient.forwardAsync(ctx, request, targetUrl, body, writeClientError);
@@ -435,7 +448,7 @@ public class HttpProxyClient {
     }
 
     /** 代理失败时返回统一 JSON 错误；目标 URL 只写服务端脱敏日志，不回显给调用方。 */
-    private void writeProxyError(
+    static void writeProxyError(
             ChannelHandlerContext ctx,
             HttpResponseStatus status,
             String message) {
@@ -450,6 +463,15 @@ public class HttpProxyClient {
         response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_JSON_UTF8);
         response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
         ctx.writeAndFlush(response);
+    }
+
+    static void markResponseStarted(ChannelHandlerContext ctx, int statusCode) {
+        ctx.channel().attr(RESPONSE_STATUS).set(statusCode);
+        ctx.channel().attr(RESPONSE_STARTED).set(Boolean.TRUE);
+    }
+
+    static boolean isResponseStarted(ChannelHandlerContext ctx) {
+        return Boolean.TRUE.equals(ctx.channel().attr(RESPONSE_STARTED).get());
     }
 
     private String clientIp(ChannelHandlerContext ctx) {
