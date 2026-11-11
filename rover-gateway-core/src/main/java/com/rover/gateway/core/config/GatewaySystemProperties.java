@@ -18,6 +18,24 @@ public final class GatewaySystemProperties {
     public static final String OUTBOUND_IDLE_TIMEOUT_SECONDS = "rover.gateway.proxy.idleTimeoutSeconds";
     public static final String STREAM_IDLE_TIMEOUT_SECONDS = "rover.gateway.proxy.streamIdleTimeoutSeconds";
     public static final String MAX_WEBSOCKET_CONNECTIONS = "rover.gateway.server.maxWebSocketConnections";
+    /** 活跃 SSE 流上限，独立于在途请求闸门。 */
+    public static final String MAX_SSE_CONNECTIONS = "rover.gateway.server.maxSseConnections";
+    /** WebSocket 单帧最大载荷（字节）。超过会以 1009 关闭会话。 */
+    public static final String WEBSOCKET_MAX_FRAME_PAYLOAD_BYTES = "rover.gateway.proxy.webSocketMaxFramePayloadBytes";
+    /** 长连接排空时各连接随机错开的最大毫秒数；0=不错开。 */
+    public static final String STREAM_DRAIN_JITTER_MILLIS = "rover.gateway.proxy.streamDrainJitterMillis";
+    /** 长连接与服务发现对账的间隔毫秒数；0=不对账。 */
+    public static final String STREAM_RECONCILE_INTERVAL_MILLIS = "rover.gateway.proxy.streamReconcileIntervalMillis";
+    /** 每个客户端 IP 的 SSE + WebSocket 并发上限。 */
+    public static final String MAX_STREAMS_PER_IP = "rover.gateway.server.maxStreamsPerIp";
+    /** 长连接建连速率上限（每秒，全局令牌桶）；0=不限。 */
+    public static final String STREAM_CONNECT_RATE_PER_SECOND = "rover.gateway.server.streamConnectRatePerSecond";
+    /** 建连令牌桶突发容量；0=速率的 2 倍。 */
+    public static final String STREAM_CONNECT_BURST = "rover.gateway.server.streamConnectBurst";
+    /** 可信代理 IP / CIDR（逗号分隔）。直连对端在其中时才采信 X-Forwarded-For。 */
+    public static final String TRUSTED_PROXIES = "rover.gateway.server.trustedProxies";
+    /** 长连接被拒时 Retry-After 的基准秒数；实际值在 [基准, 2×基准] 内随机。 */
+    public static final String STREAM_RETRY_AFTER_SECONDS = "rover.gateway.proxy.streamRetryAfterSeconds";
     public static final String DISPATCH_ON_EVENT_LOOP = "rover.gateway.dispatchOnEventLoop";
     public static final String PROXY_OUTBOUND = "rover.gateway.proxy.outbound";
     /** auto / nio / epoll / kqueue。auto=有原生库就用，没有退 NIO。 */

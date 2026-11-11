@@ -46,6 +46,8 @@ final class MetricsExporter {
         resources.put("activeConnections", r.activeConnections.get());
         resources.put("inflightRequests", r.inflightRequests.get());
         resources.put("upstreamInFlight", r.upstreamInFlightSupplier.getAsInt());
+        resources.put("activeSseStreams", r.activeSseSupplier.getAsInt());
+        resources.put("activeWebSockets", r.activeWebSocketSupplier.getAsInt());
         resources.put("rejects", rejectCounts());
         resources.put("retries", retryCounts());
         root.put("resources", resources);
@@ -430,6 +432,17 @@ final class MetricsExporter {
         sb.append("# HELP rover_gateway_inflight_requests Requests currently being processed\n");
         sb.append("# TYPE rover_gateway_inflight_requests gauge\n");
         sb.append("rover_gateway_inflight_requests ").append(r.inflightRequests.get()).append('\n');
+        sb.append("# HELP rover_gateway_active_streams Long-lived streams currently proxied, by kind\n");
+        sb.append("# TYPE rover_gateway_active_streams gauge\n");
+        sb.append("rover_gateway_active_streams{kind=\"sse\"} ").append(r.activeSseSupplier.getAsInt()).append('\n');
+        sb.append("rover_gateway_active_streams{kind=\"websocket\"} ")
+                .append(r.activeWebSocketSupplier.getAsInt()).append('\n');
+        sb.append("# HELP rover_gateway_stream_duration_seconds Duration of finished SSE streams "
+                + "(kept out of request latency)\n");
+        sb.append("# TYPE rover_gateway_stream_duration_seconds summary\n");
+        sb.append("rover_gateway_stream_duration_seconds_sum ")
+                .append(r.streamDurationMillisSum.sum() / 1000.0).append('\n');
+        sb.append("rover_gateway_stream_duration_seconds_count ").append(r.streamsEnded.sum()).append('\n');
         Map<String, Object> discovery = r.discoveryStatusSupplier.get();
         sb.append("# HELP rover_gateway_discovery_connected Whether service discovery is connected\n");
         sb.append("# TYPE rover_gateway_discovery_connected gauge\n");
@@ -443,7 +456,10 @@ final class MetricsExporter {
         sb.append("# TYPE rover_gateway_discovery_last_snapshot_updated_at_millis gauge\n");
         sb.append("rover_gateway_discovery_last_snapshot_updated_at_millis ")
                 .append(discovery.getOrDefault("lastSnapshotUpdatedAtMillis", 0)).append('\n');
-        sb.append("# HELP rover_gateway_rejects_total Gateway 503 rejects by reason\n");
+        sb.append("# HELP rover_gateway_stream_tracked_ips Client IPs currently holding long-lived stream slots\n");
+        sb.append("# TYPE rover_gateway_stream_tracked_ips gauge\n");
+        sb.append("rover_gateway_stream_tracked_ips ").append(r.streamTrackedIps.getAsInt()).append('\n');
+        sb.append("# HELP rover_gateway_rejects_total Gateway rejects by reason\n");
         sb.append("# TYPE rover_gateway_rejects_total counter\n");
         sb.append("rover_gateway_rejects_total{reason=\"inflight_limit\"} ")
                 .append(r.rejectInflightLimit.sum()).append('\n');
@@ -451,6 +467,10 @@ final class MetricsExporter {
                 .append(r.rejectNoUpstream.sum()).append('\n');
         sb.append("rover_gateway_rejects_total{reason=\"circuit_open\"} ")
                 .append(r.rejectCircuitOpen.sum()).append('\n');
+        sb.append("rover_gateway_rejects_total{reason=\"stream_ip_limit\"} ")
+                .append(r.streamIpLimitRejects.getAsLong()).append('\n');
+        sb.append("rover_gateway_rejects_total{reason=\"stream_rate_limit\"} ")
+                .append(r.streamRateRejects.getAsLong()).append('\n');
         sb.append("# HELP rover_gateway_retries_total Gateway retries by reason\n");
         sb.append("# TYPE rover_gateway_retries_total counter\n");
         sb.append("rover_gateway_retries_total{reason=\"connect\"} ")

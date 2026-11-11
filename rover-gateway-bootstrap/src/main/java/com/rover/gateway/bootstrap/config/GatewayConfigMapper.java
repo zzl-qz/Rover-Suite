@@ -124,6 +124,8 @@ final class GatewayConfigMapper {
             routeConfig.setTargets(targets);
             routeConfig.setStickyHeader(route.getStickyHeader());
             routeConfig.setStripPrefix(config.resolveStripPrefix(route));
+            routeConfig.setRequestTimeoutMillis(route.getRequestTimeoutMillis());
+            routeConfig.setStreamIdleTimeoutSeconds(route.getStreamIdleTimeoutSeconds());
             routeConfigs.add(routeConfig);
         }
         return routeConfigs;

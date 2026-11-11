@@ -1,0 +1,46 @@
+package com.rover.gateway.core.proxy;
+
+/**
+ * 单次转发的路由级参数。字段为 null 表示沿用全局默认，这样没配置的路由行为完全不变。
+ *
+ * @param requestTimeoutMillis    上游请求超时；WebSocket 用作握手超时
+ * @param streamIdleTimeoutSeconds SSE / WebSocket 无数据期间的超时；0 表示这条路由不限制
+ * @param owner                   长连接的归属，用于路由变更、实例下线时定向排空
+ * @param onEstablished           长连接建立成功（SSE 收到事件流响应头 / WebSocket 完成 101 握手）时回调一次。
+ *                                熔断器据此把「握手成功」当成上游健康的信号，而不是等几小时后流结束
+ */
+public record ProxyOptions(Integer requestTimeoutMillis, Integer streamIdleTimeoutSeconds, StreamOwner owner,
+                           Runnable onEstablished) {
+
+    public static final ProxyOptions NONE = new ProxyOptions(null, null, null, null);
+
+    public ProxyOptions(Integer requestTimeoutMillis, Integer streamIdleTimeoutSeconds, StreamOwner owner) {
+        this(requestTimeoutMillis, streamIdleTimeoutSeconds, owner, null);
+    }
+
+    long requestTimeoutOr(long fallbackMillis) {
+        return requestTimeoutMillis == null ? fallbackMillis : requestTimeoutMillis;
+    }
+
+    int streamIdleOr(int fallbackSeconds) {
+        return streamIdleTimeoutSeconds == null ? fallbackSeconds : streamIdleTimeoutSeconds;
+    }
+
+    /** 通知长连接已建立；回调里的异常不能影响数据面。 */
+    void established() {
+        if (onEstablished != null) {
+            try {
+                onEstablished.run();
+            } catch (RuntimeException ignored) {
+                // 观测类回调，失败不影响转发
+            }
+        }
+    }
+
+    /**
+     * 一条长连接是被哪条路由、哪个目标放行的。
+     * serviceName 为空表示静态上游，此时只能按 host:port 判断是否仍然有效。
+     */
+    public record StreamOwner(String routeUid, String routeId, long generation, String serviceName, String group) {
+    }
+}

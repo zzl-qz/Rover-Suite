@@ -80,6 +80,20 @@ public final class InstanceCircuitBreaker {
                 .onFailure(settings, clock.getAsLong(), openCount);
     }
 
+    /**
+     * 放行的请求没有真正碰到上游（被网关自己的限流/准入拒了），对上游健康没有任何证据。
+     * 如果它恰好是半开探测，必须把探测名额还回去，否则实例会一直卡在半开、谁也进不来。
+     */
+    public void onAbandoned(ServiceInstance instance) {
+        if (instance == null) {
+            return;
+        }
+        Node node = nodes.get(instanceKey(instance));
+        if (node != null) {
+            node.onAbandoned(clock.getAsLong());
+        }
+    }
+
     int openCount() {
         return openCount.get();
     }
@@ -117,6 +131,13 @@ public final class InstanceCircuitBreaker {
                 probeInFlight.set(0);
             }
             return false;
+        }
+
+        private void onAbandoned(long now) {
+            if (state.compareAndSet(HALF_OPEN, OPEN)) {
+                openUntilMillis = now; // 已到期：下一个请求可以立刻再抢探测名额
+                probeInFlight.set(0);
+            }
         }
 
         private void onSuccess(AtomicInteger openCount) {

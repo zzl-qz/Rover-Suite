@@ -21,6 +21,15 @@ rover:
       # idleTimeoutSeconds: 60
       # 活跃 WebSocket 会话上限。不写或 0=max(64, CPU×8)
       # maxWebSocketConnections: 256
+      # 活跃 SSE 流上限，和 maxInflight 分开计数，超限回 503 + Retry-After。不写或 0=max(1024, CPU×128)
+      # maxSseConnections: 1024
+      # 每个客户端 IP 的 SSE+WS 并发上限，超限回 429。不写或 0=256；NAT/公司出口共用 IP 时别调太小
+      # maxStreamsPerIp: 256
+      # SSE/WS 建连速率上限（每秒，全局令牌桶），防重连风暴，超限回 429。不写或 0=不限
+      # streamConnectRatePerSecond: 500
+      # streamConnectBurst: 1000
+      # 可信代理 IP/CIDR。只有直连对端在其中才采信 X-Forwarded-For；前面有 SLB/CDN 时必须配，否则所有人共用 LB 的 IP
+      # trustedProxies: ["10.0.0.0/8"]
       # 请求没收齐时，客户端多久不送字节就关连接。不写或 0=30
       # requestIdleTimeoutSeconds: 30
     metrics:
@@ -42,6 +51,11 @@ rover:
       # idleTimeoutSeconds: 60
       # SSE/WS 无数据期间超时。不写或 0=60；WS ping/pong 也算活动
       # streamIdleTimeoutSeconds: 60
+      # WebSocket 单帧载荷上限（字节），超限以 1009 关闭会话。不写或 0=1048576
+      # webSocketMaxFramePayloadBytes: 1048576
+      # 长连接被网关拒绝时 Retry-After 的基准秒数，实际在 [基准, 2×基准] 随机。不写或 0=5
+      # streamRetryAfterSeconds: 5
+      # 路由里还可单独写 requestTimeoutMillis / streamIdleTimeoutSeconds（0=不限）覆盖上面的全局值
     filters:
       enabled: true
       pluginDir: plugins

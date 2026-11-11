@@ -2,8 +2,11 @@ package com.rover.gateway.core.route;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * Author: Daylight
@@ -69,17 +72,19 @@ public final class RouteDiff {
     private static String fieldDiff(RouteConfig before, RouteConfig after) {
         Map<String, Object> oldRow = RouteOverlayStore.toRow(before);
         Map<String, Object> newRow = RouteOverlayStore.toRow(after);
+        Set<String> fields = new LinkedHashSet<>(newRow.keySet());
+        fields.addAll(oldRow.keySet());
         StringBuilder detail = new StringBuilder();
-        for (Map.Entry<String, Object> entry : newRow.entrySet()) {
-            Object oldValue = oldRow.get(entry.getKey());
-            Object newValue = entry.getValue();
-            if (oldValue == null ? newValue == null : oldValue.equals(newValue)) {
+        for (String field : fields) {
+            Object oldValue = oldRow.get(field);
+            Object newValue = newRow.get(field);
+            if (Objects.equals(oldValue, newValue)) {
                 continue;
             }
             if (detail.length() > 0) {
                 detail.append("; ");
             }
-            detail.append(entry.getKey()).append(": ").append(display(oldValue))
+            detail.append(field).append(": ").append(display(oldValue))
                     .append(" → ").append(display(newValue));
         }
         return detail.toString();

@@ -191,6 +191,14 @@ public class RouteOverlayStore {
         row.put(RouteField.TARGETS.jsonName(), targetRows(route.getTargets()));
         row.put(RouteField.STICKY_HEADER.jsonName(), nullToEmpty(route.getStickyHeader()));
         row.put(RouteField.STRIP_PREFIX.jsonName(), nullToEmpty(route.getStripPrefix()));
+        // 可选字段只在配置了才出现：没配置的路由序列化结果与旧版本逐字节一致，
+        // 否则会改变既有操作回执的请求摘要，已落盘的幂等回执会对不上。
+        if (route.getRequestTimeoutMillis() != null) {
+            row.put(RouteField.REQUEST_TIMEOUT_MILLIS.jsonName(), route.getRequestTimeoutMillis());
+        }
+        if (route.getStreamIdleTimeoutSeconds() != null) {
+            row.put(RouteField.STREAM_IDLE_TIMEOUT_SECONDS.jsonName(), route.getStreamIdleTimeoutSeconds());
+        }
         return row;
     }
 
@@ -221,6 +229,8 @@ public class RouteOverlayStore {
             route.setTargets(toTargets(objectMapList(row.get(RouteField.TARGETS.jsonName()))));
             route.setStickyHeader(blankToNull(text(row.get(RouteField.STICKY_HEADER.jsonName()))));
             route.setStripPrefix(blankToNull(text(row.get(RouteField.STRIP_PREFIX.jsonName()))));
+            route.setRequestTimeoutMillis(optionalInt(row, RouteField.REQUEST_TIMEOUT_MILLIS));
+            route.setStreamIdleTimeoutSeconds(optionalInt(row, RouteField.STREAM_IDLE_TIMEOUT_SECONDS));
             routes.add(route);
         }
         return routes;
@@ -287,6 +297,19 @@ public class RouteOverlayStore {
             return Integer.parseInt(text(value));
         } catch (NumberFormatException ex) {
             return 0;
+        }
+    }
+
+    /** 缺失或空串返回 null（沿用全局）；写了但不是整数要报错，不能悄悄当成「没配置」。 */
+    private static Integer optionalInt(Map<String, Object> row, RouteField field) {
+        String value = text(row.get(field.jsonName()));
+        if (value.isEmpty()) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(value);
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException(field.jsonName() + " 必须是整数: " + value);
         }
     }
 

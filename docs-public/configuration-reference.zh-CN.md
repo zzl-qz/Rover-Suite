@@ -121,6 +121,15 @@ Agent 外部遥测使用 `rover.agent.telemetry.sources`（默认空）与 `rove
 | `rover.gateway.proxy.maxPendingAcquires` | `256` | 单个池满了以后最多排队等连接的请求数。不写或 `0` 用默认 | 重启；也可用 `-Drover.gateway.proxy.maxPendingAcquires` |
 | `rover.gateway.proxy.idleTimeoutSeconds` | `60` | 出站池闲连接读空闲超时。还在转发（等上游）时不踢。不写或 `0` 用默认 | 重启；也可用 `-Drover.gateway.proxy.idleTimeoutSeconds` |
 | `rover.gateway.proxy.streamIdleTimeoutSeconds` | `60` | SSE/WS 无数据读空闲超时；SSE event、WS ping/pong 都会重置。超时关闭两端；YAML 写 `0` 使用默认 | 重启；也可用 `-Drover.gateway.proxy.streamIdleTimeoutSeconds` |
+| `rover.gateway.server.maxSseConnections` | `max(1024, CPU×128)` | 每个 Gateway 允许的最大活跃 SSE 流数，和 `maxInflight` 分开计数（SSE 建立后即归还在途名额）；超限返回 `503` + `Retry-After`。YAML 写 `0` 使用默认 | 重启；也可用 `-Drover.gateway.server.maxSseConnections` |
+| `rover.gateway.server.maxStreamsPerIp` | `256` | 每个客户端 IP 的 SSE + WebSocket 并发上限（对应 Nginx `limit_conn $binary_remote_addr`），防止一个异常客户端或重连死循环占满全局名额；超限返回 `429` + 带抖动的 `Retry-After`。NAT / 公司出口会让多人共用一个 IP，调小前先评估。YAML 写 `0` 使用默认 | 重启；也可用 `-Drover.gateway.server.maxStreamsPerIp` |
+| `rover.gateway.server.streamConnectRatePerSecond` | `0`（不限） | SSE / WebSocket 建连速率上限（全局令牌桶，每秒），防止网关重启或后端抖动后大批客户端同时重连。超限返回 `429` + 带抖动的 `Retry-After`；`Accept: text/event-stream` 的请求和所有 WebSocket 握手在连上游之前就被拒，不会放大成对后端的请求 | 重启；也可用 `-Drover.gateway.server.streamConnectRatePerSecond` |
+| `rover.gateway.server.streamConnectBurst` | 速率的 2 倍 | 建连令牌桶的突发容量。YAML 写 `0` 使用默认 | 重启；也可用 `-Drover.gateway.server.streamConnectBurst` |
+| `rover.gateway.server.trustedProxies` | 空 | 可信代理 IP / CIDR 列表。**只有直连对端在列表内时才采信 `X-Forwarded-For`**，并从右往左跳过可信代理取第一个非可信地址作为客户端 IP；默认空表示只认直连地址（此时 XFF 一律不信，伪造无效）。网关前面有 SLB / CDN 时必须配置，否则所有用户共用负载均衡器的 IP，每 IP 上限等于全站上限。启动时校验格式 | 重启；YAML 为列表，也可用 `-Drover.gateway.server.trustedProxies=10.0.0.0/8,192.168.1.5` |
+| `rover.gateway.proxy.streamRetryAfterSeconds` | `5` | 长连接被网关拒绝（总量满 `503`、单 IP 超限 / 建连过快 `429`）时 `Retry-After` 的基准秒数，实际值在 `[基准, 2×基准]` 内随机，让被拒的客户端错开重试。YAML 写 `0` 使用默认 | 重启；也可用 `-Drover.gateway.proxy.streamRetryAfterSeconds` |
+| `rover.gateway.proxy.webSocketMaxFramePayloadBytes` | `1048576` | WebSocket 单帧载荷上限（字节），超限以 `1009` 关闭会话。YAML 写 `0` 使用默认 | 重启；也可用 `-Drover.gateway.proxy.webSocketMaxFramePayloadBytes` |
+| `rover.gateway.proxy.streamDrainJitterMillis` | `1000` | 排空长连接（路由被删/目标被移除、实例被隔离、实例从服务发现下线）时，各连接随机错开的最大延迟，防止客户端同时重连。`0` 立即全部排空 | 仅系统属性 `-Drover.gateway.proxy.streamDrainJitterMillis` |
+| `rover.gateway.proxy.streamReconcileIntervalMillis` | `15000` | 周期对账长连接与服务发现：连接所在实例已不在注册中心则排空。注册中心返回空列表时不动手。`0` 关闭 | 仅系统属性 `-Drover.gateway.proxy.streamReconcileIntervalMillis` |
 | `rover.gateway.discovery.type` | `STATIC`（代码默认）/ 示例为 `nameserver` | `static`、`nameserver` 或 `nacos` | 重启 |
 | `rover.gateway.discovery.nameserver.address` | `127.0.0.1:8888` | Nameserver TCP 地址 | 重启 |
 | `rover.gateway.discovery.nameserver.reconcileIntervalMs` | `30000` | 本地实例缓存周期对账间隔 | 重启 |

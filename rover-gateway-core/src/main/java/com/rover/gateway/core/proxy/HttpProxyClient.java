@@ -39,6 +39,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -69,6 +70,11 @@ public class HttpProxyClient {
     private final NettyUpstreamClient nettyClient;
     /** WebSocket 需要专用连接，不能从普通 HTTP 连接池借用。 */
     private final WebSocketProxyClient webSocketClient;
+    /** 存活的 SSE / WebSocket 长连接，供运行时在实例下线、路由变更时定向排空。 */
+    private final LongLivedRegistry streams;
+    /** 长连接建连准入：每 IP 并发上限 + 全局建连速率。 */
+    private final StreamAdmission admission = new StreamAdmission();
+
     /** 单次请求超时，可热更新。 */
     private final java.util.concurrent.atomic.AtomicLong requestTimeoutMillis;
 
@@ -82,6 +88,7 @@ public class HttpProxyClient {
 
     /** 单测替身用，不建出站客户端。 */
     protected HttpProxyClient(Void unused) {
+        this.streams = new LongLivedRegistry();
         this.requestTimeoutMillis = new java.util.concurrent.atomic.AtomicLong(DEFAULT_REQUEST_TIMEOUT_MILLIS);
         this.httpClient = null;
         this.nettyClient = null;
@@ -90,11 +97,19 @@ public class HttpProxyClient {
 
     /** 指定连接/请求超时构造。出站实现看 -Drover.gateway.proxy.outbound，默认 netty。 */
     public HttpProxyClient(int connectTimeoutMillis, int requestTimeoutMillis) {
+        this(connectTimeoutMillis, requestTimeoutMillis, entry -> true);
+    }
+
+    public HttpProxyClient(int connectTimeoutMillis, int requestTimeoutMillis,
+                           Predicate<LongLivedRegistry.Entry> streamRouteIsCurrent) {
+        this.streams = new LongLivedRegistry(streamRouteIsCurrent);
         this.requestTimeoutMillis = new java.util.concurrent.atomic.AtomicLong(requestTimeoutMillis);
-        this.webSocketClient = new WebSocketProxyClient(connectTimeoutMillis, requestTimeoutMillis);
+        this.webSocketClient = new WebSocketProxyClient(
+                connectTimeoutMillis, requestTimeoutMillis, streams, admission);
         if (useNettyOutbound()) {
             this.httpClient = null;
-            this.nettyClient = new NettyUpstreamClient(connectTimeoutMillis, requestTimeoutMillis);
+            this.nettyClient = new NettyUpstreamClient(
+                    connectTimeoutMillis, requestTimeoutMillis, streams, admission);
             log.info("Gateway 出站代理: Netty（JDK HttpClient 仍可通过 outbound=jdk 切回）");
         } else {
             // 强制 HTTP/1.1，避免部分后端对协议升级兼容不好。这是第一版出站，压测踩过坑，别删。
@@ -120,6 +135,41 @@ public class HttpProxyClient {
     /** 在途上游请求数，近似连接池使用情况。 */
     public int getInFlightCount() {
         return nettyClient != null ? nettyClient.getInFlightCount() : inFlight.get();
+    }
+
+    /** 活跃 SSE 流数（仅 Netty 出站统计）。 */
+    public int getActiveSseCount() {
+        return nettyClient != null ? nettyClient.getActiveStreamCount() : 0;
+    }
+
+    /** 活跃 WebSocket 会话数。 */
+    public int getActiveWebSocketCount() {
+        return webSocketClient != null ? webSocketClient.activeConnectionCount() : 0;
+    }
+
+    /**
+     * 按条件优雅结束存活的长连接（SSE 正常收尾，WebSocket 发 Close 1001）。
+     *
+     * @param jitterMillis 各连接随机错开的最大延迟，避免客户端同一时刻集中重连
+     * @return 命中的连接数
+     */
+    public int drainStreams(java.util.function.Predicate<LongLivedRegistry.Entry> filter, long jitterMillis) {
+        return streams.drain(filter, jitterMillis);
+    }
+
+    /** 当前存活长连接的快照。 */
+    public java.util.List<LongLivedRegistry.Entry> streamEntries() {
+        return streams.snapshot();
+    }
+
+    /**
+     * 停机前排空 WebSocket：按 RFC 6455 给两端发 Close 1001（Going Away），
+     * 等客户端和上游应答，最多等 timeoutMillis，之后调用方再关事件循环。
+     */
+    public void drainWebSockets(long timeoutMillis) {
+        if (webSocketClient != null) {
+            webSocketClient.drain(timeoutMillis);
+        }
     }
 
     /** 热更新请求超时，必须大于 0。 */
@@ -174,15 +224,29 @@ public class HttpProxyClient {
             String targetUrl,
             InboundBodyPipe body,
             boolean writeClientError) {
+        return forwardAsync(ctx, request, targetUrl, body, writeClientError, ProxyOptions.NONE);
+    }
+
+    /**
+     * 同上，附带路由级超时和长连接归属。options 里为 null 的项沿用全局默认。
+     * 路由级超时只对 Netty 出站和 WebSocket 生效；JDK 出站保持全局超时。
+     */
+    public CompletableFuture<ProxyResult> forwardAsync(
+            ChannelHandlerContext ctx,
+            io.netty.handler.codec.http.HttpRequest request,
+            String targetUrl,
+            InboundBodyPipe body,
+            boolean writeClientError,
+            ProxyOptions options) {
         if (WebSocketProxyClient.isWebSocketRequest(request)) {
             if (webSocketClient == null) {
                 return CompletableFuture.completedFuture(ProxyResult.gateway(502, 0, false, false));
             }
-            return webSocketClient.forwardAsync(ctx, request, targetUrl, body, writeClientError);
+            return webSocketClient.forwardAsync(ctx, request, targetUrl, body, writeClientError, options);
         }
         // netty 模式
         if (nettyClient != null) {
-            return nettyClient.forwardAsync(ctx, request, targetUrl, body, writeClientError);
+            return nettyClient.forwardAsync(ctx, request, targetUrl, body, writeClientError, options);
         }
         // jdk 模式
         long startNanos = System.nanoTime();
@@ -211,12 +275,9 @@ public class HttpProxyClient {
         }).whenComplete((ignored, err) -> inFlight.decrementAndGet());
     }
 
-    /** 第一枪压了错包时，换台失败或不换台，再补写给客户端。头已写出就不动。 */
+    /** 仅补发首次转发明确延迟的错误响应。 */
     public void writeDeferredError(ChannelHandlerContext ctx, ProxyResult result) {
-        if (ctx == null || result == null) {
-            return;
-        }
-        if (Boolean.TRUE.equals(ctx.channel().attr(RESPONSE_STARTED).get())) {
+        if (ctx == null || result == null || !result.deferredError() || !ctx.channel().isActive()) {
             return;
         }
         if (result.timeout()) {
@@ -255,7 +316,7 @@ public class HttpProxyClient {
             return classifyWithoutWrite(cause, startNanos).partialResponse(startedStatus);
         }
         if (!writeClientError) {
-            return classifyWithoutWrite(cause, startNanos);
+            return classifyWithoutWrite(cause, startNanos).deferError();
         }
         if (cause instanceof HttpTimeoutException) {
             log.warn("Proxy request timeout, targetUrl={}", safeTarget, cause);
@@ -319,9 +380,19 @@ public class HttpProxyClient {
         return Math.max(0, (System.nanoTime() - startNanos) / 1_000_000);
     }
 
+    /** failurePhase：被网关准入控制拒绝。 */
+    static final String ADMISSION_PHASE = "ADMISSION";
+
     /** 一次代理转发的统计结果。 */
     public record ProxyResult(int statusCode, long upstreamCostMillis, boolean connectFail, boolean timeout,
-                              String responseOrigin, String failurePhase, boolean responseComplete) {
+                              String responseOrigin, String failurePhase, boolean responseComplete,
+                              boolean deferredError) {
+        public ProxyResult(int statusCode, long upstreamCostMillis, boolean connectFail, boolean timeout,
+                           String responseOrigin, String failurePhase, boolean responseComplete) {
+            this(statusCode, upstreamCostMillis, connectFail, timeout, responseOrigin, failurePhase,
+                    responseComplete, false);
+        }
+
         /** 旧插件/测试缺少来源事实时保持 UNKNOWN，不能把 503/504 本身当成原因。 */
         public ProxyResult(int statusCode, long upstreamCostMillis, boolean connectFail, boolean timeout) {
             this(statusCode, upstreamCostMillis, connectFail, timeout,
@@ -333,9 +404,23 @@ public class HttpProxyClient {
             return new ProxyResult(status, cost, false, false, "UPSTREAM", "NONE", true);
         }
 
+        /** 网关自己的准入拒绝（限流 / 总量满）：不是上游的错，不能拿去喂熔断器。 */
+        public static ProxyResult rejected(int status, long cost) {
+            return new ProxyResult(status, cost, false, false, "GATEWAY", ADMISSION_PHASE, true);
+        }
+
+        public boolean admissionRejected() {
+            return ADMISSION_PHASE.equals(failurePhase);
+        }
+
         ProxyResult failedAt(String phase) {
             return new ProxyResult(statusCode, upstreamCostMillis, "CONNECT".equals(phase) || "CONNECT_TIMEOUT".equals(phase),
-                    "UPSTREAM_TIMEOUT".equals(phase), responseOrigin, phase, responseComplete);
+                    "UPSTREAM_TIMEOUT".equals(phase), responseOrigin, phase, responseComplete, deferredError);
+        }
+
+        ProxyResult deferError() {
+            return new ProxyResult(statusCode, upstreamCostMillis, connectFail, timeout, responseOrigin, failurePhase,
+                    responseComplete, true);
         }
 
         public static ProxyResult gateway(int status, long cost, boolean connect, boolean timeout) {
@@ -463,6 +548,97 @@ public class HttpProxyClient {
         response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_JSON_UTF8);
         response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
         ctx.writeAndFlush(response);
+    }
+
+    /**
+     * 长连接被网关自己拒绝（总量满 503 / 单 IP 超限或建连过快 429）：
+     * 带随机抖动的 Retry-After，客户端（EventSource）会按该间隔重连，被拒的一批客户端不会同时回来。
+     */
+    static void writeStreamRejection(ChannelHandlerContext ctx, HttpResponseStatus status, String message,
+                                     long retryAfterSeconds) {
+        byte[] body = JsonCodec.toJson(Map.of("code", status.code(), "message", message))
+                .getBytes(StandardCharsets.UTF_8);
+        FullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, status, Unpooled.wrappedBuffer(body));
+        response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_JSON_UTF8);
+        response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
+        response.headers().set(HttpHeaderNames.RETRY_AFTER, Long.toString(retryAfterSeconds));
+        ctx.writeAndFlush(response);
+    }
+
+    /** 准入被拒的状态码和提示：单 IP 超限 / 建连过快 429，其余 503。 */
+    static HttpResponseStatus rejectionStatus(StreamAdmission.Verdict verdict) {
+        return verdict == StreamAdmission.Verdict.ADMITTED
+                ? HttpResponseStatus.SERVICE_UNAVAILABLE : HttpResponseStatus.TOO_MANY_REQUESTS;
+    }
+
+    static String rejectionMessage(StreamAdmission.Verdict verdict) {
+        return switch (verdict) {
+            case IP_LIMIT -> "Too many concurrent streams from this client";
+            case RATE_LIMIT -> "Stream connections are being created too fast";
+            case ADMITTED -> "Stream limit reached";
+        };
+    }
+
+    /** Accept 头声明要事件流：可以在碰上游之前就拒绝，重连风暴不会放大成对后端的请求风暴。 */
+    static boolean wantsEventStream(io.netty.handler.codec.http.HttpRequest request) {
+        String accept = request.headers().get(HttpHeaderNames.ACCEPT);
+        return accept != null && accept.toLowerCase(java.util.Locale.ROOT).contains("text/event-stream");
+    }
+
+    /** 启动校验：可信代理列表必须是合法的 IP / CIDR，否则抛 IllegalArgumentException。 */
+    public static void validateTrustedProxies(java.util.List<String> entries) {
+        if (entries != null) {
+            StreamAdmission.parseCidrs(String.join(",", entries));
+        }
+    }
+
+    /** 因单 IP 超限被拒的次数。 */
+    public long getStreamRejectedByIpLimit() {
+        return admission.rejectedIpLimit.sum();
+    }
+
+    /** 因建连速率超限被拒的次数。 */
+    public long getStreamRejectedByRate() {
+        return admission.rejectedRate.sum();
+    }
+
+    /** 当前持有长连接名额的客户端 IP 数。 */
+    public int getStreamTrackedIps() {
+        return admission.trackedIps();
+    }
+
+    /**
+     * 停机排空：所有 SSE / WebSocket 各自在 [0, timeout/2] 内随机时刻优雅结束，
+     * 否则几千个客户端在同一毫秒收到断开，会在同一毫秒重连。最多等 timeoutMillis。
+     */
+    public void drainAllStreams(long timeoutMillis) {
+        streams.stopAccepting();
+        streams.drain(entry -> true, Math.max(0, timeoutMillis / 2));
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (streams.size() > 0 && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    /**
+     * 入站处理器为本次请求登记的「长连接已建立」回调。
+     * 响应被识别为事件流（SSE）后触发一次：归还在途许可（避免订阅流占满整机闸门），
+     * 并把请求耗时固定在首包时刻（避免把整条流的时长记成请求延迟）。
+     */
+    public static final AttributeKey<Runnable> STREAM_STARTED_HOOK =
+            AttributeKey.valueOf("rover.proxy.streamStartedHook");
+
+    static void notifyStreamStarted(io.netty.channel.Channel channel) {
+        Runnable hook = channel.attr(STREAM_STARTED_HOOK).getAndSet(null);
+        if (hook != null) {
+            hook.run();
+        }
     }
 
     static void markResponseStarted(ChannelHandlerContext ctx, int statusCode) {

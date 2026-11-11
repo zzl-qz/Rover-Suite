@@ -323,6 +323,29 @@ public control plane. The deployer chooses hardening when exposing control ports
 - Gateway proxies WebSocket HTTP Upgrade and relays frames in both directions after the handshake. Active sessions
   are bounded by `server.maxWebSocketConnections`. Upstream WebSocket currently supports `ws://`; terminate client
   HTTPS/WSS at an outer TLS proxy.
+- Streaming metrics: for SSE, `rover_gateway_request_duration_ms` records time to the first byte, and the whole stream
+  lifetime goes to `rover_gateway_stream_duration_seconds`; a client closing its stream is not counted as an error.
+- Long-lived connection draining: when a route is removed, a route's target is removed or its weight becomes 0, an
+  instance is isolated, or an instance leaves service discovery, the SSE/WebSocket connections on it are ended
+  gracefully (SSE finishes the stream, WebSocket gets Close `1001`) so clients reconnect through the current routing.
+  Edits that keep the target (timeouts, prefixes) do not interrupt existing connections.
+- Admission control for long-lived connections (rate limit and circuit breaker are request-oriented, so streams get
+  their own gates): `server.maxStreamsPerIp` caps SSE + WebSocket per client IP, and
+  `server.streamConnectRatePerSecond` is a token bucket on connection setup to absorb reconnect storms. Rejections are
+  `429` (`503` for the global caps) with a jittered `Retry-After` so rejected clients do not come back in lockstep.
+  `Accept: text/event-stream` requests and WebSocket handshakes are rejected before the upstream is contacted; an SSE
+  request without that header can only be recognised once the upstream answers, so it is admitted at that point. Behind a
+  load balancer or CDN, configure `server.trustedProxies`; otherwise the client IP is the balancer's IP.
+  The in-process request rate limiter (`filters.rateLimit`) still applies to the handshake request, but it is keyed by
+  path or global, not per client.
+- Circuit breaker and long-lived connections: a successful SSE response header / WebSocket `101` counts as a healthy
+  upstream immediately, instead of waiting for the stream to end. Gateway-side admission rejections are never counted
+  against an instance, and a half-open probe that was rejected this way gives its probe slot back.
+- Shutdown: SSE streams and WebSocket sessions are ended gracefully at random moments within the first half of the
+  3-second drain window, so clients do not all reconnect in the same millisecond.
+- Per-route overrides: a route may set `requestTimeoutMillis` (upstream request / WebSocket handshake timeout, `1..3600000`)
+  and `streamIdleTimeoutSeconds` (SSE/WebSocket no-data timeout, `0` = unlimited, max `86400`). Omit them to use the
+  global `proxy.*` values. They apply to the default Netty outbound path only.
 - The Gateway process does not terminate client HTTPS, and the default outbound path does not speak TLS to upstreams.
 - Static upstream URLs preserve only scheme, host, and port; URL base paths are not preserved.
 

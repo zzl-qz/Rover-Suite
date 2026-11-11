@@ -140,6 +140,28 @@ public class GatewayConfig {
         putIfPositive(
                 GatewaySystemProperties.STREAM_IDLE_TIMEOUT_SECONDS,
                 gatewayProperties().getProxy().getStreamIdleTimeoutSeconds());
+        putIfPositive(
+                GatewaySystemProperties.MAX_SSE_CONNECTIONS,
+                gatewayProperties().getServer().getMaxSseConnections());
+        putIfPositive(
+                GatewaySystemProperties.WEBSOCKET_MAX_FRAME_PAYLOAD_BYTES,
+                gatewayProperties().getProxy().getWebSocketMaxFramePayloadBytes());
+        putIfPositive(
+                GatewaySystemProperties.MAX_STREAMS_PER_IP,
+                gatewayProperties().getServer().getMaxStreamsPerIp());
+        putIfPositive(
+                GatewaySystemProperties.STREAM_CONNECT_RATE_PER_SECOND,
+                gatewayProperties().getServer().getStreamConnectRatePerSecond());
+        putIfPositive(
+                GatewaySystemProperties.STREAM_CONNECT_BURST,
+                gatewayProperties().getServer().getStreamConnectBurst());
+        putIfPositive(
+                GatewaySystemProperties.STREAM_RETRY_AFTER_SECONDS,
+                gatewayProperties().getProxy().getStreamRetryAfterSeconds());
+        List<String> trusted = gatewayProperties().getServer().getTrustedProxies();
+        if (trusted != null && !trusted.isEmpty()) {
+            System.setProperty(GatewaySystemProperties.TRUSTED_PROXIES, String.join(",", trusted));
+        }
     }
 
     private static void putIfPositive(String key, int value) {
@@ -401,6 +423,16 @@ public class GatewayConfig {
         private int requestIdleTimeoutSeconds;
         /** 活跃 WebSocket 会话上限。0=默认 max(64, CPU×8) */
         private int maxWebSocketConnections;
+        /** 活跃 SSE 流上限，和在途闸门分开计数。0=默认 max(1024, CPU×128) */
+        private int maxSseConnections;
+        /** 每个客户端 IP 的 SSE + WebSocket 并发上限。0=默认 256 */
+        private int maxStreamsPerIp;
+        /** 长连接建连速率上限（每秒，全局）。0=不限 */
+        private int streamConnectRatePerSecond;
+        /** 建连令牌桶突发容量。0=速率的 2 倍 */
+        private int streamConnectBurst;
+        /** 可信代理 IP / CIDR。直连对端在其中时才采信 X-Forwarded-For 取真实客户端 IP；默认空=只认直连地址 */
+        private List<String> trustedProxies = new ArrayList<>();
     }
 
     @Data
@@ -417,6 +449,10 @@ public class GatewayConfig {
         private int idleTimeoutSeconds;
         /** SSE/WS 无数据期间的超时（秒）。0=默认 60 */
         private int streamIdleTimeoutSeconds;
+        /** WebSocket 单帧载荷上限（字节），超限以 1009 关闭。0=默认 1048576 */
+        private int webSocketMaxFramePayloadBytes;
+        /** 长连接被拒时 Retry-After 基准秒数，实际在 [基准, 2×基准] 随机。0=默认 5 */
+        private int streamRetryAfterSeconds;
     }
 
     @Data
@@ -446,6 +482,10 @@ public class GatewayConfig {
         /** 灰度粘性键所在的请求头；为空时退到客户端 IP */
         private String stickyHeader;
         private String stripPrefix;
+        /** 本路由的上游请求超时（毫秒）；不写沿用 proxy.requestTimeoutMillis */
+        private Integer requestTimeoutMillis;
+        /** 本路由 SSE/WS 无数据期间的超时（秒）；不写沿用 proxy.streamIdleTimeoutSeconds，0=不限制 */
+        private Integer streamIdleTimeoutSeconds;
     }
 
     /** 路由的一个版本目标：注册中心里的某个服务 + 分组，以及它在该路由上的权重。 */

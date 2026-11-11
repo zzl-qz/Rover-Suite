@@ -6,6 +6,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpVersion;
 import java.net.InetSocketAddress;
@@ -15,6 +16,32 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 走两个真实出站实现，验证响应来源来自实际路径，不能用造好的 ProxyResult 自证。 */
 class ProxyObservationTest {
+    @Test
+    void onlyUnsentProxyErrorsAreWrittenByRetryFallback() {
+        var channel = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+        var client = new HttpProxyClient(null);
+        try {
+            var context = channel.pipeline().firstContext();
+            client.writeDeferredError(context, HttpProxyClient.ProxyResult.rejected(429, 0));
+            client.writeDeferredError(context, HttpProxyClient.ProxyResult.upstream(200, 0));
+            assertNull(channel.readOutbound());
+
+            client.writeDeferredError(context, HttpProxyClient.ProxyResult.gateway(502, 0, true, false).deferError());
+            FullHttpResponse response = channel.readOutbound();
+            try {
+                assertNotNull(response);
+                assertEquals(502, response.status().code());
+            } finally {
+                if (response != null) {
+                    response.release();
+                }
+            }
+        } finally {
+            client.close();
+            channel.finishAndReleaseAll();
+        }
+    }
+
     @Test void upstream503And504AreNeverGatewayFailures() throws Exception {
         for (String engine : new String[]{"jdk", "netty"}) {
             var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

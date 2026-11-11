@@ -271,6 +271,12 @@ Rover-Suite 当前面向小团队的单机或可信网络部署，不是面向�
 - Gateway 只返回健康实例。当某服务的所有实例都不健康时，候选列表为空，请求得到 `503 NO_UPSTREAM`，**没有**「全不健康就退回全部缓存」的 fail-open 兜底。某个 `group`（版本）没有健康实例时同样严格 503，绝不静默改投另一个版本，因此「没有可接流实例」与「上游返回 5xx」在指标上始终可区分。
 - Gateway 代理普通 HTTP/1.1 与 SSE；SSE 依据上游 `text/event-stream` 识别，按块 flush，无总响应体大小上限，并由 `proxy.streamIdleTimeoutSeconds` 控制无数据超时。默认请求体上限 1 MiB，普通响应体硬上限 16 MiB。
 - Gateway 代理 WebSocket HTTP Upgrade，握手后双向转发帧；活跃会话数由 `server.maxWebSocketConnections` 限制。当前上游仅支持 `ws://`；客户端 HTTPS/WSS 需由外层代理终止 TLS。
+- 长连接指标：SSE 的 `rover_gateway_request_duration_ms` 只记到首包，整条流的存活时间单独记入 `rover_gateway_stream_duration_seconds`；客户端主动断开订阅不算错误。
+- 长连接排空：路由被删、路由目标被移除或权重归零、实例被隔离、实例从服务发现下线时，连在其上的 SSE/WebSocket 会被优雅结束（SSE 正常收尾、WebSocket 收到 Close `1001`），客户端重连后走最新路由。只改超时、前缀等不影响目标的编辑不会打断存量连接。
+- 长连接准入（限流、熔断是按请求设计的，长连接另有闸门）：`server.maxStreamsPerIp` 限制每个客户端 IP 的 SSE + WebSocket 并发；`server.streamConnectRatePerSecond` 是建连速率的令牌桶，用来吸收重连风暴。被拒返回 `429`（总量上限仍是 `503`），并带随机抖动的 `Retry-After`，被拒的客户端不会步调一致地回来。`Accept: text/event-stream` 的请求和 WebSocket 握手在连上游之前就被拒；不带该头的 SSE 请求只有等上游响应才能识别，在那一刻补做准入。网关前有负载均衡或 CDN 时请配置 `server.trustedProxies`，否则客户端 IP 就是负载均衡器的 IP。进程内请求限流（`filters.rateLimit`）仍会作用在握手请求上，但维度只有全局 / 路径，不区分客户端。
+- 熔断与长连接：SSE 收到响应头 / WebSocket 完成 `101` 即视为上游健康，不再等流结束；网关自己的准入拒绝不计入实例失败，半开探测被这样拒掉时会归还探测名额。
+- 停机：SSE 与 WebSocket 在 3 秒排空窗口的前一半内随机错开优雅结束，避免客户端在同一毫秒集体重连。
+- 路由级覆盖：路由可单独配置 `requestTimeoutMillis`（上游请求 / WebSocket 握手超时，`1..3600000`）和 `streamIdleTimeoutSeconds`（SSE/WS 无数据超时，`0` 表示不限，上限 `86400`）；不写则用全局 `proxy.*`。仅默认 Netty 出站生效。
 - 网关进程不终止客户端 HTTPS，也不在默认出站路径上对上游做 TLS。
 - 静态上游 URL 只保留 scheme、host 与 port，不保留 URL 基路径。
 

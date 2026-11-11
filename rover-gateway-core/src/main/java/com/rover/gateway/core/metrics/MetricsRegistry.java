@@ -50,12 +50,20 @@ public class MetricsRegistry {
 
     public void recordCompleted(com.rover.gateway.core.filter.GatewayRequestContext context) {
         if (!settings.isEnabled() || !context.markMetricsRecorded()) { return; }
-        long cost = Math.max(0, (System.nanoTime() - context.getStartNanos()) / 1_000_000);
+        // SSE 的延迟记到首包，流本身的时长单独统计，见 recordStreamEnded。
+        long cost = context.metricsLatencyMillis();
+        long upstreamCost = context.isStreaming()
+                ? Math.min(context.getUpstreamCostMillis(), cost) : context.getUpstreamCostMillis();
         var observation = context.responseObservation();
         int status = context.getStatusCode() == null ? 500 : context.getStatusCode();
         record(UNMATCHED_ROUTE.equals(observation.routeId()) ? null : observation.routeId(), status, cost, context.getUpstreamHostPort(),
-                context.getUpstreamCostMillis(), context.isUpstreamConnectFail(), context.isUpstreamTimeout(),
+                upstreamCost, context.isUpstreamConnectFail(), context.isUpstreamTimeout(),
                 observation.group());
+        if (context.isStreaming()) {
+            long durationMillis = Math.max(0, (System.nanoTime() - context.getStartNanos()) / 1_000_000);
+            streamsEnded.increment();
+            streamDurationMillisSum.add(durationMillis);
+        }
         finalResponses().record(System.currentTimeMillis(), status, cost, observation);
     }
 
@@ -129,6 +137,16 @@ public class MetricsRegistry {
 
     /** 在途上游请求数来源，由 HttpProxyClient 提供（近似连接池使用情况）。 */
     volatile IntSupplier upstreamInFlightSupplier = () -> 0;
+    /** 已结束的 SSE 流数量及其累计时长（毫秒），用来算平均流时长，不污染请求延迟。 */
+    final LongAdder streamsEnded = new LongAdder();
+    final LongAdder streamDurationMillisSum = new LongAdder();
+    /** 活跃 SSE 流 / WebSocket 会话数来源（长连接不计入在途请求）。 */
+    volatile IntSupplier activeSseSupplier = () -> 0;
+    volatile IntSupplier activeWebSocketSupplier = () -> 0;
+    /** 长连接准入拒绝：单 IP 超限 / 建连速率超限，以及当前持有名额的 IP 数。 */
+    volatile java.util.function.LongSupplier streamIpLimitRejects = () -> 0;
+    volatile java.util.function.LongSupplier streamRateRejects = () -> 0;
+    volatile IntSupplier streamTrackedIps = () -> 0;
     volatile Supplier<Map<String, Object>> discoveryStatusSupplier = () -> Map.of("supported", false);
 
     /** 路由声明版本来源：routeId -> 配置里声明的版本目标；未注入时返回空。 */
@@ -150,6 +168,20 @@ public class MetricsRegistry {
     /** 注入在途上游请求数来源（HttpProxyClient）。 */
     public void setUpstreamInFlightSupplier(IntSupplier supplier) {
         this.upstreamInFlightSupplier = supplier == null ? () -> 0 : supplier;
+    }
+
+    /** 注入长连接数量来源（SSE / WebSocket）。 */
+    public void setStreamSuppliers(IntSupplier sse, IntSupplier webSocket) {
+        this.activeSseSupplier = sse == null ? () -> 0 : sse;
+        this.activeWebSocketSupplier = webSocket == null ? () -> 0 : webSocket;
+    }
+
+    /** 注入长连接准入拒绝计数来源（单 IP 超限 / 建连过快 / 当前被跟踪的 IP 数）。 */
+    public void setStreamRejectSuppliers(
+            java.util.function.LongSupplier ipLimit, java.util.function.LongSupplier rate, IntSupplier trackedIps) {
+        this.streamIpLimitRejects = ipLimit == null ? () -> 0 : ipLimit;
+        this.streamRateRejects = rate == null ? () -> 0 : rate;
+        this.streamTrackedIps = trackedIps == null ? () -> 0 : trackedIps;
     }
 
     /** 注入服务发现状态来源，供 metrics 和 Prometheus 导出。 */

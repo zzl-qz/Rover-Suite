@@ -42,6 +42,11 @@ import lombok.extern.slf4j.Slf4j;
 public class GatewayHttpServer {
 
     /** 业务线程池最小线程数。 */
+    /**
+     * 停机时排空 SSE / WebSocket 的总时限。各连接在前一半时间内随机错开结束（避免同一刻集体重连），
+     * 后一半留给两端应答 Close。
+     */
+    private static final long STREAM_DRAIN_TIMEOUT_MILLIS = 3_000L;
     private static final int MIN_BIZ_THREADS = 4;
 
     /**
@@ -384,8 +389,14 @@ public class GatewayHttpServer {
 
     /** 关闭 Netty 通道、线程池和服务发现客户端。 */
     public void shutdown() {
+        // 先停止接新连接，再排空长连接，最后才关事件循环（和 Envoy/Nginx 的 drain 顺序一致）。
         if (serverChannel != null) {
             serverChannel.close();
+        }
+        try {
+            runtime.drainLongLivedConnections(STREAM_DRAIN_TIMEOUT_MILLIS);
+        } catch (Exception ex) {
+            log.warn("排空长连接失败", ex);
         }
         if (workerGroup != null) {
             workerGroup.shutdownGracefully();

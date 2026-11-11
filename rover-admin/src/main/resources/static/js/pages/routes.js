@@ -9,6 +9,7 @@ const EMPTY_ROUTE_FORM = {
     // 原路由只写了单个 targetUrl 时，保存仍写回 targetUrl，避免预览里冒出无意义的差异
     keepSingleTargetUrl: false,
     targets: [], stickyHeader: '', stripPrefix: '',
+    requestTimeoutMillis: null, streamIdleTimeoutSeconds: null,
     upstreamKind: 'discovery',
 };
 window.RoverAdminPages.routes = {
@@ -218,6 +219,8 @@ window.RoverAdminPages.routes = {
                     targets: targets.length ? targets : [{ serviceName: '', group: '', weight: 100 }],
                     stickyHeader: route.stickyHeader || '',
                     stripPrefix: route.stripPrefix || '',
+                    requestTimeoutMillis: route.requestTimeoutMillis ?? null,
+                    streamIdleTimeoutSeconds: route.streamIdleTimeoutSeconds ?? null,
                     upstreamKind: hasStatic ? 'static' : (this.dynamicDiscovery ? 'discovery' : 'static'),
                 };
             } else {
@@ -320,6 +323,12 @@ window.RoverAdminPages.routes = {
                 targets: [],
                 stickyHeader: '',
             };
+            if (Number.isInteger(form.requestTimeoutMillis)) {
+                payload.requestTimeoutMillis = form.requestTimeoutMillis;
+            }
+            if (Number.isInteger(form.streamIdleTimeoutSeconds)) {
+                payload.streamIdleTimeoutSeconds = form.streamIdleTimeoutSeconds;
+            }
             if (this.showDiscoveryFields) {
                 const targets = form.targets
                     .filter(t => t.serviceName && String(t.serviceName).trim())

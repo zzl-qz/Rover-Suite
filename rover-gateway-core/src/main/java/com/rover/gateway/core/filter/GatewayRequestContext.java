@@ -201,6 +201,29 @@ public class GatewayRequestContext implements RequestContext {
         this.startMillis = System.currentTimeMillis();
     }
 
+    /** 事件流响应头发出时刻；0 表示不是流，或还没开始推送。 */
+    private volatile long streamStartedNanos;
+
+    /** 代理层识别出 SSE 后调用：把本次请求的延迟口径固定在首包，之后的推送时长不再计入延迟。 */
+    public void markStreamStarted() {
+        if (streamStartedNanos == 0) {
+            streamStartedNanos = System.nanoTime();
+        }
+    }
+
+    public boolean isStreaming() {
+        return streamStartedNanos != 0;
+    }
+
+    /**
+     * 指标和延迟分位用的耗时。普通请求是请求总耗时；SSE 是到首包的耗时。
+     * 否则一条挂 10 分钟的订阅流会被记成「一次耗时 10 分钟的请求」，把该路由的 P99 拉到天上。
+     */
+    public long metricsLatencyMillis() {
+        long end = streamStartedNanos != 0 ? streamStartedNanos : System.nanoTime();
+        return Math.max(0, (end - startNanos) / 1_000_000);
+    }
+
     /** @param key 属性名 @return 属性值，不存在时 null */
     @Override
     public Object getAttribute(String key) {

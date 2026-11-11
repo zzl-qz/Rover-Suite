@@ -162,8 +162,21 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             return;
         }
 
+        // 许可只能还一次：SSE 识别后会提前还，链路结束时还会再走一遍，用标志位去重。
+        java.util.concurrent.atomic.AtomicBoolean permitReturned = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable permitRelease = () -> {
+            if (permitReturned.compareAndSet(false, true)) {
+                runtime.releaseProcessingPermit();
+            }
+        };
+
         runtime.getMetricsRegistry().requestStarted(); // 在途数量加1，给仪表盘使用的
         GatewayRequestContext context = new GatewayRequestContext(ctx, request, requestPath, maxBodyBytes);
+        // 代理层识别出 SSE 后触发：延迟口径固定在首包，同时提前归还许可。
+        ctx.channel().attr(HttpProxyClient.STREAM_STARTED_HOOK).set(() -> {
+            context.markStreamStarted();
+            permitRelease.run();
+        });
         boolean traceOn = runtime.getTraceSettings().isEnabled();
         context.setTraceEnabled(traceOn);
         attachTraceId(request, context, traceOn);
@@ -182,14 +195,16 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             } catch (Exception err) {
                 chainFuture = CompletableFuture.failedFuture(err);
             }
-            chainFuture.whenComplete((ignored, err) -> finishBusiness(ctx, context, requestPath, err));
+            chainFuture.whenComplete((ignored, err) ->
+                    finishBusiness(ctx, context, requestPath, err, permitRelease));
             handedOff = true;
         } finally {
             if (!handedOff) {
                 context.getBodyPipe().abort();
                 clearInbound(ctx);
+                ctx.channel().attr(HttpProxyClient.STREAM_STARTED_HOOK).set(null);
                 releaseOccupy(ctx.channel());
-                runtime.releaseProcessingPermit();
+                permitRelease.run();
             }
         }
     }
@@ -232,7 +247,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             ChannelHandlerContext ctx,
             GatewayRequestContext context,
             String requestPath,
-            Throwable err) {
+            Throwable err,
+            Runnable permitRelease) {
         try {
             if (err != null) {
                 log.warn("Gateway filter chain error, requestPath={}", requestPath, err);
@@ -243,12 +259,13 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         } finally {
             context.getBodyPipe().abort();
             clearInbound(ctx);
+            ctx.channel().attr(HttpProxyClient.STREAM_STARTED_HOOK).set(null);
             releaseOccupy(ctx.channel());
             runtime.getMetricsRegistry().requestFinished();
             try { runtime.getMetricsRegistry().recordCompleted(context); }
             catch (Exception statsError) { log.warn("Final response metrics failed", statsError); }
             recordTraceIfNeeded(context);
-            runtime.releaseProcessingPermit();
+            permitRelease.run();
         }
     }
 

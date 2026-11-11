@@ -77,6 +77,22 @@ public class RouteValidator {
             }
         }
         validateStickyHeader(route);
+        validateTimeouts(route);
+    }
+
+    /** 路由级超时：null 沿用全局；请求超时必须为正，流空闲超时允许 0（不限制）。 */
+    private void validateTimeouts(RouteConfig route) {
+        Integer request = route.getRequestTimeoutMillis();
+        if (request != null && (request <= 0 || request > RouteConfig.MAX_REQUEST_TIMEOUT_MILLIS)) {
+            throw new IllegalArgumentException("requestTimeoutMillis 必须在 1~"
+                    + RouteConfig.MAX_REQUEST_TIMEOUT_MILLIS + " 之间: " + route.getBusinessPrefix());
+        }
+        Integer idle = route.getStreamIdleTimeoutSeconds();
+        if (idle != null && (idle < 0 || idle > RouteConfig.MAX_STREAM_IDLE_TIMEOUT_SECONDS)) {
+            throw new IllegalArgumentException("streamIdleTimeoutSeconds 必须在 0~"
+                    + RouteConfig.MAX_STREAM_IDLE_TIMEOUT_SECONDS + " 之间（0 表示不限制）: "
+                    + route.getBusinessPrefix());
+        }
     }
 
     /**
@@ -184,6 +200,8 @@ public class RouteValidator {
         copy.setTargetUrl(trimToNull(route.getTargetUrl()));
         copy.setStickyHeader(trimToNull(route.getStickyHeader()));
         copy.setStripPrefix(RouteConfig.normalizePrefix(route.getStripPrefix()));
+        copy.setRequestTimeoutMillis(route.getRequestTimeoutMillis());
+        copy.setStreamIdleTimeoutSeconds(route.getStreamIdleTimeoutSeconds());
         List<String> urls = new ArrayList<>();
         if (route.getTargetUrls() != null) {
             for (String raw : route.getTargetUrls()) {

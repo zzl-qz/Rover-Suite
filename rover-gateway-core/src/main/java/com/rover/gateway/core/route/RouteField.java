@@ -10,6 +10,8 @@ public enum RouteField {
     TARGETS("targets"),
     STICKY_HEADER("stickyHeader"),
     STRIP_PREFIX("stripPrefix"),
+    REQUEST_TIMEOUT_MILLIS("requestTimeoutMillis"),
+    STREAM_IDLE_TIMEOUT_SECONDS("streamIdleTimeoutSeconds"),
 
     /** targets 数组内单个元素的字段名。 */
     TARGET_SERVICE_NAME("serviceName"),

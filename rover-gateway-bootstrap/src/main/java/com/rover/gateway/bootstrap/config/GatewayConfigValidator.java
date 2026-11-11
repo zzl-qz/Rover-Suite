@@ -44,6 +44,19 @@ final class GatewayConfigValidator {
         validateNotNegative("server.maxInflight", gateway.getServer().getMaxInflight());
         validateNotNegative("server.idleTimeoutSeconds", gateway.getServer().getIdleTimeoutSeconds());
         validateNotNegative("server.maxWebSocketConnections", gateway.getServer().getMaxWebSocketConnections());
+        validateNotNegative("server.maxSseConnections", gateway.getServer().getMaxSseConnections());
+        validateNotNegative("proxy.webSocketMaxFramePayloadBytes",
+                gateway.getProxy().getWebSocketMaxFramePayloadBytes());
+        validateNotNegative("server.maxStreamsPerIp", gateway.getServer().getMaxStreamsPerIp());
+        validateNotNegative("server.streamConnectRatePerSecond", gateway.getServer().getStreamConnectRatePerSecond());
+        validateNotNegative("server.streamConnectBurst", gateway.getServer().getStreamConnectBurst());
+        validateNotNegative("proxy.streamRetryAfterSeconds", gateway.getProxy().getStreamRetryAfterSeconds());
+        try {
+            com.rover.gateway.core.proxy.HttpProxyClient.validateTrustedProxies(
+                    gateway.getServer().getTrustedProxies());
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException("server.trustedProxies: " + invalid.getMessage(), invalid);
+        }
         validateNotNegative("server.requestIdleTimeoutSeconds", gateway.getServer().getRequestIdleTimeoutSeconds());
         validateNotNegative("proxy.idleTimeoutSeconds", gateway.getProxy().getIdleTimeoutSeconds());
         validateNotNegative("proxy.streamIdleTimeoutSeconds", gateway.getProxy().getStreamIdleTimeoutSeconds());

@@ -15,6 +15,7 @@ import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
 import com.rover.gateway.core.metrics.MetricsRegistry;
 import com.rover.gateway.core.proxy.HttpProxyClient;
 import com.rover.gateway.core.proxy.InboundBodyPipe;
+import com.rover.gateway.core.proxy.ProxyOptions;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteMatcher;
 import com.rover.gateway.core.route.RouteInstanceIsolationStore;
@@ -28,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -261,19 +263,33 @@ public class RouteAndProxyFilter implements Filter {
         if (loadBalancer != null && instance != null) {
             loadBalancer.onStart(instance);
         }
+        // 熔断结果只报一次。长连接的请求要几小时才「完成」，握手成功那一刻就该报健康：
+        // 否则半开探测恰好是一条 SSE 时，实例会在整条流存活期间一直卡在半开。
+        AtomicBoolean breakerReported = new AtomicBoolean();
+        Runnable established = () -> {
+            if (circuitBreaker != null && instance != null && breakerReported.compareAndSet(false, true)) {
+                circuitBreaker.onResult(instance, true);
+            }
+        };
         return proxyClient
                 .forwardAsync(
                         gatewayContext.getChannelContext(),
                         gatewayContext.getRequest(),
                         targetUrl,
                         gatewayContext.getBodyPipe(),
-                        writeClientError)
+                        writeClientError,
+                        proxyOptions(route, chosen.target(), established))
                 .whenComplete((result, err) -> {
                     if (loadBalancer != null && instance != null) {
                         loadBalancer.onComplete(instance);
                     }
-                    if (circuitBreaker != null && instance != null) {
-                        circuitBreaker.onResult(instance, isUpstreamAlive(result, err));
+                    if (circuitBreaker != null && instance != null && breakerReported.compareAndSet(false, true)) {
+                        if (err == null && result != null && result.admissionRejected()) {
+                            // 网关自己的准入拒绝不是上游的错，也不是上游健康的证据
+                            circuitBreaker.onAbandoned(instance);
+                        } else {
+                            circuitBreaker.onResult(instance, isUpstreamAlive(result, err));
+                        }
                     }
                 })
                 .thenApply(result -> {
@@ -282,9 +298,21 @@ public class RouteAndProxyFilter implements Filter {
                 });
     }
 
+    /** 路由级超时覆盖，以及这条请求若变成长连接时的归属（用于实例下线、路由变更时定向排空）。 */
+    private static ProxyOptions proxyOptions(RouteConfig route, RouteTarget target, Runnable onEstablished) {
+        return new ProxyOptions(
+                route.getRequestTimeoutMillis(),
+                route.getStreamIdleTimeoutSeconds(),
+                new ProxyOptions.StreamOwner(
+                        route.getResourceUid(), route.getId(), route.getGeneration(),
+                        target == null ? null : target.serviceName(),
+                        target == null ? null : target.group()),
+                onEstablished);
+    }
+
     /** 只救连不上，而且 body 还在。请求超时、5xx、已经发出去的都不换台。 */
     static boolean shouldRetry(boolean enabled, HttpProxyClient.ProxyResult result, InboundBodyPipe body) {
-        if (!enabled || result == null || !result.connectFail() || result.timeout()) {
+        if (!enabled || result == null || !result.deferredError() || !result.connectFail() || result.timeout()) {
             return false;
         }
         return body != null && body.canReplay();

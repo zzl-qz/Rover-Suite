@@ -13,6 +13,8 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
+import io.netty.buffer.Unpooled;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
@@ -22,6 +24,7 @@ import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.flow.FlowControlHandler;
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
@@ -52,17 +55,26 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 final class WebSocketProxyClient {
 
-    private static final int MAX_FRAME_PAYLOAD_BYTES = 1_048_576;
+    private static final long CLOSE_HANDSHAKE_TIMEOUT_SECONDS = 5;
+    /** RFC 6455 状态码 1001 Going Away：网关停机时通知两端。 */
+    private static final int CLOSE_GOING_AWAY = 1001;
 
     private final int connectTimeoutMillis;
     private final int handshakeTimeoutMillis;
     private final int maxConnections;
     private final int streamIdleTimeoutSeconds;
+    /** 单帧载荷上限；超限由解码器按 RFC 以 1009 关闭会话。 */
+    private final int maxFramePayloadBytes;
+    private final LongLivedRegistry registry;
+    private final StreamAdmission admission;
     private final AtomicInteger activeConnections = new AtomicInteger();
     private final Set<Session> sessions = ConcurrentHashMap.newKeySet();
     private volatile EventLoopGroup fallbackGroup;
 
-    WebSocketProxyClient(int connectTimeoutMillis, int handshakeTimeoutMillis) {
+    WebSocketProxyClient(int connectTimeoutMillis, int handshakeTimeoutMillis, LongLivedRegistry registry,
+                         StreamAdmission admission) {
+        this.registry = registry;
+        this.admission = admission;
         this.connectTimeoutMillis = connectTimeoutMillis;
         this.handshakeTimeoutMillis = handshakeTimeoutMillis;
         this.maxConnections = GatewayDefaults.intPropertyOrDefault(
@@ -71,6 +83,32 @@ final class WebSocketProxyClient {
         this.streamIdleTimeoutSeconds = Integer.getInteger(
                 GatewaySystemProperties.STREAM_IDLE_TIMEOUT_SECONDS,
                 GatewayDefaults.STREAM_IDLE_TIMEOUT_SECONDS);
+        this.maxFramePayloadBytes = GatewayDefaults.intPropertyOrDefault(
+                GatewaySystemProperties.WEBSOCKET_MAX_FRAME_PAYLOAD_BYTES,
+                GatewayDefaults.WEBSOCKET_MAX_FRAME_PAYLOAD_BYTES);
+    }
+
+    int activeConnectionCount() {
+        return activeConnections.get();
+    }
+
+    /**
+     * 停机排空：给每个会话的两端发 Close 1001，等对端应答（由 RelayHandler 收尾），
+     * 超时仍未结束的会话在随后的 {@link #close()} 里强制断开。
+     */
+    void drain(long timeoutMillis) {
+        for (Session session : sessions) {
+            session.sendGoingAway();
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (!sessions.isEmpty() && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     static boolean isWebSocketRequest(HttpRequest request) {
@@ -84,8 +122,12 @@ final class WebSocketProxyClient {
             HttpRequest request,
             String targetUrl,
             InboundBodyPipe body,
-            boolean writeClientError) {
+            boolean writeClientError,
+            ProxyOptions options) {
         long startNanos = System.nanoTime();
+        // 路由级覆盖：空闲超时（0=不限）和握手超时
+        int sessionIdleSeconds = options.streamIdleOr(streamIdleTimeoutSeconds);
+        int sessionHandshakeMillis = (int) Math.min(Integer.MAX_VALUE, options.requestTimeoutOr(handshakeTimeoutMillis));
         CompletableFuture<HttpProxyClient.ProxyResult> result = new CompletableFuture<>();
         if (!"GET".equalsIgnoreCase(request.method().name()) || hasRequestBody(request)) {
             body.abort();
@@ -93,12 +135,41 @@ final class WebSocketProxyClient {
             result.complete(HttpProxyClient.ProxyResult.gateway(400, elapsedMillis(startNanos), false, false));
             return result;
         }
-        if (!reserveConnection()) {
-            writeError(clientCtx, HttpResponseStatus.SERVICE_UNAVAILABLE, "WebSocket connection limit reached");
-            result.complete(HttpProxyClient.ProxyResult.gateway(503, elapsedMillis(startNanos), false, false));
+        String version = request.headers().get(HttpHeaderNames.SEC_WEBSOCKET_VERSION);
+        if (version != null && !WebSocketVersion.V13.toHttpHeaderValue().equals(version.trim())) {
+            // RFC 6455 4.4：版本不支持回 426，并在 Sec-WebSocket-Version 里告知支持的版本。
+            body.abort();
+            HttpProxyClient.markResponseStarted(clientCtx, 426);
+            io.netty.handler.codec.http.DefaultFullHttpResponse upgradeRequired =
+                    new io.netty.handler.codec.http.DefaultFullHttpResponse(
+                            HttpVersion.HTTP_1_1, HttpResponseStatus.UPGRADE_REQUIRED, Unpooled.EMPTY_BUFFER);
+            upgradeRequired.headers()
+                    .set(HttpHeaderNames.SEC_WEBSOCKET_VERSION, WebSocketVersion.V13.toHttpHeaderValue())
+                    .setInt(HttpHeaderNames.CONTENT_LENGTH, 0);
+            clientCtx.writeAndFlush(upgradeRequired);
+            result.complete(HttpProxyClient.ProxyResult.gateway(426, elapsedMillis(startNanos), false, false));
             return result;
         }
-        AtomicBoolean slotReleased = new AtomicBoolean();
+        // 准入：单 IP 并发 + 建连速率。WebSocket 在 Upgrade 头里就知道是长连接，握手前就能拒绝，不碰上游
+        StreamAdmission.Decision decision = admission.admit(
+                admission.clientIp(clientCtx.channel().remoteAddress(), request.headers()));
+        if (!decision.admitted()) {
+            body.abort();
+            HttpResponseStatus status = HttpProxyClient.rejectionStatus(decision.verdict());
+            HttpProxyClient.writeStreamRejection(clientCtx, status,
+                    HttpProxyClient.rejectionMessage(decision.verdict()), admission.retryAfterSeconds());
+            result.complete(HttpProxyClient.ProxyResult.rejected(status.code(), elapsedMillis(startNanos)));
+            return result;
+        }
+        if (!reserveConnection()) {
+            decision.permit().release();
+            body.abort();
+            HttpProxyClient.writeStreamRejection(clientCtx, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                    "WebSocket connection limit reached", admission.retryAfterSeconds());
+            result.complete(HttpProxyClient.ProxyResult.rejected(503, elapsedMillis(startNanos)));
+            return result;
+        }
+        Slot slotReleased = new Slot(decision.permit());
         java.util.concurrent.atomic.AtomicReference<Channel> upstreamRef = new java.util.concurrent.atomic.AtomicReference<>();
         clientCtx.channel().closeFuture().addListener(ignored -> {
             Channel upstream = upstreamRef.get();
@@ -128,7 +199,7 @@ final class WebSocketProxyClient {
         HttpHeaders extraHeaders = copyHandshakeHeaders(request.headers());
         String protocols = request.headers().get(HttpHeaderNames.SEC_WEBSOCKET_PROTOCOL);
         WebSocketClientHandshaker handshaker = WebSocketClientHandshakerFactory.newHandshaker(
-                upstreamUri, WebSocketVersion.V13, protocols, false, extraHeaders, MAX_FRAME_PAYLOAD_BYTES);
+                upstreamUri, WebSocketVersion.V13, protocols, false, extraHeaders, maxFramePayloadBytes);
         EventLoop loop = outboundLoop(clientCtx);
         int port = upstreamUri.getPort() > 0 ? upstreamUri.getPort() : 80;
         Bootstrap bootstrap = new Bootstrap()
@@ -146,8 +217,8 @@ final class WebSocketProxyClient {
                                 .addLast(new HttpObjectAggregator(8192))
                                 .addLast(new UpstreamHandshakeHandler(
                                         clientCtx, request, handshaker, result, startNanos, targetUrl,
-                                        writeClientError, slotReleased, streamIdleTimeoutSeconds,
-                                        handshakeTimeoutMillis));
+                                        writeClientError, slotReleased, sessionIdleSeconds,
+                                        sessionHandshakeMillis, options));
                     }
                 });
 
@@ -155,19 +226,22 @@ final class WebSocketProxyClient {
             bootstrap.connect().addListener(connect -> {
                 if (!connect.isSuccess()) {
                     releaseReservation(slotReleased);
+                    if (result.isDone()) {
+                        return;
+                    }
                     Throwable cause = connect.cause();
                     boolean connectionFailure = cause instanceof ConnectException
                             || cause instanceof TimeoutException
                             || cause.getClass().getName().contains("ConnectTimeout");
                     HttpProxyClient.ProxyResult failure = HttpProxyClient.ProxyResult.gateway(
-                            connectionFailure ? 502 : 502,
+                            502,
                             elapsedMillis(startNanos), connectionFailure, connectionFailure)
                             .failedAt(HttpProxyClient.failurePhase(cause));
                     if (writeClientError) {
                         HttpProxyClient.writeProxyError(clientCtx, HttpResponseStatus.BAD_GATEWAY,
                                 "WebSocket upstream connection failed");
                     }
-                    result.complete(failure);
+                    result.complete(writeClientError ? failure : failure.deferError());
                     return;
                 }
                 Channel upstream = ((ChannelFuture) connect).channel();
@@ -188,8 +262,9 @@ final class WebSocketProxyClient {
                 HttpProxyClient.writeProxyError(clientCtx, HttpResponseStatus.BAD_GATEWAY,
                         "WebSocket upstream connection failed");
             }
-            result.complete(HttpProxyClient.ProxyResult.gateway(502, elapsedMillis(startNanos), true, false)
-                    .failedAt(HttpProxyClient.failurePhase(error)));
+            HttpProxyClient.ProxyResult failure = HttpProxyClient.ProxyResult.gateway(
+                    502, elapsedMillis(startNanos), true, false).failedAt(HttpProxyClient.failurePhase(error));
+            result.complete(writeClientError ? failure : failure.deferError());
         }
         return result;
     }
@@ -221,9 +296,19 @@ final class WebSocketProxyClient {
         activeConnections.updateAndGet(value -> Math.max(0, value - 1));
     }
 
-    private void releaseReservation(AtomicBoolean slotReleased) {
-        if (slotReleased.compareAndSet(false, true)) {
+    private void releaseReservation(Slot slot) {
+        if (slot.compareAndSet(false, true)) {
             releaseReservation();
+            slot.permit.release();
+        }
+    }
+
+    /** 一个 WebSocket 会话占的两种名额（总量 + 单 IP）；置位即表示已归还，保证只还一次。 */
+    private static final class Slot extends AtomicBoolean {
+        private final StreamAdmission.Permit permit;
+
+        private Slot(StreamAdmission.Permit permit) {
+            this.permit = permit;
         }
     }
 
@@ -240,6 +325,17 @@ final class WebSocketProxyClient {
             fallbackGroup = IoTransport.current().newGroup(1);
         }
         return fallbackGroup;
+    }
+
+    /** 拷一份空 body 的完整请求，只给服务端握手读头。 */
+    private static FullHttpRequest clientHandshakeRequest(HttpRequest request) {
+        DefaultFullHttpRequest full = new DefaultFullHttpRequest(
+                request.protocolVersion(),
+                request.method(),
+                request.uri(),
+                Unpooled.EMPTY_BUFFER);
+        full.headers().set(request.headers());
+        return full;
     }
 
     private static boolean hasRequestBody(HttpRequest request) {
@@ -295,9 +391,11 @@ final class WebSocketProxyClient {
         private final String targetUrl;
         private final boolean writeClientError;
         private final AtomicBoolean completed = new AtomicBoolean();
-        private final AtomicBoolean slotReleased;
+        private final Slot slotReleased;
         private final int streamIdleTimeoutSeconds;
         private final int handshakeTimeoutMillis;
+        private final ProxyOptions.StreamOwner owner;
+        private final ProxyOptions options;
         private ScheduledFuture<?> handshakeTimeout;
         private Channel upstream;
 
@@ -309,9 +407,12 @@ final class WebSocketProxyClient {
                 long startNanos,
                 String targetUrl,
                 boolean writeClientError,
-                AtomicBoolean slotReleased,
+                Slot slotReleased,
                 int streamIdleTimeoutSeconds,
-                int handshakeTimeoutMillis) {
+                int handshakeTimeoutMillis,
+                ProxyOptions options) {
+            this.options = options;
+            this.owner = options.owner();
             this.clientCtx = clientCtx;
             this.inboundRequest = inboundRequest;
             this.clientHandshaker = clientHandshaker;
@@ -337,7 +438,6 @@ final class WebSocketProxyClient {
         public void channelRead(ChannelHandlerContext ctx, Object msg) {
             try {
                 if (!(msg instanceof FullHttpResponse response)) {
-                    ReferenceCountUtil.release(msg);
                     fail(ctx, new IOException("invalid WebSocket handshake response"));
                     return;
                 }
@@ -354,47 +454,89 @@ final class WebSocketProxyClient {
                 }
                 String selectedProtocol = clientHandshaker.actualSubprotocol();
                 WebSocketServerHandshakerFactory factory = new WebSocketServerHandshakerFactory(
-                        "ws://localhost" + inboundRequest.uri(), selectedProtocol, false, MAX_FRAME_PAYLOAD_BYTES);
+                        "ws://localhost" + inboundRequest.uri(), selectedProtocol, false, maxFramePayloadBytes);
                 WebSocketServerHandshaker serverHandshaker = factory.newHandshaker(inboundRequest);
                 if (serverHandshaker == null) {
                     fail(ctx, new IOException("unsupported WebSocket version"));
                     return;
                 }
-                Session session = new Session(upstream, clientCtx.channel(), slotReleased);
+                Session session = new Session(upstream, clientCtx.channel(), slotReleased, streamIdleTimeoutSeconds);
+                session.registration = registry.register(
+                        LongLivedRegistry.Kind.WEBSOCKET, owner, LongLivedRegistry.hostPortOf(targetUrl),
+                        upstream, session::sendGoingAway);
+                if (session.registration == null) {
+                    rejectUnavailableStream();
+                    return;
+                }
                 sessions.add(session);
+                // 101 和首帧可能随同一批字节到达。暂停读取，让已解码的帧排队，等下游握手成功再转发。
+                upstream.config().setAutoRead(false);
+                ctx.pipeline().replace(this, null, new FlowControlHandler());
                 if (streamIdleTimeoutSeconds > 0) {
                     upstream.pipeline().addLast(new IdleStateHandler(
                             streamIdleTimeoutSeconds, 0, 0, TimeUnit.SECONDS));
                 }
-                upstream.pipeline().addLast(new RelayHandler(session, upstream, clientCtx.channel()));
-                clientCtx.channel().eventLoop().execute(() -> {
-                    if (!clientCtx.channel().isActive()) {
-                        session.close();
-                        fail(ctx, new IOException("WebSocket client disconnected during handshake"));
-                        return;
-                    }
-                    prepareClientPipeline(clientCtx);
-                    HttpProxyClient.markResponseStarted(clientCtx, 101);
-                    serverHandshaker.handshake(clientCtx.channel(), inboundRequest).addListener(handshake -> {
-                        if (!handshake.isSuccess()) {
-                            session.close();
-                            fail(ctx, handshake.cause());
-                            return;
-                        }
-                        if (!completed.compareAndSet(false, true)) {
-                            session.close();
-                            return;
-                        }
-                        clientCtx.pipeline().addLast(new RelayHandler(session, clientCtx.channel(), upstream));
-                        result.complete(HttpProxyClient.ProxyResult.upstream(101, elapsedMillis(startNanos)));
-                        cancelHandshakeTimeout();
-                        log.debug("WebSocket proxy established target={}, active={}",
-                                HttpProxyClient.redactTargetUrl(targetUrl), activeConnections.get());
-                    });
-                });
+                upstream.pipeline().addLast(new RelayHandler(session, clientCtx.channel()));
+                session.watchChannelClosures();
+                clientCtx.channel().eventLoop().execute(() -> handshakeClient(ctx, serverHandshaker, session));
             } finally {
                 ReferenceCountUtil.release(msg);
             }
+        }
+
+        private void handshakeClient(ChannelHandlerContext ctx, WebSocketServerHandshaker handshaker, Session session) {
+            Channel downstream = clientCtx.channel();
+            if (!downstream.isActive() || !upstream.isActive() || result.isDone()) {
+                session.close();
+                return;
+            }
+            // 入站是流式 HttpRequest，结束块已经被消费。完整请求避免 Netty 再次等 LastHttpContent。
+            FullHttpRequest handshakeRequest = clientHandshakeRequest(inboundRequest);
+            try {
+                prepareClientPipeline(clientCtx, streamIdleTimeoutSeconds);
+                ChannelFuture handshakeFuture = handshaker.handshake(downstream, handshakeRequest);
+                if (!handshakeFuture.isDone() || handshakeFuture.isSuccess()) {
+                    HttpProxyClient.markResponseStarted(clientCtx, 101);
+                }
+                handshakeFuture.addListener(handshake -> {
+                    if (!handshake.isSuccess()) {
+                        fail(ctx, handshake.cause());
+                        session.close();
+                        return;
+                    }
+                    if (!completed.compareAndSet(false, true)) {
+                        session.close();
+                        return;
+                    }
+                    downstream.pipeline().addLast(new RelayHandler(session, upstream));
+                    session.established = true;
+                    cancelHandshakeTimeout();
+                    options.established();
+                    result.complete(HttpProxyClient.ProxyResult.upstream(101, elapsedMillis(startNanos)));
+                    upstream.eventLoop().execute(() -> upstream.config().setAutoRead(downstream.isWritable()));
+                    log.debug("WebSocket proxy established target={}, active={}",
+                            HttpProxyClient.redactTargetUrl(targetUrl), activeConnections.get());
+                });
+            } catch (RuntimeException error) {
+                fail(ctx, error);
+                session.close();
+            } finally {
+                handshakeRequest.release();
+            }
+        }
+
+        private void rejectUnavailableStream() {
+            if (!completed.compareAndSet(false, true)) {
+                return;
+            }
+            releaseSlot();
+            cancelHandshakeTimeout();
+            if (clientCtx.channel().isActive()) {
+                HttpProxyClient.writeStreamRejection(clientCtx, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                        "Stream route is no longer available", admission.retryAfterSeconds());
+            }
+            result.complete(HttpProxyClient.ProxyResult.rejected(503, elapsedMillis(startNanos)));
+            upstream.close();
         }
 
         private void forwardHandshakeRejection(FullHttpResponse response) {
@@ -435,9 +577,10 @@ final class WebSocketProxyClient {
                     HttpProxyClient.writeProxyError(clientCtx, HttpResponseStatus.BAD_GATEWAY,
                             "WebSocket upstream handshake failed");
                 }
-                result.complete(HttpProxyClient.ProxyResult.gateway(
+                HttpProxyClient.ProxyResult failure = HttpProxyClient.ProxyResult.gateway(
                         502, elapsedMillis(startNanos), connectionFailure, connectionFailure)
-                        .failedAt(HttpProxyClient.failurePhase(cause)));
+                        .failedAt(HttpProxyClient.failurePhase(cause));
+                result.complete(writeClientError ? failure : failure.deferError());
             } else {
                 clientCtx.close();
                 result.complete(HttpProxyClient.ProxyResult.gateway(502, elapsedMillis(startNanos), false, false));
@@ -469,7 +612,7 @@ final class WebSocketProxyClient {
         }
     }
 
-    private void prepareClientPipeline(ChannelHandlerContext clientCtx) {
+    private void prepareClientPipeline(ChannelHandlerContext clientCtx, int streamIdleTimeoutSeconds) {
         var pipeline = clientCtx.pipeline();
         if (pipeline.get("inboundIdleCloser") != null) {
             pipeline.remove("inboundIdleCloser");
@@ -487,13 +630,61 @@ final class WebSocketProxyClient {
     private final class Session {
         private final Channel upstream;
         private final Channel downstream;
-        private final AtomicBoolean slotReleased;
+        private final Slot slotReleased;
         private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicBoolean closeFrameRelayed = new AtomicBoolean();
+        private final AtomicBoolean draining = new AtomicBoolean();
+        private final java.util.concurrent.atomic.AtomicInteger drainAcks =
+                new java.util.concurrent.atomic.AtomicInteger();
+        /** 客户端侧握手完成、编码器就位之后才能写 Close 帧。 */
+        private volatile boolean established;
 
-        private Session(Channel upstream, Channel downstream, AtomicBoolean slotReleased) {
+        /** 停机、实例下线、路由撤销时给两端各发一个 Close 1001，之后收到两端应答（或超时）再关。 */
+        private void sendGoingAway() {
+            if (closed.get() || !draining.compareAndSet(false, true)) {
+                return;
+            }
+            if (!established) {
+                close();
+                return;
+            }
+            closeFrameRelayed.set(true);
+            for (Channel channel : new Channel[] {downstream, upstream}) {
+                if (channel.isActive()) {
+                    channel.writeAndFlush(new CloseWebSocketFrame(CLOSE_GOING_AWAY, "gateway draining"));
+                }
+            }
+            // 对端不回 Close 也不能一直挂着：到点强制回收。
+            try {
+                downstream.eventLoop().schedule(this::close, CLOSE_HANDSHAKE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (RuntimeException eventLoopTerminated) {
+                close();
+            }
+        }
+
+        // 任一方向有帧就算会话活跃：只推送或只上传的连接，另一侧的 channel 本来就读不到数据。
+        private volatile long lastActivityNanos = System.nanoTime();
+
+        private void touch() {
+            lastActivityNanos = System.nanoTime();
+        }
+
+        private boolean idleLongerThan(long timeoutSeconds) {
+            return System.nanoTime() - lastActivityNanos >= TimeUnit.SECONDS.toNanos(timeoutSeconds);
+        }
+
+        /** 本会话生效的空闲超时（路由级覆盖后的值），0 表示不限制。 */
+        private final int idleSeconds;
+        private volatile LongLivedRegistry.Registration registration;
+
+        private Session(Channel upstream, Channel downstream, Slot slotReleased, int idleSeconds) {
+            this.idleSeconds = idleSeconds;
             this.upstream = upstream;
             this.downstream = downstream;
             this.slotReleased = slotReleased;
+        }
+
+        private void watchChannelClosures() {
             upstream.closeFuture().addListener(ignored -> close());
             downstream.closeFuture().addListener(ignored -> close());
         }
@@ -503,11 +694,13 @@ final class WebSocketProxyClient {
                 return;
             }
             sessions.remove(this);
+            LongLivedRegistry.Registration registered = registration;
+            if (registered != null) {
+                registered.release();
+            }
             upstream.close();
             downstream.close();
-            if (slotReleased.compareAndSet(false, true)) {
-                releaseReservation();
-            }
+            releaseReservation(slotReleased);
         }
     }
 
@@ -515,7 +708,7 @@ final class WebSocketProxyClient {
         private final Session session;
         private final Channel peer;
 
-        private RelayHandler(Session session, Channel source, Channel peer) {
+        private RelayHandler(Session session, Channel peer) {
             this.session = session;
             this.peer = peer;
         }
@@ -526,14 +719,29 @@ final class WebSocketProxyClient {
                 ctx.fireChannelRead(msg);
                 return;
             }
+            if (session.draining.get() && msg instanceof CloseWebSocketFrame) {
+                // 停机排空中：这是对网关 Close 1001 的应答，不再转给对端，两端都应答后收尾。
+                ReferenceCountUtil.release(msg);
+                if (session.drainAcks.incrementAndGet() >= 2) {
+                    session.close();
+                }
+                return;
+            }
             if (!peer.isActive()) {
                 ReferenceCountUtil.release(msg);
                 session.close();
                 return;
             }
+            session.touch();
+            boolean closeFrame = msg instanceof CloseWebSocketFrame;
             ChannelFuture write = peer.writeAndFlush(msg);
-            if (msg instanceof CloseWebSocketFrame) {
-                write.addListener(ignored -> session.close());
+            if (closeFrame) {
+                // 第一个 Close 只转发，要等对端回 Close 再收尾；第二个 Close 是应答，转发完即可关闭。
+                if (session.closeFrameRelayed.compareAndSet(false, true)) {
+                    ctx.executor().schedule(session::close, CLOSE_HANDSHAKE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                } else {
+                    write.addListener(ignored -> session.close());
+                }
             }
         }
 
@@ -546,8 +754,10 @@ final class WebSocketProxyClient {
         @Override
         public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
             if (event instanceof IdleStateEvent idle && idle.state() == IdleState.READER_IDLE
-                    && streamIdleTimeoutSeconds > 0) {
-                session.close();
+                    && session.idleSeconds > 0) {
+                if (session.idleLongerThan(session.idleSeconds)) {
+                    session.close();
+                }
                 return;
             }
             ctx.fireUserEventTriggered(event);

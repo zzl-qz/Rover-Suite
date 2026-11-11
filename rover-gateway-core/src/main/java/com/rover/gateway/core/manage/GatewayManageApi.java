@@ -597,6 +597,8 @@ public class GatewayManageApi extends AbstractManageApi {
                     text(body.get("reason")), text(body.get("capacityEvidence")), intValue(body.get("minimumHealthyAfter")),
                     longValue(body.get("expiresAtMillis")), expectedVersion, operation, now,
                     () -> { validateIsolationTarget(key, false); requireRemainingCapacity(key, existing, body); });
+            // 隔离只拦新请求；已建立的 SSE/WS 不处理就一直连着这台实例，隔离对它们等于无效。
+            runtime.drainStreamsOfIsolatedInstance(key.routeUid(), key.generation(), key.host(), key.port());
         } else { throw new IllegalArgumentException("operation 必须是 ISOLATE 或 RESTORE"); }
         writeJson(ctx, HttpResponseStatus.OK, JsonCodec.toJson(Map.of("status", result.state().name(),
                 "version", result.version(), "operationId", operation, "isolation", Map.of(

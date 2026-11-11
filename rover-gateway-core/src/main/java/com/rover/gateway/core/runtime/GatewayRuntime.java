@@ -21,6 +21,8 @@ import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
 import com.rover.gateway.core.metrics.MetricsRegistry;
 import com.rover.gateway.core.metrics.MetricsSettings;
 import com.rover.gateway.core.proxy.HttpProxyClient;
+import com.rover.gateway.core.proxy.LongLivedRegistry;
+import com.rover.gateway.core.proxy.ProxyOptions;
 import com.rover.gateway.core.trace.TraceBuffer;
 import com.rover.gateway.core.trace.TraceSettings;
 import com.rover.gateway.core.route.RouteConfig;
@@ -41,8 +43,10 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
@@ -198,7 +202,7 @@ public class GatewayRuntime {
         this.discoveryType = this.discoverySettings.getType();
         this.filterSettings = filterSettings == null ? new FilterSettings() : filterSettings;
         this.circuitBreaker = new InstanceCircuitBreaker(this.filterSettings.getCircuitBreaker());
-        this.proxyClient = new HttpProxyClient(connectTimeoutMillis, requestTimeoutMillis);
+        this.proxyClient = new HttpProxyClient(connectTimeoutMillis, requestTimeoutMillis, this::streamRouteIsCurrent);
         this.serviceDiscovery = serviceDiscovery;
         this.configManager = configManager;
         this.configActionStore = new com.rover.gateway.core.config.GatewayConfigActionStore(routeOverlayStore.getPath(), configManager);
@@ -210,6 +214,11 @@ public class GatewayRuntime {
         }
         this.routeValidator = new RouteValidator(this.discoveryType);
         this.metricsRegistry.setUpstreamInFlightSupplier(proxyClient::getInFlightCount);
+        this.metricsRegistry.setStreamSuppliers(
+                proxyClient::getActiveSseCount, proxyClient::getActiveWebSocketCount);
+        this.metricsRegistry.setStreamRejectSuppliers(
+                proxyClient::getStreamRejectedByIpLimit, proxyClient::getStreamRejectedByRate,
+                proxyClient::getStreamTrackedIps);
         this.metricsRegistry.setDiscoveryStatusSupplier(() -> serviceDiscovery instanceof ServiceDiscoveryStatus status
                 ? status.status() : Map.of("supported", false));
         String pluginDir = this.filterSettings.getPluginDir();
@@ -225,6 +234,7 @@ public class GatewayRuntime {
         // 0 号版本先入历史，回滚到「当前版本」于是也有据可依
         history.addLast(new VersionedRoutes(0, initialRoutes));
         rebuildFilters();
+        startStreamReconcile();
     }
 
     public com.rover.gateway.core.config.GatewayConfigActionStore getConfigActionStore() { return configActionStore; }
@@ -585,6 +595,7 @@ public class GatewayRuntime {
         routeMatcherRef.set(nextMatcher);
         configManager.replacePluginConfigs(configurablePlugins(nextFilters));
         filters.set(nextFilters);
+        drainStreams("路由已变更", entry -> !streamRouteIsCurrent(entry));
         watchServices(normalized);
 
         revision = nextRevision;
@@ -874,8 +885,117 @@ public class GatewayRuntime {
         return plugins;
     }
 
+    /**
+     * 停机前先排空长连接：WebSocket 收到 Close 1001、SSE 收到正常的流结束，客户端能正常重连，
+     * 而不是看到 1006 / 连接重置。各连接在 [0, timeout/2] 内随机错开，避免整批客户端同一时刻重连。
+     */
+    public void drainLongLivedConnections(long timeoutMillis) {
+        proxyClient.drainAllStreams(timeoutMillis);
+    }
+
+    // ------------------------------------------------------------------ 长连接排空
+
+    /** 排空时各连接随机错开的最大延迟，防止客户端同一时刻集中重连。 */
+    private final long streamDrainJitterMillis = Long.getLong(
+            GatewaySystemProperties.STREAM_DRAIN_JITTER_MILLIS, GatewayDefaults.STREAM_DRAIN_JITTER_MILLIS);
+
+    private final com.rover.common.concurrent.PeriodicTask streamReconcileTask =
+            new com.rover.common.concurrent.PeriodicTask("gateway-stream-reconcile");
+
+    /**
+     * 优雅结束命中的 SSE / WebSocket：SSE 正常收尾、WS 发 Close 1001，客户端重连后会走最新路由。
+     *
+     * @return 命中的连接数
+     */
+    public int drainStreams(String reason, Predicate<LongLivedRegistry.Entry> filter) {
+        int matched = proxyClient.drainStreams(filter, streamDrainJitterMillis);
+        if (matched > 0) {
+            log.info("排空长连接: reason={}, count={}, jitterMillis={}", reason, matched, streamDrainJitterMillis);
+        }
+        return matched;
+    }
+
+    /** 当前存活长连接的快照，供管理口和测试查看。 */
+    public List<LongLivedRegistry.Entry> streamEntries() {
+        return proxyClient.streamEntries();
+    }
+
+    /**
+     * 实例被隔离：立即排空该路由代次下连在这个 host:port 上的长连接。
+     * 隔离只拦新请求，不处理这里的存量，不排空就等于隔离对已建立的订阅流无效。
+     */
+    public int drainStreamsOfIsolatedInstance(String routeUid, long generation, String host, int port) {
+        String hostPort = host + ":" + port;
+        return drainStreams("实例被隔离 " + hostPort, entry -> {
+            var owner = entry.owner();
+            return owner != null && routeUid != null && routeUid.equals(owner.routeUid())
+                    && owner.generation() == generation && hostPort.equals(entry.hostPort());
+        });
+    }
+
+    /**
+     * 建立和排空共用相同的路由判断。修改超时或前缀时，仍可保留指向同一目标的流。
+     */
+    private boolean streamRouteIsCurrent(LongLivedRegistry.Entry entry) {
+        ProxyOptions.StreamOwner owner = entry.owner();
+        if (owner == null || owner.routeUid() == null) {
+            return true;
+        }
+        RouteConfig route = getRouteMatcher().findByUid(owner.routeUid());
+        if (route == null) {
+            return false;
+        }
+        if (owner.serviceName() != null) {
+            return route.getTargets() != null && route.getTargets().stream().anyMatch(target ->
+                    owner.serviceName().equals(target.serviceName())
+                            && Objects.equals(owner.group(), target.group())
+                            && target.weight() > 0);
+        }
+        return StaticUpstreamCluster.resolve(route).stream()
+                .anyMatch(instance -> entry.hostPort().equals(instance.getHost() + ":" + instance.getPort()));
+    }
+
+    /**
+     * 对账服务发现：长连接所连的实例已经不在注册中心里（滚动发布下线、缩容），就结束这条连接。
+     * 发现结果为空时不动手——那更可能是注册中心故障，不是所有实例同时下线，误杀代价更大。
+     */
+    private void reconcileStreamsWithDiscovery() {
+        if (!discoveryType.usesServiceDiscovery() || serviceDiscovery == null) {
+            return;
+        }
+        Map<String, java.util.Set<String>> liveByCluster = new java.util.HashMap<>();
+        drainStreams("实例已从服务发现下线", entry -> {
+            var owner = entry.owner();
+            if (owner == null || owner.serviceName() == null) {
+                return false;
+            }
+            String cluster = owner.serviceName() + "@" + (owner.group() == null ? "" : owner.group());
+            java.util.Set<String> live = liveByCluster.computeIfAbsent(cluster, key -> {
+                List<com.rover.common.model.ServiceInstance> instances =
+                        serviceDiscovery.getInstances(owner.serviceName(), owner.group());
+                java.util.Set<String> hostPorts = new java.util.HashSet<>();
+                if (instances != null) {
+                    for (var instance : instances) {
+                        hostPorts.add(instance.getHost() + ":" + instance.getPort());
+                    }
+                }
+                return hostPorts;
+            });
+            return !live.isEmpty() && !live.contains(entry.hostPort());
+        });
+    }
+
+    private void startStreamReconcile() {
+        long interval = Long.getLong(GatewaySystemProperties.STREAM_RECONCILE_INTERVAL_MILLIS,
+                GatewayDefaults.STREAM_RECONCILE_INTERVAL_MILLIS);
+        if (interval > 0) {
+            streamReconcileTask.start(this::reconcileStreamsWithDiscovery, interval, interval);
+        }
+    }
+
     /** 释放运行时持有的插件资源和出站连接池。 */
     public void close() {
+        streamReconcileTask.stop();
         assembler.close();
         LoadBalancerFactory.shutdown();
         proxyClient.close();

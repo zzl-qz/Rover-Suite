@@ -29,6 +29,14 @@ public final class GatewayDefaults {
     /** SSE 无数据期间的超时；0 表示不限制。 */
     public static final int STREAM_IDLE_TIMEOUT_SECONDS = 60;
     public static final long RECONCILE_INTERVAL_MILLIS = 30_000L;
+    /** 排空长连接时的随机延迟上限，防止重连风暴。 */
+    public static final long STREAM_DRAIN_JITTER_MILLIS = 1_000L;
+    /** 长连接与服务发现对账的间隔。 */
+    public static final long STREAM_RECONCILE_INTERVAL_MILLIS = 15_000L;
+    /** 每个客户端 IP 的长连接并发上限；NAT / 公司出口会让多人共用 IP，所以默认放宽。 */
+    public static final int MAX_STREAMS_PER_IP = 256;
+    /** 长连接被拒时 Retry-After 的基准秒数。 */
+    public static final int STREAM_RETRY_AFTER_SECONDS = 5;
     public static final int METRICS_WINDOW_SECONDS = 300;
     public static final long TRACE_SLOW_THRESHOLD_MILLIS = 100L;
     public static final double TRACE_SAMPLE_RATE = 0D;
@@ -42,6 +50,17 @@ public final class GatewayDefaults {
     /** WebSocket 活跃会话默认与入站在途闸门一致。 */
     public static int defaultMaxWebSocketConnections() {
         return defaultMaxInflight();
+    }
+
+    /** WebSocket 单帧载荷默认上限，与 Spring Cloud Gateway 一样可配置，这里取 1 MiB。 */
+    public static final int WEBSOCKET_MAX_FRAME_PAYLOAD_BYTES = 1_048_576;
+
+    /**
+     * SSE 活跃流默认上限。长连接和请求并发分开计数（Envoy 的 max_connections 默认 1024），
+     * 取 max(1024, CPU×128)。
+     */
+    public static int defaultMaxSseConnections() {
+        return Math.max(1024, Runtime.getRuntime().availableProcessors() * 128);
     }
 
     /** 没填或填 0/负数时用默认。YAML 里 0 表示「跟出厂走」。 */

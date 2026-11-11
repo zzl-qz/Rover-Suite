@@ -43,6 +43,21 @@ public class RouteConfig {
     /** 转发前去前缀规则，如 /api/user 会被剥掉再拼到后端 */
     private String stripPrefix;
 
+    /** 本路由的上游请求超时（毫秒，WebSocket 为握手超时）；null 表示沿用全局默认。 */
+    private Integer requestTimeoutMillis;
+
+    /**
+     * 本路由 SSE / WebSocket 无数据期间的超时（秒）；null 沿用全局默认，0 表示这条路由不限制。
+     * 普通 API、AI 流式输出（token 间隔长）、行情推送（几秒一条）需要的值差别很大，所以支持按路由覆盖。
+     */
+    private Integer streamIdleTimeoutSeconds;
+
+    /** 请求超时上限：一小时，避免写出会让连接长期悬挂的值。 */
+    public static final int MAX_REQUEST_TIMEOUT_MILLIS = 3_600_000;
+
+    /** 流空闲超时上限：一天。 */
+    public static final int MAX_STREAM_IDLE_TIMEOUT_SECONDS = 86_400;
+
     /** 除根路径外去掉尾斜杠，避免 /api 和 /api/ 当成两条规则。 */
     public static String normalizePrefix(String value) {
         if (value == null) {

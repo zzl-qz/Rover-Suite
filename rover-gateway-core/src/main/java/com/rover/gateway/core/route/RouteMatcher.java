@@ -2,7 +2,9 @@ package com.rover.gateway.core.route;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Author: Daylight
@@ -13,6 +15,7 @@ public class RouteMatcher {
 
     /** 当前生效的路由列表，长前缀排在前面。 */
     private final List<RouteConfig> routes;
+    private final Map<String, RouteConfig> routesByUid;
 
     /** 空路由表构造。 */
     public RouteMatcher() {
@@ -24,6 +27,13 @@ public class RouteMatcher {
         this.routes = new ArrayList<>(routes);
         // 更长的路径优先，避免 /api/** 抢在 /api/user/** 前面命中。
         this.routes.sort(Comparator.comparingInt(this::pathLength).reversed());
+        Map<String, RouteConfig> byUid = new HashMap<>();
+        for (RouteConfig route : routes) {
+            if (route.getResourceUid() != null) {
+                byUid.put(route.getResourceUid(), route);
+            }
+        }
+        routesByUid = Map.copyOf(byUid);
     }
 
     /**
@@ -44,6 +54,11 @@ public class RouteMatcher {
     /** 返回当前路由表只读副本，供管理口展示。 */
     public List<RouteConfig> listRoutes() {
         return List.copyOf(routes);
+    }
+
+    /** 按持久身份查询路由，长连接建立时据此核对当前路由。 */
+    public RouteConfig findByUid(String uid) {
+        return routesByUid.get(uid);
     }
 
     /** 判断 path 是否等于 pattern 或以 pattern/ 开头。 */
