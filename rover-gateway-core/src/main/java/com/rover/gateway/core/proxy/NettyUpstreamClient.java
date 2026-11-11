@@ -601,6 +601,9 @@ final class NettyUpstreamClient {
         upstream.attr(EXCHANGE).set(null);
         if (closeChannel && upstream.isActive()) {
             upstream.close();
+        } else if (!closeChannel && exchange.eventStream) {
+            // 反压属于本次交换，归还连接前恢复读取，避免下一次普通请求一直等到超时。
+            upstream.config().setAutoRead(true);
         }
         ChannelPool pool = exchange.pool;
         if (pool != null && upstream != null) {
@@ -940,42 +943,55 @@ final class NettyUpstreamClient {
 
     private static void installStreamBackpressure(Exchange exchange) {
         String name = "roverSseBackpressure";
+        StreamBackpressureHandler handler = new StreamBackpressureHandler(exchange);
+        exchange.backpressureHandler = handler;
         exchange.clientCtx.channel().eventLoop().execute(() -> {
+            if (exchange.done.get()) {
+                return;
+            }
             if (exchange.clientCtx.pipeline().get(name) == null) {
-                exchange.clientCtx.pipeline().addLast(name,
-                        new StreamBackpressureHandler(exchange.upstream));
-                exchange.upstream.eventLoop().execute(
-                        () -> exchange.upstream.config().setAutoRead(exchange.clientCtx.channel().isWritable()));
+                exchange.clientCtx.pipeline().addLast(name, handler);
+                handler.updateReadState();
             }
         });
     }
 
     private static void removeStreamBackpressure(Exchange exchange) {
         if (exchange.eventStream) {
-            String name = "roverSseBackpressure";
             exchange.clientCtx.channel().eventLoop().execute(() -> {
-                if (exchange.clientCtx.pipeline().get(name) != null) {
-                    exchange.clientCtx.pipeline().remove(name);
+                StreamBackpressureHandler handler = exchange.backpressureHandler;
+                if (handler != null && exchange.clientCtx.pipeline().context(handler) != null) {
+                    exchange.clientCtx.pipeline().remove(handler);
                 }
             });
         }
     }
 
     private static final class StreamBackpressureHandler extends ChannelInboundHandlerAdapter {
-        private final Channel upstream;
+        private final Exchange exchange;
 
-        private StreamBackpressureHandler(Channel upstream) {
-            this.upstream = upstream;
+        private StreamBackpressureHandler(Exchange exchange) {
+            this.exchange = exchange;
+        }
+
+        private void updateReadState() {
+            exchange.upstream.eventLoop().execute(() -> {
+                // 异步任务可能晚于流结束，不能修改已归池或已被下次请求借走的连接。
+                if (!exchange.done.get() && exchange.upstream.attr(EXCHANGE).get() == exchange) {
+                    exchange.upstream.config().setAutoRead(exchange.clientCtx.channel().isWritable());
+                }
+            });
         }
 
         @Override
         public void channelWritabilityChanged(ChannelHandlerContext ctx) {
-            upstream.eventLoop().execute(() -> upstream.config().setAutoRead(ctx.channel().isWritable()));
+            updateReadState();
             ctx.fireChannelWritabilityChanged();
         }
     }
 
     private static final class Exchange {
+        volatile StreamBackpressureHandler backpressureHandler;
         final ChannelHandlerContext clientCtx;
         final ChannelPool pool;
         final Channel upstream;

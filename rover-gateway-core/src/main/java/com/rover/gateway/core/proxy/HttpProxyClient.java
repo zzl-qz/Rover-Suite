@@ -552,7 +552,7 @@ public class HttpProxyClient {
 
     /**
      * 长连接被网关自己拒绝（总量满 503 / 单 IP 超限或建连过快 429）：
-     * 带随机抖动的 Retry-After，客户端（EventSource）会按该间隔重连，被拒的一批客户端不会同时回来。
+     * 带随机抖动的 Retry-After，供支持该响应头的客户端安排重连；实际重试由客户端实现。
      */
     static void writeStreamRejection(ChannelHandlerContext ctx, HttpResponseStatus status, String message,
                                      long retryAfterSeconds) {

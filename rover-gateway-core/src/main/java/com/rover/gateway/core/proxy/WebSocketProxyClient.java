@@ -114,7 +114,8 @@ final class WebSocketProxyClient {
     static boolean isWebSocketRequest(HttpRequest request) {
         return request != null
                 && "websocket".equalsIgnoreCase(request.headers().get(HttpHeaderNames.UPGRADE, "").trim())
-                && hasToken(request.headers().get(HttpHeaderNames.CONNECTION), "upgrade");
+                && request.headers().getAll(HttpHeaderNames.CONNECTION).stream()
+                        .anyMatch(value -> hasToken(value, "upgrade"));
     }
 
     CompletableFuture<HttpProxyClient.ProxyResult> forwardAsync(

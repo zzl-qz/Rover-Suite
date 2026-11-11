@@ -16,6 +16,7 @@ import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.filter.FilterSettings;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.route.RouteConfig;
+import com.rover.gateway.core.route.RouteInstanceIsolationStore;
 import com.rover.gateway.core.route.RouteOverlayStore;
 import com.rover.gateway.core.runtime.GatewayRuntime;
 import io.netty.bootstrap.ServerBootstrap;
@@ -143,6 +144,35 @@ class GatewayStreamingProductionScenariosTest {
     }
 
     // ------------------------------------------------------------------ SSE
+
+    @Test
+    void routesWithoutExplicitIdsStillProxyHttpSseAndWebSocket() throws Exception {
+        RawUpstream up = rawUpstream((socket, request, in) -> {
+            if (request.path().endsWith("/plain")) {
+                return plain(socket.getOutputStream(), 200, "ok", true);
+            }
+            sseHeaders(socket.getOutputStream(), "");
+            chunk(socket.getOutputStream(), "data: ready\n\n");
+            endChunks(socket.getOutputStream());
+            return true;
+        });
+        WsUpstream wsUp = wsUpstream();
+        Gw gw = startGateway(List.of(route(null, "/sse", "", up.port()),
+                route(null, "/rt", "/rt", wsUp.port())), null, 3000);
+        HttpClient http = httpClient();
+        var plainResponse = http.send(get(gw.port(), "/sse/plain"), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, plainResponse.statusCode());
+        assertEquals("ok", plainResponse.body());
+        var stream = http.send(get(gw.port(), "/sse/stream"), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, stream.statusCode());
+        assertEquals("data: ready\n\n", stream.body());
+        WsClient listener = new WsClient();
+        WebSocket ws = connect(http, gw.port(), "/rt/ws", listener, b -> { });
+        ws.sendText("ready", true).get(5, TimeUnit.SECONDS);
+        assertEquals("ready", listener.texts.poll(5, TimeUnit.SECONDS));
+        ws.sendClose(1000, "done").get(5, TimeUnit.SECONDS);
+        listener.closed.get(5, TimeUnit.SECONDS);
+    }
 
     @Test
     void sseHeartbeatStreamOutlivesRequestTimeoutAndEachEventIsFlushedImmediately() throws Exception {
@@ -508,6 +538,53 @@ class GatewayStreamingProductionScenariosTest {
     }
 
     @Test
+    void finiteSseUnderBackpressureDoesNotLeaveThePooledConnectionPaused() throws Exception {
+        CountDownLatch requested = new CountDownLatch(1);
+        CountDownLatch respond = new CountDownLatch(1);
+        RawUpstream up = rawUpstream((socket, request, in) -> {
+            OutputStream out = socket.getOutputStream();
+            if (request.path().endsWith("/plain")) {
+                return plain(out, 200, "ok", true);
+            }
+            requested.countDown();
+            assertTrue(respond.await(5, TimeUnit.SECONDS));
+            // 头、事件和结束块同批到达，流可以在反压任务执行前结束。
+            out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    + "Transfer-Encoding: chunked\r\n\r\nb\r\ndata: bye\n\n\r\n0\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            return true;
+        });
+        Gw gw = startGateway(List.of(route("sse", "/sse", "", up.port())), null, 1500);
+        try (Socket client = new Socket("127.0.0.1", gw.port())) {
+            client.setSoTimeout(5000);
+            OutputStream out = client.getOutputStream();
+            out.write("GET /sse/once HTTP/1.1\r\nHost: x\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            assertTrue(requested.await(5, TimeUnit.SECONDS));
+            Channel downstream = gw.clients.get(0);
+            // 用 Netty 的可写标记确定性模拟慢客户端，不依赖操作系统 TCP 缓冲区大小。
+            downstream.eventLoop().submit(() -> downstream.unsafe().outboundBuffer()
+                    .setUserDefinedWritability(1, false)).sync();
+            respond.countDown();
+            assertTrue(readUntil(client.getInputStream(), "0\r\n\r\n").contains("data: bye"));
+            awaitTrue("SSE 交换结束", 3000, () -> gw.runtime.inflightUsed() == 0);
+            downstream.eventLoop().submit(() -> { }).sync();
+            downstream.eventLoop().submit(() -> { }).sync();
+            downstream.eventLoop().submit(() -> downstream.unsafe().outboundBuffer()
+                    .setUserDefinedWritability(1, true)).sync();
+            out.write("GET /sse/plain HTTP/1.1\r\nHost: x\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            String second = readUntil(client.getInputStream(), "\r\n\r\n");
+            assertTrue(second.startsWith("HTTP/1.1 200"), second);
+            assertEquals("ok", new String(client.getInputStream().readNBytes(2), StandardCharsets.US_ASCII));
+            assertEquals(1, up.sockets.size(), "应复用同一条上游连接");
+        } finally {
+            respond.countDown();
+        }
+    }
+
+    @Test
     void sseUpstreamErrorStatusIsForwardedUntouched() throws Exception {
         RawUpstream up = rawUpstream((socket, request, in) ->
                 plain(socket.getOutputStream(), 401, "{\"error\":\"token expired\"}", true));
@@ -642,6 +719,23 @@ class GatewayStreamingProductionScenariosTest {
         assertEquals("Bearer t0k", handshake.requestHeaders().get("Authorization"));
         assertEquals("sid=1", handshake.requestHeaders().get("Cookie"));
         ws.sendClose(1000, "ok");
+    }
+
+    @Test
+    void websocketRecognizesUpgradeAcrossMultipleConnectionHeaders() throws Exception {
+        WsUpstream up = wsUpstream();
+        Gw gw = startGateway(List.of(route("ws", "/rt", "/rt", up.port())), null, 3000);
+        try (Socket client = new Socket("127.0.0.1", gw.port())) {
+            client.setSoTimeout(5000);
+            client.getOutputStream().write(("GET /rt/ws HTTP/1.1\r\nHost: localhost\r\n"
+                    + "Connection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                    + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            client.getOutputStream().flush();
+            String headers = readUntil(client.getInputStream(), "\r\n\r\n");
+            assertTrue(headers.startsWith("HTTP/1.1 101"), headers);
+        }
+        awaitTrue("WebSocket 名额释放", 3000, () -> gw.runtime.getProxyClient().getActiveWebSocketCount() == 0);
     }
 
     @Test
@@ -1439,6 +1533,92 @@ class GatewayStreamingProductionScenariosTest {
     }
 
     @Test
+    void isolationRejectsSseStillWaitingForUpstreamHeaders() throws Exception {
+        CountDownLatch requested = new CountDownLatch(1);
+        CountDownLatch respond = new CountDownLatch(1);
+        RawUpstream up = rawUpstream((socket, request, in) -> {
+            requested.countDown();
+            if (respond.await(5, TimeUnit.SECONDS)) {
+                sseHeaders(socket.getOutputStream(), "");
+                chunk(socket.getOutputStream(), "data: late\n\n");
+                endChunks(socket.getOutputStream());
+            }
+            return true;
+        });
+        ServiceInstance selected = instance("svc", up.port());
+        FakeDiscovery discovery = new FakeDiscovery();
+        discovery.instances = List.of(selected);
+        RouteConfig route = dynamicRoute("sse", "/sse", "svc");
+        route.setRequestTimeoutMillis(15_000);
+        Gw gw = startDiscoveryGateway(discovery, route);
+        var pending = httpClient().sendAsync(get(gw.port(), "/sse/stream", "Accept", "text/event-stream"),
+                HttpResponse.BodyHandlers.ofString());
+        assertTrue(requested.await(5, TimeUnit.SECONDS));
+        try {
+            isolateSelectedInstance(gw, selected);
+        } finally {
+            respond.countDown();
+        }
+        var response = pending.get(5, TimeUnit.SECONDS);
+        assertEquals(503, response.statusCode(), "已被隔离的实例不能在排空后补建长连接");
+        assertRetryAfterJittered(response);
+        awaitTrue("拒绝后归还名额", 3000, () -> gw.runtime.getProxyClient().getStreamTrackedIps() == 0);
+        assertTrue(gw.runtime.streamEntries().isEmpty());
+    }
+
+    @Test
+    void isolationRejectsWebSocketStillWaitingForUpstreamUpgrade() throws Exception {
+        CountDownLatch requested = new CountDownLatch(1);
+        CountDownLatch respond = new CountDownLatch(1);
+        RawUpstream up = rawUpstream((socket, request, in) -> {
+            requested.countDown();
+            if (respond.await(5, TimeUnit.SECONDS)) {
+                byte[] challenge = (request.header("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+                        .getBytes(StandardCharsets.US_ASCII);
+                String accept = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1").digest(challenge));
+                socket.getOutputStream().write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                        + "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+                        .getBytes(StandardCharsets.US_ASCII));
+                socket.getOutputStream().flush();
+                in.read();
+            }
+            return false;
+        });
+        ServiceInstance selected = instance("svc", up.port());
+        FakeDiscovery discovery = new FakeDiscovery();
+        discovery.instances = List.of(selected);
+        RouteConfig route = dynamicRoute("ws", "/rt", "svc");
+        route.setRequestTimeoutMillis(15_000);
+        Gw gw = startDiscoveryGateway(discovery, route);
+        var pending = httpClient().newWebSocketBuilder().buildAsync(
+                URI.create("ws://127.0.0.1:" + gw.port() + "/rt/ws"), new WsClient());
+        try {
+            assertTrue(requested.await(5, TimeUnit.SECONDS));
+            isolateSelectedInstance(gw, selected);
+        } finally {
+            respond.countDown();
+        }
+        var error = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> pending.get(5, TimeUnit.SECONDS));
+        assertTrue(error.getCause() instanceof WebSocketHandshakeException, error.toString());
+        assertEquals(503, ((WebSocketHandshakeException) error.getCause()).getResponse().statusCode());
+        awaitTrue("WebSocket 拒绝后归还名额", 3000, () -> gw.runtime.getProxyClient().getActiveWebSocketCount() == 0
+                && gw.runtime.getProxyClient().getStreamTrackedIps() == 0);
+        assertTrue(gw.runtime.streamEntries().isEmpty());
+    }
+
+    private static void isolateSelectedInstance(Gw gw, ServiceInstance instance) {
+        RouteConfig current = gw.runtime.getRouteMatcher().listRoutes().get(0);
+        var key = new RouteInstanceIsolationStore.Key(current.getResourceUid(), current.getGeneration(),
+                current.getId(), instance.getServiceName(), instance.getGroup(), instance.getInstanceId(),
+                instance.getHost(), instance.getPort());
+        long now = System.currentTimeMillis();
+        gw.runtime.getInstanceIsolationStore().isolate(key, RouteInstanceIsolationStore.Source.MANUAL,
+                "test", "test isolation", "test capacity", 1, now + 60_000, 0, "pending-isolation", now);
+        gw.runtime.drainStreamsOfIsolatedInstance(key.routeUid(), key.generation(), key.host(), key.port());
+    }
+
+    @Test
     void instanceLeavingDiscoveryDrainsItsStreamsButEmptyDiscoveryDoesNot() throws Exception {
         setProp(GatewaySystemProperties.STREAM_DRAIN_JITTER_MILLIS, "0");
         setProp(GatewaySystemProperties.STREAM_RECONCILE_INTERVAL_MILLIS, "200");
@@ -1888,12 +2068,14 @@ class GatewayStreamingProductionScenariosTest {
         IoTransport io = IoTransport.current();
         EventLoopGroup boss = io.newGroup(1);
         EventLoopGroup workers = io.newGroup(0);
+        List<Channel> clients = new CopyOnWriteArrayList<>();
         // 与 GatewayHttpServer.start() 的入站管道保持一致
         Channel server = new ServerBootstrap().group(boss, workers)
                 .channel(io.serverChannelClass())
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel ch) {
+                        clients.add(ch);
                         ch.pipeline()
                                 .addLast(new HttpServerCodec())
                                 .addLast(new IdleStateHandler(60, 0, 0, TimeUnit.SECONDS))
@@ -1903,7 +2085,7 @@ class GatewayStreamingProductionScenariosTest {
                                 .addLast(new GatewayHttpServerHandler(runtime, false));
                     }
                 }).bind("127.0.0.1", 0).sync().channel();
-        Gw gw = new Gw(server, boss, workers, runtime);
+        Gw gw = new Gw(server, boss, workers, runtime, clients);
         closeables.add(gw);
         return gw;
     }
@@ -2363,13 +2545,15 @@ class GatewayStreamingProductionScenariosTest {
         final EventLoopGroup boss;
         final EventLoopGroup workers;
         final GatewayRuntime runtime;
+        final List<Channel> clients;
         private final AtomicBoolean closed = new AtomicBoolean();
 
-        Gw(Channel server, EventLoopGroup boss, EventLoopGroup workers, GatewayRuntime runtime) {
+        Gw(Channel server, EventLoopGroup boss, EventLoopGroup workers, GatewayRuntime runtime, List<Channel> clients) {
             this.server = server;
             this.boss = boss;
             this.workers = workers;
             this.runtime = runtime;
+            this.clients = clients;
         }
 
         int port() {

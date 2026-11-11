@@ -55,7 +55,7 @@ rover:
       # webSocketMaxFramePayloadBytes: 1048576
       # 长连接被网关拒绝时 Retry-After 的基准秒数，实际在 [基准, 2×基准] 随机。不写或 0=5
       # streamRetryAfterSeconds: 5
-      # 路由里还可单独写 requestTimeoutMillis / streamIdleTimeoutSeconds（0=不限）覆盖上面的全局值
+      # 路由里可单独写 requestTimeoutMillis（必须为正）和 streamIdleTimeoutSeconds（0=不限）覆盖全局值
     filters:
       enabled: true
       pluginDir: plugins

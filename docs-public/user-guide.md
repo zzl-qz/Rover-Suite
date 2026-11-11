@@ -332,7 +332,7 @@ public control plane. The deployer chooses hardening when exposing control ports
 - Admission control for long-lived connections (rate limit and circuit breaker are request-oriented, so streams get
   their own gates): `server.maxStreamsPerIp` caps SSE + WebSocket per client IP, and
   `server.streamConnectRatePerSecond` is a token bucket on connection setup to absorb reconnect storms. Rejections are
-  `429` (`503` for the global caps) with a jittered `Retry-After` so rejected clients do not come back in lockstep.
+  `429` (`503` for the global caps) with a jittered `Retry-After`; clients need to implement retries that respect this delay.
   `Accept: text/event-stream` requests and WebSocket handshakes are rejected before the upstream is contacted; an SSE
   request without that header can only be recognised once the upstream answers, so it is admitted at that point. Behind a
   load balancer or CDN, configure `server.trustedProxies`; otherwise the client IP is the balancer's IP.
@@ -345,7 +345,7 @@ public control plane. The deployer chooses hardening when exposing control ports
   3-second drain window, so clients do not all reconnect in the same millisecond.
 - Per-route overrides: a route may set `requestTimeoutMillis` (upstream request / WebSocket handshake timeout, `1..3600000`)
   and `streamIdleTimeoutSeconds` (SSE/WebSocket no-data timeout, `0` = unlimited, max `86400`). Omit them to use the
-  global `proxy.*` values. They apply to the default Netty outbound path only.
+  global `proxy.*` values. HTTP/SSE overrides apply to the default Netty outbound path; WebSocket uses its own proxy path.
 - The Gateway process does not terminate client HTTPS, and the default outbound path does not speak TLS to upstreams.
 - Static upstream URLs preserve only scheme, host, and port; URL base paths are not preserved.
 

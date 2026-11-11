@@ -22,7 +22,7 @@ import java.util.function.LongSupplier;
  * 这两道闸门和 maxSseConnections / maxWebSocketConnections 是互补的：全局总量只能防「资源被占满」，
  * 挡不住一个异常客户端（或重连死循环）独占全部名额，也挡不住同一秒几千个握手打到后端。
  *
- * 拒绝时统一给出带随机抖动的 Retry-After，被拒的客户端会错开重试，不会再同步撞上来。
+ * 拒绝时统一给出带随机抖动的 Retry-After，客户端可据此错开重试。
  */
 final class StreamAdmission {
 

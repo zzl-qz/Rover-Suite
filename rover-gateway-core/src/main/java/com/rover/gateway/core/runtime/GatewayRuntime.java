@@ -941,6 +941,10 @@ public class GatewayRuntime {
         if (owner == null || owner.routeUid() == null) {
             return true;
         }
+        // 隔离发生时请求可能还在等上游握手，尚未进入排空快照；登记前按原始实例身份复查。
+        if (owner.isolationKey() != null && instanceIsolationStore.isolates(owner.isolationKey())) {
+            return false;
+        }
         RouteConfig route = getRouteMatcher().findByUid(owner.routeUid());
         if (route == null) {
             return false;

@@ -278,7 +278,7 @@ public class RouteAndProxyFilter implements Filter {
                         targetUrl,
                         gatewayContext.getBodyPipe(),
                         writeClientError,
-                        proxyOptions(route, chosen.target(), established))
+                        proxyOptions(route, chosen.target(), instance, established))
                 .whenComplete((result, err) -> {
                     if (loadBalancer != null && instance != null) {
                         loadBalancer.onComplete(instance);
@@ -299,14 +299,25 @@ public class RouteAndProxyFilter implements Filter {
     }
 
     /** 路由级超时覆盖，以及这条请求若变成长连接时的归属（用于实例下线、路由变更时定向排空）。 */
-    private static ProxyOptions proxyOptions(RouteConfig route, RouteTarget target, Runnable onEstablished) {
+    private static ProxyOptions proxyOptions(RouteConfig route, RouteTarget target, ServiceInstance instance,
+                                             Runnable onEstablished) {
+        RouteInstanceIsolationStore.Key isolationKey = null;
+        // routeId 在普通路由中可省略，但管理端实例隔离要求完整身份。
+        if (instance != null && route.getResourceUid() != null && !route.getResourceUid().isBlank()
+                && route.getId() != null && !route.getId().isBlank() && route.getGeneration() > 0) {
+            String instanceId = instance.getInstanceId() == null || instance.getInstanceId().isBlank()
+                    ? instance.getHost() + ":" + instance.getPort() : instance.getInstanceId();
+            isolationKey = new RouteInstanceIsolationStore.Key(route.getResourceUid(), route.getGeneration(),
+                    route.getId(), target == null ? instance.getServiceName() : target.serviceName(),
+                    instance.getGroup(), instanceId, instance.getHost(), instance.getPort());
+        }
         return new ProxyOptions(
                 route.getRequestTimeoutMillis(),
                 route.getStreamIdleTimeoutSeconds(),
                 new ProxyOptions.StreamOwner(
                         route.getResourceUid(), route.getId(), route.getGeneration(),
                         target == null ? null : target.serviceName(),
-                        target == null ? null : target.group()),
+                        target == null ? null : target.group(), isolationKey),
                 onEstablished);
     }
 

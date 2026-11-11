@@ -1,5 +1,7 @@
 package com.rover.gateway.core.proxy;
 
+import com.rover.gateway.core.route.RouteInstanceIsolationStore;
+
 /**
  * 单次转发的路由级参数。字段为 null 表示沿用全局默认，这样没配置的路由行为完全不变。
  *
@@ -40,7 +42,12 @@ public record ProxyOptions(Integer requestTimeoutMillis, Integer streamIdleTimeo
     /**
      * 一条长连接是被哪条路由、哪个目标放行的。
      * serviceName 为空表示静态上游，此时只能按 host:port 判断是否仍然有效。
+     * isolationKey 保存选中实例的完整身份，避免握手期间发生隔离后仍然建立连接。
      */
-    public record StreamOwner(String routeUid, String routeId, long generation, String serviceName, String group) {
+    public record StreamOwner(String routeUid, String routeId, long generation, String serviceName, String group,
+                              RouteInstanceIsolationStore.Key isolationKey) {
+        public StreamOwner(String routeUid, String routeId, long generation, String serviceName, String group) {
+            this(routeUid, routeId, generation, serviceName, group, null);
+        }
     }
 }
