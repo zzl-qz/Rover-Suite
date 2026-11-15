@@ -957,6 +957,37 @@ public final class JdbcAgentStore implements AutoCloseable {
             }
         }
 
+        /**
+         * 追加任务并置为调查中。
+         *
+         * <p>任务关联不是写在 incident 行上的：taskIds 由 {@code agent_task.incident_id}
+         * 反向派生（{@link #assembleIncident}）。所以这里只需要把状态与时间戳原子地更新掉，
+         * 任务绑定本身由 {@code agent_task} 那一行承担。这样就不会出现
+         * 「读旧快照 → 整行回写 → 覆盖掉并发写入的摘要」。
+         */
+        @Override
+        public boolean appendTaskAndMarkInvestigating(String incidentId, String taskId, long nowMillis) {
+            synchronized (JdbcAgentStore.this) {
+                int changed = execute("UPDATE agent_incident SET status = ?, updated_at = ?, "
+                                + "version = version + 1 WHERE incident_id = ?",
+                        IncidentStatus.INVESTIGATING.name(), nowMillis, incidentId);
+                return changed > 0;
+            }
+        }
+
+        /** 只更新摘要与状态，不碰 task_ids。 */
+        @Override
+        public boolean updateSummary(String incidentId, String summary, boolean resolved, long nowMillis) {
+            synchronized (JdbcAgentStore.this) {
+                int changed = execute("UPDATE agent_incident SET summary = ?, status = ?, updated_at = ?, "
+                                + "version = version + 1 WHERE incident_id = ?",
+                        summary == null ? "" : summary,
+                        resolved ? IncidentStatus.RESOLVED.name() : IncidentStatus.INVESTIGATING.name(),
+                        nowMillis, incidentId);
+                return changed > 0;
+            }
+        }
+
         @Override
         public List<Incident> listAll() {
             synchronized (JdbcAgentStore.this) {
@@ -2657,6 +2688,16 @@ public final class JdbcAgentStore implements AutoCloseable {
             }
         } catch (SQLException ex) {
             throw new IllegalStateException("Agent 库事务失败", ex);
+        }
+    }
+
+    /** 执行一条带参数的写语句，返回受影响行数（配合乐观锁/CAS 判定是否命中）。 */
+    private int execute(String sql, Object... args) {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            bind(statement, args);
+            return statement.executeUpdate();
+        } catch (SQLException error) {
+            throw new IllegalStateException("执行写语句失败: " + sql, error);
         }
     }
 

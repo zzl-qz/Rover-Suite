@@ -112,13 +112,14 @@ public final class IncidentRegistry {
         return updated;
     }
 
-    /** 把调查任务挂到事件上：事件成为「一个问题下的多次调查」的聚合点，并进入调查中。 */
+    /**
+     * 把调查任务挂到事件上：事件成为「一个问题下的多次调查」的聚合点，并进入调查中。
+     *
+     * <p>走仓储的原子追加，而不是「find + 整行 save」：后者并发时会用旧快照
+     * 覆盖掉别处刚写进来的摘要。
+     */
     public void attachTask(String incidentId, String taskId) {
-        incidents.find(incidentId).ifPresent(incident -> incidents.save(new Incident(
-                incident.incidentId(), incident.sessionId(), incident.origin(), incident.title(),
-                IncidentStatus.INVESTIGATING, incident.target(), incident.timeRange(),
-                incident.summary(), incident.createdAtMillis(), System.currentTimeMillis(),
-                SessionLinks.append(incident.taskIds(), taskId), incident.triggeredBy())));
+        incidents.appendTaskAndMarkInvestigating(incidentId, taskId, System.currentTimeMillis());
     }
 
     /**
@@ -126,22 +127,16 @@ public final class IncidentRegistry {
      *
      * 同一事件上的后续调查会由 {@link #attachTask} 重新置为调查中，因此摘要始终是「最近一轮结论」，
      * 而状态始终表达「当前是否还有在跑的调查」。
+     *
+     * 只更新摘要与状态两列、不动 taskIds，避免与并发的 attachTask 互相覆盖。
      */
     public void summarise(String incidentId, String summary) {
-        incidents.find(incidentId).ifPresent(incident -> incidents.save(new Incident(
-                incident.incidentId(), incident.sessionId(), incident.origin(), incident.title(),
-                IncidentStatus.RESOLVED, incident.target(), incident.timeRange(),
-                summary == null ? "" : summary, incident.createdAtMillis(), System.currentTimeMillis(),
-                incident.taskIds(), incident.triggeredBy())));
+        incidents.updateSummary(incidentId, summary, true, System.currentTimeMillis());
     }
 
     /** Alert recovery is independent of whether its investigation has reached a conclusion. */
     public void resolveAlert(String incidentId, String summary) {
-        incidents.find(incidentId).ifPresent(incident -> incidents.save(new Incident(
-                incident.incidentId(), incident.sessionId(), incident.origin(), incident.title(),
-                IncidentStatus.RESOLVED, incident.target(), incident.timeRange(),
-                summary == null ? "" : summary, incident.createdAtMillis(), System.currentTimeMillis(),
-                incident.taskIds(), incident.triggeredBy())));
+        incidents.updateSummary(incidentId, summary, true, System.currentTimeMillis());
     }
 
     public Optional<Incident> incident(String incidentId) {
