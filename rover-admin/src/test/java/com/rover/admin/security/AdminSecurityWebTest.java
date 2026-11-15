@@ -94,4 +94,76 @@ class AdminSecurityWebTest {
         mockMvc.perform(get("/api/logout"))
                 .andExpect(status().isUnauthorized());
     }
+
+    /**
+     * IKVCMM：登录失败次数过多应按来源锁定，返回 429。
+     *
+     * <p>每个用例用独立的远端地址，避免与其他测试共用同一份失败计数。
+     */
+    @Test
+    void loginLocksOutAfterRepeatedFailures() throws Exception {
+        String attacker = "203.0.113.50";
+        String wrongPassword = "definitely-not-the-password";
+
+        // 前 5 次失败还只是正常的登录失败提示
+        for (int attempt = 1; attempt <= 5; attempt++) {
+            mockMvc.perform(post("/login")
+                            .with(csrf())
+                            .with(request -> {
+                                request.setRemoteAddr(attacker);
+                                return request;
+                            })
+                            .param("username", "admin")
+                            .param("password", wrongPassword))
+                    .andExpect(status().is3xxRedirection())
+                    .andExpect(redirectedUrl("/login.html?error=1"));
+        }
+
+        // 第 6 次起被锁定：423 不再是登录失败，而是限流
+        mockMvc.perform(post("/login")
+                        .with(csrf())
+                        .with(request -> {
+                            request.setRemoteAddr(attacker);
+                            return request;
+                        })
+                        .param("username", "admin")
+                        .param("password", wrongPassword))
+                .andExpect(status().isTooManyRequests());
+
+        // 锁定期内即使口令正确也被拒，认证根本不会执行
+        mockMvc.perform(post("/login")
+                        .with(csrf())
+                        .with(request -> {
+                            request.setRemoteAddr(attacker);
+                            return request;
+                        })
+                        .param("username", "admin")
+                        .param("password", "admin"))
+                .andExpect(status().isTooManyRequests());
+    }
+
+    @Test
+    void lockoutForOneSourceDoesNotAffectAnother() throws Exception {
+        String noisy = "203.0.113.51";
+        for (int attempt = 1; attempt <= 6; attempt++) {
+            mockMvc.perform(post("/login")
+                    .with(csrf())
+                    .with(request -> {
+                        request.setRemoteAddr(noisy);
+                        return request;
+                    })
+                    .param("username", "admin")
+                    .param("password", "wrong"));
+        }
+        // 另一个来源仍可正常登录
+        mockMvc.perform(post("/login")
+                        .with(csrf())
+                        .with(request -> {
+                            request.setRemoteAddr("203.0.113.52");
+                            return request;
+                        })
+                        .param("username", "admin")
+                        .param("password", "admin"))
+                .andExpect(status().is3xxRedirection());
+    }
 }
