@@ -1,16 +1,14 @@
 package com.rover.gateway.core.filter.ratelimit;
 
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-
 /** 平滑补充令牌，允许在桶容量内短时突发。 */
 final class TokenBucketRateLimiter implements RateLimiter {
 
-    private static final int MAX_KEYS = 4096;
+    /** 键表容量：只用于保护内存，不作为限流判据。 */
+    static final int MAX_KEYS = 4096;
 
     private final long permitsPerSecond;
     private final double capacity;
-    private final Map<String, Bucket> buckets = new ConcurrentHashMap<>();
+    private final BoundedKeyTable<Bucket> buckets = new BoundedKeyTable<>(MAX_KEYS);
 
     TokenBucketRateLimiter(long permitsPerSecond, long burst) {
         this.permitsPerSecond = permitsPerSecond;
@@ -19,15 +17,18 @@ final class TokenBucketRateLimiter implements RateLimiter {
 
     @Override
     public boolean tryAcquire(String key) {
-        Bucket existing = buckets.get(key);
-        if (existing != null) {
-            return existing.tryAcquire(permitsPerSecond, capacity);
-        }
-        if (buckets.size() >= MAX_KEYS) {
-            return false;
-        }
-        return buckets.computeIfAbsent(key, ignored -> new Bucket(capacity))
+        // 与滑动窗口一致：表满淘汰空闲键，绝不因容量不足拒绝新键。
+        return buckets.computeIfAbsent(key, this::newBucket)
                 .tryAcquire(permitsPerSecond, capacity);
+    }
+
+    private Bucket newBucket() {
+        return new Bucket(capacity);
+    }
+
+    /** 当前跟踪的键数量，供测试与诊断使用。 */
+    int trackedKeys() {
+        return buckets.size();
     }
 
     /** 单个键的令牌余额，只服务令牌桶算法，无独立复用价值。 */

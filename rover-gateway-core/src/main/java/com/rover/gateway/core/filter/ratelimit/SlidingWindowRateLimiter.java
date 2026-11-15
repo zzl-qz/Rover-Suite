@@ -1,16 +1,14 @@
 package com.rover.gateway.core.filter.ratelimit;
 
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-
 /** 以当前窗口和上一窗口的加权计数平滑窗口边界。 */
 final class SlidingWindowRateLimiter implements RateLimiter {
 
-    private static final int MAX_KEYS = 4096;
+    /** 键表容量：只用于保护内存，不作为限流判据。 */
+    static final int MAX_KEYS = 4096;
 
     private final long limit;
     private final long windowNanos;
-    private final Map<String, SlidingCounter> counters = new ConcurrentHashMap<>();
+    private final BoundedKeyTable<SlidingCounter> counters = new BoundedKeyTable<>(MAX_KEYS);
 
     SlidingWindowRateLimiter(long limit, int windowSeconds) {
         this.limit = limit;
@@ -19,15 +17,15 @@ final class SlidingWindowRateLimiter implements RateLimiter {
 
     @Override
     public boolean tryAcquire(String key) {
-        SlidingCounter existing = counters.get(key);
-        if (existing != null) {
-            return existing.tryAcquire(limit, windowNanos);
-        }
-        if (counters.size() >= MAX_KEYS) {
-            return false;
-        }
-        return counters.computeIfAbsent(key, ignored -> new SlidingCounter())
+        // 键表满时淘汰空闲键，而不是把新键判成超限：
+        // 否则 RESTful 路径很快填满 4096 个键，之后所有新路径永久 429。
+        return counters.computeIfAbsent(key, SlidingCounter::new)
                 .tryAcquire(limit, windowNanos);
+    }
+
+    /** 当前跟踪的键数量，供测试与诊断使用。 */
+    int trackedKeys() {
+        return counters.size();
     }
 
     /** 单个键的窗口计数，只服务当前算法，无独立复用价值。 */
