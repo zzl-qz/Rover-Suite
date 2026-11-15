@@ -281,6 +281,11 @@ public class AgentRuntimeConfiguration {
                                                      ObjectProvider<com.rover.agent.core.port.TelemetryReadPort> telemetry) {
         return new CapabilityExecutor(routeReadPort, instanceReadPort, metricReadPort, traceReadPort,
                 configReadPort, eventReadPort, logQueryPort, knowledgeReadPort, agentCapabilityRegistry, taskId -> {
+                    // 预算计数与 RBAC 是两件事：本地部署（AgentAccess.local()）没有身份校验，
+                    // 但「累计只读工具调用上限、重启不重置」这条预算契约必须同样生效。
+                    // 先记预算，再按 managed 模式做身份与范围校验。
+                    var execution = running.find(taskId);
+                    if (execution != null) { execution.budget().reserveTool(); }
                     AgentAccess policy = access.getIfAvailable(AgentAccess::local);
                     if (!policy.managed()) { return; }
                     var task = tasks.find(taskId).orElseThrow(() -> new AgentAccess.Denied("任务已不存在"));
@@ -290,8 +295,6 @@ public class AgentRuntimeConfiguration {
                         throw new AgentAccess.Denied("任务的资源范围已失效");
                     }
                     policy.require(session.userId(), AgentAccess.Permission.READ);
-                    var execution = running.find(taskId);
-                    if (execution != null) { execution.budget().reserveTool(); }
                 }, taskId -> {
                     var task = tasks.find(taskId).orElse(null);
                     var session = task == null ? null : sessions.find(task.sessionId()).orElse(null);
