@@ -210,7 +210,9 @@ public class RouteAndProxyFilter implements Filter {
             Attempt first,
             boolean mayRetry) {
         if (!shouldRetry(mayRetry, first.result(), gatewayContext.getBodyPipe())) {
-            if (mayRetry) {
+            // 补写错误包只应由「首枪确实失败」驱动：正常响应（200/4xx/5xx）已经完整写出，
+            // 再补一个 502 会污染 keep-alive 连接，让客户端把它当成下一个请求的响应。
+            if (mayRetry && isRetryableFailure(first.result())) {
                 proxyClient.writeDeferredError(gatewayContext.getChannelContext(), first.result());
                 if (gatewayContext.getBodyPipe().canReplay()) {
                     gatewayContext.getBodyPipe().abort();
@@ -222,7 +224,9 @@ public class RouteAndProxyFilter implements Filter {
         ChosenUpstream next = resolveUpstream(
                 route, target, gatewayContext, Set.of(hostPortOf(firstChosen.instance())));
         if (next == null || next.circuitOpen() || next.baseUrl() == null) {
-            proxyClient.writeDeferredError(gatewayContext.getChannelContext(), first.result());
+            if (isRetryableFailure(first.result())) {
+                proxyClient.writeDeferredError(gatewayContext.getChannelContext(), first.result());
+            }
             if (gatewayContext.getBodyPipe().canReplay()) {
                 gatewayContext.getBodyPipe().abort();
             }
@@ -327,6 +331,24 @@ public class RouteAndProxyFilter implements Filter {
             return false;
         }
         return body != null && body.canReplay();
+    }
+
+    /**
+     * 这一枪是不是「真出了错、需要给客户端补一个错误响应」。
+     *
+     * <p>{@code writeClientError=false} 时错误回写被推到上层，所以这里的判断是唯一的闸门：
+     * 只要有状态码就说明响应已经交给客户端（2xx/3xx/4xx/5xx 都是），不能再补第二个。
+     * 只有拿不到任何状态码（连接失败、超时、上游中途断开）才算真失败。
+     */
+    static boolean isRetryableFailure(HttpProxyClient.ProxyResult result) {
+        if (result == null) {
+            return false;
+        }
+        if (result.connectFail() || result.timeout()) {
+            return true;
+        }
+        // 0 表示还没有拿到任何上游状态码；其余任何状态码都说明响应已交给客户端。
+        return result.statusCode() <= 0;
     }
 
     /** 动态路由先选版本：按权重把粘性键映射到某一个 target；静态路由没有版本，返回 null。 */
