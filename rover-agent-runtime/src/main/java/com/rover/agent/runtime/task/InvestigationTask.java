@@ -346,13 +346,32 @@ public final class InvestigationTask {
         return true;
     }
 
-    /** 记录当前执行线程：取消时用来中断阻塞中的取数/模型调用。仅在 Agent Worker 线程内调用。 */
+    /**
+     * 记录当前执行线程：取消时用来中断阻塞中的取数/模型调用。仅在 Agent Worker 线程内调用。
+     *
+     * <p>预算一旦挂到线程上就必须成对释放：{@link AgentRunBudget#enter()} 之后、
+     * 排定截止定时器之前的 {@link AgentRunBudget#remaining()} 会做超时检查并在任务已停止时抛异常。
+     * 若在这里直接抛出，预算会永久留在 worker 线程的 ThreadLocal 上，之后同一线程跑的
+     * 下一条任务会把模型调用记到这条已停止任务的预算里，成批秒失败。所以这里要么全部成功，
+     * 要么回滚 {@code enter()} 后再抛。
+     */
     public synchronized void markRunning() {
         this.runner = Thread.currentThread();
         budget.enter();
-        if (deadlines != null && deadlineTimer == null && status.active()) {
-            deadlineTimer = deadlines.schedule(this::expire,
-                    budget.remaining().toNanos(), TimeUnit.NANOSECONDS);
+        try {
+            if (deadlines != null && deadlineTimer == null && status.active()) {
+                deadlineTimer = deadlines.schedule(this::expire,
+                        budget.remaining().toNanos(), TimeUnit.NANOSECONDS);
+            }
+        } catch (RuntimeException | Error error) {
+            // 回滚：把线程引用与线程绑定预算一起清掉，避免污染线程池里的下一条任务。
+            this.runner = null;
+            if (deadlineTimer != null) {
+                deadlineTimer.cancel(false);
+                deadlineTimer = null;
+            }
+            budget.leave();
+            throw error;
         }
     }
 
