@@ -196,13 +196,16 @@ public final class AgentOrchestrator {
             return Optional.empty();
         }
         InvestigationTask task = investigations.register(sessionId, asked);
-        appendMessage(sessionId, MessageRole.USER, asked, task.taskId());
-        withTitle(owned.get(), asked);
-        touch(sessionId);
         try {
+            appendMessage(sessionId, MessageRole.USER, asked, task.taskId());
+            withTitle(owned.get(), asked);
+            touch(sessionId);
             investigations.enqueue(task, "DIALOGUE", request, () -> resolveAndRun(task, request));
-        } catch (RejectedExecutionException ex) {
-            // 队列满：回滚登记。用户消息已经落库，它是「用户说过这句话」的真实记录，保留不动。
+        } catch (RuntimeException ex) {
+            // 登记成功后到入队之前的任何异常都要回滚登记：
+            // 单会话单任务判定把 PENDING 也算「执行中」，留下的悬挂任务会让该会话
+            // 之后每次提问都被判 SESSION_BUSY，直到进程重启（进程内没有清理它的路径）。
+            // 用户消息如果已经落库，它是「用户说过这句话」的真实记录，保留不动。
             investigations.discard(task.taskId());
             throw ex;
         }
