@@ -10,8 +10,8 @@ rover:
     manageBindHost: 10.0.10.11
     # 协议鉴权：Java TCP / HTTP Registrar 共用；必须非空
     token: "REPLACE_WITH_LONG_PROTOCOL_TOKEN"
-    # 管理口鉴权：与 Gateway adminToken 建议使用不同值
-    adminToken: "REPLACE_WITH_LONG_NAMESERVER_ADMIN_TOKEN"
+    # 管理口鉴权：必须与 Gateway 的 adminToken、Admin 的 admin-token 完全一致
+    adminToken: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
     # 无多语言 HTTP 注册需求时保持关闭
     clientApiEnabled: false
     pushEnabled: true

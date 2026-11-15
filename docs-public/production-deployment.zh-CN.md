@@ -40,12 +40,12 @@ rover:
     bindHost: 10.0.10.11
     manageBindHost: 10.0.10.11
     token: "replace-with-a-long-protocol-token"
-    adminToken: "replace-with-a-different-admin-token"
+    adminToken: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
     clientApiEnabled: false
   gateway:
     server:
       bindHost: 10.0.10.12
-    adminToken: "replace-with-the-gateway-admin-token"
+    adminToken: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
     cors:
       enabled: false
 ```

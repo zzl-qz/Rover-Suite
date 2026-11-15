@@ -40,15 +40,20 @@ rover:
     bindHost: 10.0.10.11
     manageBindHost: 10.0.10.11
     token: "replace-with-a-long-protocol-token"
-    adminToken: "replace-with-a-different-admin-token"
+    adminToken: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
     clientApiEnabled: false
   gateway:
     server:
       bindHost: 10.0.10.12
-    adminToken: "replace-with-the-gateway-admin-token"
+    adminToken: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
     cors:
       enabled: false
 ```
+
+> **Management token must be identical on both ends.** Admin holds a single `admin-token` and sends the
+> same `X-Rover-Admin-Token` header to both Gateway and Nameserver. If the two differ, Admin starts fine but
+> its Nameserver metrics, registry events and config views fail with 401 — the failure only shows up when
+> you open a page, not at startup. Admin's own `rover.admin.admin-token` must use the same value.
 
 ## Boot order and failure window
 

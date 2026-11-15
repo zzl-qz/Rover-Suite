@@ -14,7 +14,7 @@ rover:
     nameserver-manage-url: http://10.0.10.11:8889
     log-store-path: "${ROVER_ADMIN_LOG_STORE_PATH:./rover-logs/rover}"
     # 当前 Admin 只有一个管理 token，需与所管理的两端一致。
-    admin-token: "REPLACE_WITH_LONG_GATEWAY_ADMIN_TOKEN"
+    admin-token: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
 
 management:
   server:

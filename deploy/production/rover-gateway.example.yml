@@ -5,8 +5,8 @@ rover:
   gateway:
     port: 80
     adminEnabled: true
-    # 管理口鉴权；与 Nameserver adminToken 建议不同
-    adminToken: "REPLACE_WITH_LONG_GATEWAY_ADMIN_TOKEN"
+    # 管理口鉴权：必须与 Nameserver 的 adminToken、Admin 的 admin-token 完全一致
+    adminToken: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
     server:
       maxContentLengthBytes: 1048576
       bindHost: 10.0.10.12
