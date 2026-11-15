@@ -83,25 +83,35 @@ class RouteAndProxyFilterRetryGateTest {
     // ---------- shouldRetry 的既有语义不能被破坏 ----------
 
     @Test
-    @DisplayName("shouldRetry 仍只在「连接失败 + body 可重放」时为真")
+    @DisplayName("shouldRetry 只在「deferredError + 连接失败 + body 可重放」时为真")
     void shouldRetryOnlyForConnectFailureWithReplayableBody() {
         InboundBodyPipe replayable = new InboundBodyPipe(MAX_BODY_BYTES);
         replayable.offer(LastHttpContent.EMPTY_LAST_CONTENT);
 
-        assertTrue(RouteAndProxyFilter.shouldRetry(true,
-                ProxyResult.gateway(0, 5, true, false), replayable));
+        // 错误被推迟回写、且是连接失败 → 可以换台
+        assertTrue(RouteAndProxyFilter.shouldRetry(true, deferredConnectFailure(), replayable));
+
         // 正常响应即使在重试开启时也不换台
-        assertFalse(RouteAndProxyFilter.shouldRetry(true,
-                ProxyResult.upstream(200, 5), replayable));
+        assertFalse(RouteAndProxyFilter.shouldRetry(true, ProxyResult.upstream(200, 5), replayable));
+
         // 超时不换台
         assertFalse(RouteAndProxyFilter.shouldRetry(true,
-                ProxyResult.gateway(0, 5, true, true), replayable));
-        // 未开启重试
-        assertFalse(RouteAndProxyFilter.shouldRetry(false,
-                ProxyResult.gateway(0, 5, true, false), replayable));
-        // body 不可重放
+                new ProxyResult(0, 5, true, true, "GATEWAY", "UPSTREAM_TIMEOUT", true, true), replayable));
+
+        // 错误没有推迟（已经写给客户端了），不能再换台
         assertFalse(RouteAndProxyFilter.shouldRetry(true,
-                ProxyResult.gateway(0, 5, true, false), null));
+                ProxyResult.gateway(0, 5, true, false), replayable));
+
+        // 未开启重试
+        assertFalse(RouteAndProxyFilter.shouldRetry(false, deferredConnectFailure(), replayable));
+
+        // body 不可重放
+        assertFalse(RouteAndProxyFilter.shouldRetry(true, deferredConnectFailure(), null));
+    }
+
+    /** 构造一个「错误推迟回写 + 连接失败」的结果。 */
+    private static ProxyResult deferredConnectFailure() {
+        return new ProxyResult(0, 5, true, false, "GATEWAY", "CONNECT", true, true);
     }
 
     @Test
