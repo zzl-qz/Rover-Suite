@@ -17,6 +17,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class LeastConnectionsLoadBalancer implements LoadBalancer {
 
     private final Map<String, AtomicInteger> inFlight = new ConcurrentHashMap<>();
+    /** 平票时的起始扫描位置，保证空闲实例被均匀选中。 */
+    private final AtomicInteger cursor = new AtomicInteger();
 
     @Override
     public String name() {
@@ -29,14 +31,24 @@ public class LeastConnectionsLoadBalancer implements LoadBalancer {
             return null;
         }
         List<ServiceInstance> instances = context.getInstances();
+        // 起始扫描位置随选择轮转：请求不重叠时所有实例的在途数都是 0，
+        // 严格「取最小」会让列表第一台恒定胜出，least_connections 退化成固定单实例。
+        // 从轮转起点开始扫描，平票时先遇到的先赢，从而在空闲时均匀分布。
+        int size = instances.size();
+        int start = Math.floorMod(cursor.getAndIncrement(), size);
         ServiceInstance best = null;
         int bestCount = Integer.MAX_VALUE;
-        for (ServiceInstance instance : instances) {
+        for (int offset = 0; offset < size; offset++) {
+            ServiceInstance instance = instances.get((start + offset) % size);
             AtomicInteger counter = inFlight.get(instanceKey(instance));
             int count = counter == null ? 0 : counter.get();
             if (count < bestCount) {
                 bestCount = count;
                 best = instance;
+                if (count == 0) {
+                    // 已经是最小可能值，提前结束，保留轮转带来的均匀性。
+                    break;
+                }
             }
         }
         return best;
