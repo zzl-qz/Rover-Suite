@@ -65,6 +65,13 @@ import lombok.extern.slf4j.Slf4j;
 final class NettyUpstreamClient {
 
     static final AttributeKey<Exchange> EXCHANGE = AttributeKey.valueOf("rover.netty.exchange");
+    /**
+     * 请求体每累计这么多字节就 flush 一次上游。
+     *
+     * <p>不在最后一片之前一直压着：慢客户端 + 慢上游时整段 body（最大 1MB）
+     * 会全堆在出站缓冲里，上游也拿不到任何字节去做前置校验。
+     */
+    static final int REQUEST_FLUSH_BYTES = 8 * 1024;
     private static final AttributeKey<Integer> RESPONSE_STATUS = AttributeKey.valueOf("rover.proxy.responseStatus");
     private static final AttributeKey<Boolean> RESPONSE_STARTED =
             AttributeKey.valueOf("rover.proxy.responseStarted");
@@ -414,18 +421,72 @@ final class NettyUpstreamClient {
             Channel upstream = exchange.upstream;
             boolean last = chunk instanceof LastHttpContent;
             ByteBuf data = chunk.content();
+            int pending = exchange.pendingRequestBytes;
             if (data.isReadable()) {
                 upstream.write(new DefaultHttpContent(data.retain()));
+                pending += data.readableBytes();
             }
             if (last) {
+                exchange.pendingRequestBytes = 0;
                 upstream.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT).addListener(write -> {
                     if (!write.isSuccess()) {
                         fail(exchange, write.cause());
                     }
                 });
+            } else {
+                exchange.pendingRequestBytes = pending;
+                // 不在最后一片前一直压着不刷：两个阈值任一到就下发，
+                // 避免整段请求体（最大 1MB）堆在出站缓冲里等最后一片。
+                if (pending >= REQUEST_FLUSH_BYTES) {
+                    exchange.pendingRequestBytes = 0;
+                    upstream.flush();
+                }
             }
+            // 上游写不动时暂停客户端读取，形成背压；可写后由监听器恢复。
+            applyRequestBackpressure(exchange, upstream);
         } finally {
             chunk.release();
+        }
+    }
+
+    /** 上游出站缓冲积压时停读客户端，避免慢上游把整段 body 全收进内存。 */
+    private void applyRequestBackpressure(Exchange exchange, Channel upstream) {
+        Channel client = exchange.clientCtx.channel();
+        if (upstream.isWritable()) {
+            if (exchange.clientReadPaused && !exchange.done.get()) {
+                exchange.clientReadPaused = false;
+                client.config().setAutoRead(true);
+            }
+            return;
+        }
+        if (!exchange.clientReadPaused) {
+            exchange.clientReadPaused = true;
+            client.config().setAutoRead(false);
+            upstream.pipeline().addLast("requestBackpressure",
+                    new RequestBackpressureHandler(exchange));
+        }
+    }
+
+    /** 上游恢复可写后重新打开客户端读取；只负责一次，卸下自己。 */
+    private static final class RequestBackpressureHandler extends io.netty.channel.ChannelDuplexHandler {
+
+        private final Exchange exchange;
+
+        private RequestBackpressureHandler(Exchange exchange) {
+            this.exchange = exchange;
+        }
+
+        @Override
+        public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+            if (ctx.channel().isWritable() && exchange.clientReadPaused) {
+                Channel client = exchange.clientCtx.channel();
+                if (client.isActive()) {
+                    exchange.clientReadPaused = false;
+                    client.eventLoop().execute(() -> client.config().setAutoRead(true));
+                }
+                ctx.pipeline().remove(this);
+            }
+            ctx.fireChannelWritabilityChanged();
         }
     }
 
@@ -1017,6 +1078,10 @@ final class NettyUpstreamClient {
         volatile long firstByteMillis;
         volatile LongLivedRegistry.Registration registration;
         int received;
+        /** 自上次 flush 以来压进上游出站缓冲的请求体字节数。 */
+        int pendingRequestBytes;
+        /** 是否因上游不可写而暂停了客户端读取。 */
+        volatile boolean clientReadPaused;
 
         /** 保存一次客户端到上游转发所需的全部状态。 */
         Exchange(
