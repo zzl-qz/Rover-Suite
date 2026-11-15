@@ -194,4 +194,34 @@ class AgentAuthorizationWebTest {
         http.perform(post("/api/agent/releases/ingest").header("Authorization", "Bearer " + release.token())
                 .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
     }
+
+    /**
+     * IKVCMT：告警接入入口缺少请求体上限，超大 body 会在 JSON 反序列化之前就占满堆。
+     * 发布入口原本就有 16KiB 限额，这里要求告警入口同样生效。
+     */
+    @Test void alertIngestRejectsOversizedBodyBeforeDeserialization() throws Exception {
+        var alert = security.issue("admin", "alert-" + System.nanoTime(), null);
+        // 远超 16KiB 的 body：必须在进入参数解析之前就被 413 挡下
+        String huge = "{\"path\":\"/orders\",\"message\":\"" + "x".repeat(20_000) + "\"}";
+        http.perform(post("/api/agent/events/ingest").header("Authorization", "Bearer " + alert.token())
+                        .contentType(MediaType.APPLICATION_JSON).content(huge))
+                .andExpect(status().isPayloadTooLarge());
+        // 与发布入口一致：同样的大 body 也拒绝
+        var release = security.issue("admin", "ci-" + System.nanoTime(), null, "RELEASE");
+        http.perform(post("/api/agent/releases/ingest").header("Authorization", "Bearer " + release.token())
+                        .contentType(MediaType.APPLICATION_JSON).content(huge))
+                .andExpect(status().isPayloadTooLarge());
+    }
+
+    @Test void alertIngestStillAcceptsNormalSizedBody() throws Exception {
+        var alert = security.issue("admin", "alert-" + System.nanoTime(), null);
+        // 恰好在限额内的小 body 不应被 413 误伤（可能因字段校验返回 4xx，但不能是 413）
+        http.perform(post("/api/agent/events/ingest").header("Authorization", "Bearer " + alert.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"path\":\"/orders\",\"message\":\"" + "x".repeat(1000) + "\"}"))
+                .andExpect(status().is4xxClientError())
+                .andExpect(result -> assertThat(result.getResponse().getStatus())
+                        .as("正常大小的告警不应被体积限额拦截")
+                        .isNotEqualTo(413));
+    }
 }

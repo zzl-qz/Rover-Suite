@@ -76,14 +76,31 @@ final class AgentSecurityFilters {
         }
     }
 
-    /** Release payloads have a fixed small contract; also cap chunked requests before JSON deserialization. */
+    /**
+     * 两个机器/告警入口的请求体限额：在 JSON 反序列化之前就挡掉超大 body。
+     *
+     * <p>字段级长度校验都发生在解析之后，超大 body 那时已经在堆上成形；
+     * Tomcat 的 maxPostSize 只约束 form 表单，对 application/json 不生效。
+     * 发布事件与告警接入的契约都很小，统一限制 16KiB。
+     */
     static final class ReleasePayload extends OncePerRequestFilter {
+
+        static final int MAX_INGEST_BYTES = 16_384;
+
         @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
                 throws ServletException, IOException {
-            if (!RELEASE_INGEST.equals(path(request)) || !"POST".equals(request.getMethod())) { chain.doFilter(request, response); return; }
-            if (request.getContentLengthLong() > 16_384) { error(response, 413, "发布事件不得超过 16KiB"); return; }
-            byte[] bytes = request.getInputStream().readNBytes(16_385);
-            if (bytes.length > 16_384) { error(response, 413, "发布事件不得超过 16KiB"); return; }
+            String requestPath = path(request);
+            boolean guarded = ("POST".equals(request.getMethod()))
+                    && (RELEASE_INGEST.equals(requestPath) || INGEST.equals(requestPath));
+            if (!guarded) { chain.doFilter(request, response); return; }
+            String label = RELEASE_INGEST.equals(requestPath) ? "发布事件" : "告警事件";
+            if (request.getContentLengthLong() > MAX_INGEST_BYTES) {
+                error(response, 413, label + "不得超过 16KiB"); return;
+            }
+            byte[] bytes = request.getInputStream().readNBytes(MAX_INGEST_BYTES + 1);
+            if (bytes.length > MAX_INGEST_BYTES) {
+                error(response, 413, label + "不得超过 16KiB"); return;
+            }
             var body = new java.io.ByteArrayInputStream(bytes);
             var wrapped = new jakarta.servlet.http.HttpServletRequestWrapper(request) {
                 @Override public jakarta.servlet.ServletInputStream getInputStream() {
@@ -116,7 +133,12 @@ final class AgentSecurityFilters {
         }
         if (path.startsWith("/api/agent/operations")) { return Permission.MANAGE_SYSTEM; }
         if (path.equals("/api/agent/security/users")) { return Permission.MANAGE_SYSTEM; }
-        if (path.startsWith("/api/agent/security/") || path.startsWith("/api/agent/model")) { return Permission.POLICY_ADMIN; }
+        // 模型配置的真实路由是 /api/model/*（AdminApiPaths.PREFIX + MODEL_CONFIG/TEST/VERIFY），
+        // 不是 /api/agent/model——写错前缀会让这条守卫变成死代码，VIEWER 能读到
+        // baseUrl、masterKeyState 和配置文件的绝对路径。
+        if (path.startsWith("/api/agent/security/") || path.startsWith("/api/model")) {
+            return Permission.POLICY_ADMIN;
+        }
         if (path.startsWith("/api/agent/policies/autonomous")) { return Permission.POLICY_ADMIN; }
         if (path.startsWith("/api/agent/knowledge/documents")
                 || path.startsWith("/api/agent/knowledge/documents/incidents/")
@@ -137,7 +159,10 @@ final class AgentSecurityFilters {
         }
         if (read) { return Permission.READ; }
         if (path.startsWith("/api/agent/actions/")) {
-            return path.endsWith("/resolve") ? Permission.READ : Permission.APPROVE;
+            // resolve 与 approve/reject/rollback 同为写入口：它会把「结果未知」的变更
+            // UNCERTAIN → RECONCILING 并下发一次对账执行，不能只凭 READ 放行。
+            // 同表里 reconcile 要求 MANAGE_SYSTEM，这里至少要与 APPROVE 对齐。
+            return Permission.APPROVE;
         }
         if (path.startsWith("/api/agent/v1/plans/") && path.endsWith("/versions")) { return Permission.PROPOSE; }
         if (path.equals(INGEST) || path.equals(RELEASE_INGEST)) { return Permission.INGEST; }
