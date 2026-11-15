@@ -18,6 +18,7 @@ import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
 import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 import org.springframework.security.web.csrf.CsrfFilter;
 import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 
 /**
@@ -84,6 +85,12 @@ public class AdminSecurityConfiguration {
                 .deleteCookies("ROVERADMIN_SESSION", "XSRF-TOKEN"));
 
         http.sessionManagement(session -> session.sessionFixation(fixation -> fixation.changeSessionId()));
+        // 登录失败限流：按来源计数并临时锁定，挡住无限速在线爆破。
+        // 必须排在用户名口令认证之前，锁定期内连口令校验都不做。
+        http.addFilterBefore(
+                new LoginAttemptGuardFilter(
+                        PathPatternRequestMatcher.pathPattern(HttpMethod.POST, LOGIN_PROCESSING_URL)),
+                UsernamePasswordAuthenticationFilter.class);
         http.exceptionHandling(handling -> handling.authenticationEntryPoint(apiAwareEntryPoint()));
         log.info("控制台登录已启用，未登录不能进入页面和接口");
         return http.build();
@@ -100,10 +107,25 @@ public class AdminSecurityConfiguration {
         };
     }
 
-    /** 只接受站内路径，避免登录后被带去外部地址。 */
-    private static String safeRedirect(String redirect) {
-        if (redirect == null || redirect.isBlank() || !redirect.startsWith("/") || redirect.startsWith("//")) {
+    /**
+     * 只接受站内路径，避免登录后被带去外部地址。
+     *
+     * <p>只挡 {@code //} 不够：浏览器按 WHATWG URL 规范把反斜杠当斜杠处理，
+     * {@code /\evil.com} 会解析成 {@code //evil.com} 跳去外站。因此这里额外拒绝
+     * 反斜杠、控制字符，以及第二个字符为 {@code /} 或 {@code \} 的情况。
+     */
+    static String safeRedirect(String redirect) {
+        if (redirect == null || redirect.isBlank() || !redirect.startsWith("/")) {
             return "/";
+        }
+        if (redirect.length() > 1 && (redirect.charAt(1) == '/' || redirect.charAt(1) == '\\')) {
+            return "/";
+        }
+        for (int i = 0; i < redirect.length(); i++) {
+            char c = redirect.charAt(i);
+            if (c == '\\' || c < 0x20 || c == 0x7f) {
+                return "/";
+            }
         }
         return redirect;
     }
