@@ -799,19 +799,37 @@ final class NettyUpstreamClient {
                 response.headers().add(header.getKey(), header.getValue());
             }
         }
-        if (eventStream) {
+if (eventStream) {
             // 网关可以提前排空 SSE，用最后一个 chunk 结束，不能承诺上游原本的完整长度。
             HttpUtil.setTransferEncodingChunked(response, true);
         } else {
-            String contentLength = upstream.headers().get(HttpHeaderNames.CONTENT_LENGTH);
-            if (contentLength != null) {
-                response.headers().set(HttpHeaderNames.CONTENT_LENGTH, contentLength);
-            }
+            // 非 SSE 也必须自定界：上游没给 Content-Length 时，原实现什么都不加，
+            // 客户端会收到既无 CL 也无 Transfer-Encoding 的响应。HttpServerKeepAliveHandler
+            // 只认这两种，两个都没有时会给这条响应挂 CLOSE——keep-alive 全废，
+            // 同连接上排队的下一个请求被丢弃。
+            applyResponseFraming(response, upstream.headers().get(HttpHeaderNames.CONTENT_LENGTH));
         }
         ctx.channel().attr(RESPONSE_STATUS).set(upstream.status().code());
         ctx.channel().attr(RESPONSE_STARTED).set(Boolean.TRUE);
         // 头先入队，等 body / LastHttpContent 再 flush，小包少一次 syscall。
         writeOn(ctx, response, eventStream);
+    }
+
+    /**
+     * 给转发出去的响应定界：有 Content-Length 就沿用，没有就设 chunked。
+     *
+     * <p>原实现把 {@code flush} 参数（本意是「这批写是否立即刷出」）当成
+     * 「这是不是 SSE 流」来用，导致非 SSE 的不定长响应既无 CL 也无 chunked。
+     * {@code HttpServerKeepAliveHandler} 只认这两种定界方式，两个都没有时
+     * 会给这条响应挂 CLOSE——keep-alive 全废，同连接上排队的下一个请求被丢弃。
+     * 定界与刷出时机是两件独立的事，这里解耦。
+     */
+    static void applyResponseFraming(HttpResponse response, String contentLength) {
+        if (contentLength != null) {
+            response.headers().set(HttpHeaderNames.CONTENT_LENGTH, contentLength);
+        } else {
+            HttpUtil.setTransferEncodingChunked(response, true);
+        }
     }
 
     /** 始终切回客户端 Channel 所属 EventLoop 执行写操作。 */

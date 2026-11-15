@@ -15,6 +15,7 @@ import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.util.AttributeKey;
@@ -521,10 +522,15 @@ public class HttpProxyClient {
             }
         });
 
-        // 上游有明确长度就带上，编码器走定长；没有则后续 HttpContent 由编码器做 chunked。
+        // 上游有明确长度就带上；没有则显式设 chunked 自行定界。
+        // 不能指望编码器「自动做 chunked」：它只在 body 分片写出时才加，
+        // 若响应体为空或一次性写完，客户端会收到既无 CL 也无 TE 的消息，
+        // HttpServerKeepAliveHandler 会在这条响应后关连接。
         List<String> contentLength = info.headers().allValues("content-length");
         if (!contentLength.isEmpty()) {
             response.headers().set(HttpHeaderNames.CONTENT_LENGTH, contentLength.get(0));
+        } else {
+            HttpUtil.setTransferEncodingChunked(response, true);
         }
 
         ctx.channel().attr(RESPONSE_STATUS).set(info.statusCode());
