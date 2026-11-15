@@ -65,20 +65,20 @@
 
 Python 故障回放检查 **15 项通过**；真实模型任务的回放等待上限同步为 360 秒，以覆盖 300 秒任务预算和收尾。模型配置页两处用途说明更新，`node --check` 语法检查通过；没有新增交互或视觉布局。
 
-[第一次真实回放](../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-01/result.json)的 1920 次请求、八次规划和四次报告选择通过了当时的链路门禁，但复核对话发现聚合转发错误被 H6 错写成后端响应。原始输出保留；[后置质量复核](../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-01/postrun-quality-review.json)明确失败，不能拿该次 `liveModelGatePassed=true` 声称诊断质量全部通过。
+`../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-01/result.json`的 1920 次请求、八次规划和四次报告选择通过了当时的链路门禁，但复核对话发现聚合转发错误被 H6 错写成后端响应。原始输出保留；`../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-01/postrun-quality-review.json`明确失败，不能拿该次 `liveModelGatePassed=true` 声称诊断质量全部通过。
 
 现已增加独立的真实对话报告门禁：核对原生最终响应数量、后端/网关来源计数、引用及 H6 口径。对话不一定需要读取追踪；有样本时才核对样本组，没有样本时不宣称完成样本核验，也不能将追踪假设判为已确认或已排除。
 
-[最终真实 GLM 回放](../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-03/result.json)通过，进程退出码为 0：
+`../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-03/result.json`通过，进程退出码为 0：
 
 - 1920 次真实请求；坏版本 503、上游超时 504 各重复两轮。证据、时间线、假设契约和受约束报告门禁通过。
 - **八次规划、四次模型事实选择及一次真实工具对话成功**，没有规划超时回退或应用层规划重试。规划累计 89.49 秒、平均约 11.19 秒，全部抓取中观察到的最大值 12.651 秒；事实选择平均约 5.26 秒。时长是应用侧逻辑调用指标，含预算与解析开销，不能当成纯网络时延或供应商 SLO。
 - 四份告警报告按冻结追踪行核对版本分母、5xx、来源、故障阶段和引用。真实对话没有查询追踪，样本检查如实记录为 null；它的原生响应计数、引用和 H6 来源边界单独通过核对。最终真实 H6 明确确认转发现象，并说明不能由该统计确认响应来源或业务根因。
-- 模拟供应商返回 503 后，规则证据保留、模型步骤明确失败、无虚构解读、路由版本不变。原模型配置与主密钥未变；测试副本已删除，所建 JVM 全部退出，测试端口释放。当前 JAR 与脚本摘要均与运行清单一致，见 [最终复核](../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-03/validation-review.json)。
+- 模拟供应商返回 503 后，规则证据保留、模型步骤明确失败、无虚构解读、路由版本不变。原模型配置与主密钥未变；测试副本已删除，所建 JVM 全部退出，测试端口释放。当前 JAR 与脚本摘要均与运行清单一致，见 `../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-03/validation-review.json`。
 
-同一最终 JAR 的[前一次联调](../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-02/result.json)因到模型接口的 `No route to host` 中断，模型门禁为 false，进程退出码为 1；规则任务虽结束，不能算模型通过。DNS/TLS 检查恢复后，以同一组 JAR 重试得到以上结果；失败记录保留，未改代码掩盖网络问题。
+同一最终 JAR 的`../artifacts/agent-fault-replay/s2-product-alignment-live-20261020-02/result.json`因到模型接口的 `No route to host` 中断，模型门禁为 false，进程退出码为 1；规则任务虽结束，不能算模型通过。DNS/TLS 检查恢复后，以同一组 JAR 重试得到以上结果；失败记录保留，未改代码掩盖网络问题。
 
-没有重复未改动 Gateway 的 205 次回执写入/重启检查；核验 Gateway 二进制相同后，引用 [此前四项实际回执结果](../artifacts/agent-fault-replay/s2-hypotheses-20261020-01/result.json)。因此本次 `receiptProductionGatePassed=false` 表示没有重跑，而非本次已验失败或通过。回放包装器为 `.tmp/s2-product-alignment-retry-live-replay.py`，摘要记录在结果中。
+没有重复未改动 Gateway 的 205 次回执写入/重启检查；核验 Gateway 二进制相同后，引用 `../artifacts/agent-fault-replay/s2-hypotheses-20261020-01/result.json`。因此本次 `receiptProductionGatePassed=false` 表示没有重跑，而非本次已验失败或通过。回放包装器为 `.tmp/s2-product-alignment-retry-live-replay.py`，摘要记录在结果中。
 
 以上仍是两类隔离故障，不能据此宣称通用根因准确率、开启思考后的质量收益、延迟/容量 SLO 或自主修复通过生产准入。业务缓解和复位由测试脚本执行，模型没有获得自动写权限。
 

@@ -49,9 +49,9 @@ Python 13 项检查通过，包含伪造引用、UNKNOWN 丢失缺口、超过�
 
 隔离真实 JVM 回放分开记录，避免把不同二进制或模型模式混成一次验收：
 
-- [规则调查与回执完整回放](../artifacts/agent-fault-replay/s2-hypotheses-20261020-01/result.json)：1920 次真实请求，坏版本 503、上游超时 504 各重复两轮，证据、时间线、假设契约和四项回执检查均通过。回执检查包括同操作号参数冲突、首个及最新回执跨 Gateway 重启保留、205 次操作后旧回执仍可查询。
-- [最终 Admin 构建调查回放](../artifacts/agent-fault-replay/s2-hypotheses-20261020-02/result.json)：最后修正路由部分失败分类后，重新验证四轮、1920 次请求的调查链路；[最终复核](../artifacts/agent-fault-replay/s2-hypotheses-20261020-02/validation-review.json) 检查证据引用、未知缺口、补查次数、当前 JAR/脚本摘要、原模型配置不变及进程清理。Gateway 二进制未变，四项回执使用前一轮实际结果，不在此轮重复 205 次写入；此轮 `receiptProductionGatePassed=false` 表示未重跑，不能单独当成回执失败或通过。最终回放使用 `.tmp/s2-hypothesis-final-read-replay.py` 复用原 runner，仅明确跳过已通过的回执探测。
-- [真实 GLM-4.6 回放](../artifacts/agent-fault-replay/s2-hypotheses-live-20261020-02/result.json)：1920 次请求、四次模型故障解读与一次工具对话成功；假设契约、时间线和证据契约通过。八次规划调用全部超时，回退到规则规划，`liveModelGatePassed=false`，整次进程退出码为 1。门禁失败后未继续回执及模拟供应商失败探测，这些项目不能从此记录宣称通过。首次沙箱联网因 Permission denied 失败，失败记录保留在 `s2-hypotheses-live-20261020-01`，随后在受控联网权限下重试。
+- `../artifacts/agent-fault-replay/s2-hypotheses-20261020-01/result.json`：1920 次真实请求，坏版本 503、上游超时 504 各重复两轮，证据、时间线、假设契约和四项回执检查均通过。回执检查包括同操作号参数冲突、首个及最新回执跨 Gateway 重启保留、205 次操作后旧回执仍可查询。
+- `../artifacts/agent-fault-replay/s2-hypotheses-20261020-02/result.json`：最后修正路由部分失败分类后，重新验证四轮、1920 次请求的调查链路；`../artifacts/agent-fault-replay/s2-hypotheses-20261020-02/validation-review.json` 检查证据引用、未知缺口、补查次数、当前 JAR/脚本摘要、原模型配置不变及进程清理。Gateway 二进制未变，四项回执使用前一轮实际结果，不在此轮重复 205 次写入；此轮 `receiptProductionGatePassed=false` 表示未重跑，不能单独当成回执失败或通过。最终回放使用 `.tmp/s2-hypothesis-final-read-replay.py` 复用原 runner，仅明确跳过已通过的回执探测。
+- `../artifacts/agent-fault-replay/s2-hypotheses-live-20261020-02/result.json`：1920 次请求、四次模型故障解读与一次工具对话成功；假设契约、时间线和证据契约通过。八次规划调用全部超时，回退到规则规划，`liveModelGatePassed=false`，整次进程退出码为 1。门禁失败后未继续回执及模拟供应商失败探测，这些项目不能从此记录宣称通过。首次沙箱联网因 Permission denied 失败，失败记录保留在 `s2-hypotheses-live-20261020-01`，随后在受控联网权限下重试。
 
 真实模型质量限制：未取得本轮新候选格式的真实模型规划成功样本；该格式的校验与防伪造由脚本模型测试覆盖。模型解读虽写出“根因尚未确认”，仍有将抽样事实泛化成完整版本健康、把 CONFIG_BASELINE/未观察到变化当作配置正常、依据制品名称暗示因果和承诺停推即可消除用户故障等越界。结构化判定仍保持 UNKNOWN，但不能据此宣称自由文本已经可信。这些原始输出均保留，不把连接成功或文本非空算作生产诊断质量达标。
 

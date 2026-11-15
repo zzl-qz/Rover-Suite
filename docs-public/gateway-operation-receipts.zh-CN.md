@@ -60,8 +60,8 @@ python deploy/scripts/agent-fault-replay.py --require-durable-receipts
 ## 本批验证记录（2026-10-18）
 
 - 源码基线 `5643506`，本批改动未提交。完整 Maven `verify` 实际运行 **521 项测试，0 失败/错误/跳过**；日志 `.tmp/s1-receipts-verify.log`，逐模块统计 `.tmp/s1-receipts-test-summary.json`。随后新增的事务提交处磁盘满注入 **1 项定向检查通过**，日志 `.tmp/s1-receipts-disk-full-test.log`，不把它混算为同一次完整构建。
-- [严格回放结果](../artifacts/agent-fault-replay/s1-receipts-20261018-01/SUMMARY.md)：进程退出码 0，1920 次实际业务请求、四次真实 Agent 调查、重复性、故障控制鉴权及进程清理均通过。模型关闭，停推仍由 test-harness 发起。
-- [真实回执证据](../artifacts/agent-fault-replay/s1-receipts-20261018-01/receipt-probe.json)：同号异参返回 409；第一笔 revision=9、最新 revision=10 均在重启后仍为 APPLIED，摘要未改变；连续 205 次后旧回执 revision=11 仍为 APPLIED，当时当前路由 revision=216。
+- `../artifacts/agent-fault-replay/s1-receipts-20261018-01/SUMMARY.md`：进程退出码 0，1920 次实际业务请求、四次真实 Agent 调查、重复性、故障控制鉴权及进程清理均通过。模型关闭，停推仍由 test-harness 发起。
+- `../artifacts/agent-fault-replay/s1-receipts-20261018-01/receipt-probe.json`：同号异参返回 409；第一笔 revision=9、最新 revision=10 均在重启后仍为 APPLIED，摘要未改变；连续 205 次后旧回执 revision=11 仍为 APPLIED，当时当前路由 revision=216。
 - 上一轮失败的四项基础回执检查本轮全部转绿。回放产物位于本机被忽略的 `artifacts/`，源码、场景和验收命令随仓库发布以便复现。
 
 本记录是 S1-05 开发环境交付证据；整体仍未通过生产验收。

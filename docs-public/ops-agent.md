@@ -646,11 +646,15 @@ catalogue described in §7.
   the graph; the graph itself is still not wired to interrupt.
 - External SOP / Runbook retrieval: historical logs (`queryLogs`) and the built-in FAQ (`searchKnowledge`) are live, but
   loading a team's own runbooks and change records in bulk — real RAG with chunking, embeddings, and citations — is not.
-- Every other write action and the full governance layer: actions beyond gray-release weight adjustment (draining
-  instances, editing configuration, deleting routes, restarting), risk grading for actions, automatic approval and
-  automatic rollback, cross-host audit. The one action that is implemented uses the most conservative combination
-  available: a single action, the write path exposed only to the executor, mandatory human approval, a read-back before
-  success, and compensation through the same narrow primitive.
+- Every other write action and the full governance layer: the implemented actions are gray-release weight adjustment
+  and Gateway configuration changes; draining instances, deleting routes and restarting services are **not** implemented,
+  and neither is cross-host audit. Every implemented action uses the same conservative combination: the write path is
+  exposed only to the deterministic executor, human approval is mandatory, the result is read back before success, and
+  compensation goes through the same narrow primitive. Pre-authorization policies are a **controlled exception**: they
+  apply only while shadow certification and effect data are healthy, carry a rolling impact budget and a cooldown, and
+  degrade back to mandatory approval when that health check fails.
+- Automatic rollback: compensation is still requested by a human (`rollback` / `compensate`); triggering it
+  automatically after a failed verification remains planned.
 
 ## 8. Difference from data-analytics agents
 

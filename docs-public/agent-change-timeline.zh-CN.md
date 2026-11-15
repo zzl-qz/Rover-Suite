@@ -99,8 +99,8 @@ python deploy/scripts/agent-fault-replay.py --java D:/java/bin/java.exe --heap-m
 - `.tmp/s2-timeline-full-verify.log`：未改动的 Nameserver/Gateway 相关模块 142 项通过；该次整体构建在 Agent 旧工具数量断言处失败，不把它写成整次成功。断言与能力清单同步后，上述 447 项完整验证通过。
 - 后续补齐源时间偏差时按接收时间命中、发布摘要优先级、原始目标顺序、实例权重和配置严格白名单；`.tmp/s2-timeline-final-v2-verify.log` 对最终源码再执行 26 项专项并重建 Admin JAR，全部通过。专项包含已有回归，不与 447 相加。
 - Python 脚本检查 12 项通过：`.tmp/s2-timeline-python-tests-final.log`。Node 使用项目自带 Vue 编译器编译并渲染实时/历史两处模板，验证 UTC、观测区间、制品及文本插值；入口为 `deploy/scripts/test_workbench_timeline.cjs`。浏览器自动化环境启动失败（本机 kernel assets 路径不存在），未完成浏览器视觉验收。
-- 最终 JAR 的隔离回放：[result.json](../artifacts/agent-fault-replay/s2-timeline-20261020-02/result.json)。1920 次业务请求、坏版本与超时各重复两轮，证据契约、变更时间线、4 项回执检查和进程清理全部通过。每轮 v2 为 58 次 503/504，停推后的 120 次请求全部成功。各轮 `change-timeline-contract.json` 证明故障前发布关联，`timeline-after-mitigation.json` 保留真实调权观测。
-- [最终复核](../artifacts/agent-fault-replay/s2-timeline-20261020-02/validation-review.json)：四源可用、发布进入模型摘要、事件重放不改写、实例权重/临时标记、粘性头、轮询时间边界均通过；当前 JAR 与运行脚本匹配 manifest，测试端口释放，原真实模型配置和主密钥保持不变。
+- 最终 JAR 的隔离回放：`../artifacts/agent-fault-replay/s2-timeline-20261020-02/result.json`。1920 次业务请求、坏版本与超时各重复两轮，证据契约、变更时间线、4 项回执检查和进程清理全部通过。每轮 v2 为 58 次 503/504，停推后的 120 次请求全部成功。各轮 `change-timeline-contract.json` 证明故障前发布关联，`timeline-after-mitigation.json` 保留真实调权观测。
+- `../artifacts/agent-fault-replay/s2-timeline-20261020-02/validation-review.json`：四源可用、发布进入模型摘要、事件重放不改写、实例权重/临时标记、粘性头、轮询时间边界均通过；当前 JAR 与运行脚本匹配 manifest，测试端口释放，原真实模型配置和主密钥保持不变。
 
 新增回归包含：同一发布重试/冲突及重启、历史最长前缀与当前映射隔离、失败不冒充实例移除、基线恢复、数字 JSON 往返、证据不可改写、范围拒绝、乱序/时钟差、截断、审计失败与事件同事务回滚、基线推进失败回滚、未知配置不入库、URL 凭据脱敏、目标顺序/粘性头/实例权重变化、发布令牌用途/撤销/CSRF 和 16KiB 请求上限。
 

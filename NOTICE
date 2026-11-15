@@ -11,7 +11,14 @@ imply endorsement or publish a modified distribution under the Rover name.
 
 Bundled / referenced third-party software
 ------------------------------------------
-* Spring Boot 3.2.0, Spring Framework, and Spring dependencies: Apache-2.0.
+* Spring Boot 3.2.0 (Gateway / Nameserver core), Spring Framework, and Spring
+  dependencies: Apache-2.0.
+* Spring Boot 4.1.1 (rover-admin only; it carries its own BOM version):
+  Apache-2.0.
+* Spring AI 2.0.1, including spring-ai-deepseek and spring-ai-openai:
+  Apache-2.0.
+* H2 Database Engine 2.2.224: MPL-2.0 or EPL-1.0 (dual-licensed upstream; pick
+  one for your distribution).
 * Netty 4.1.115.Final: Apache-2.0.
 * Protostuff 1.8.0: Apache-2.0.
 * SLF4J 2.0.9: MIT.
@@ -21,6 +28,10 @@ Bundled / referenced third-party software
 * Apache ECharts 5.5.0 bundled under rover-admin/.../static/vendor/: Apache-2.0.
 * Atkinson Hyperlegible (latin woff2) under rover-admin/.../static/vendor/fonts/: SIL OFL 1.1.
 * IBM Plex Mono (latin woff2) under rover-admin/.../static/vendor/fonts/: SIL OFL 1.1.
+
+> Version note: the reactive Gateway/Nameserver stack stays on Spring Boot 3.2,
+> while rover-admin builds against Spring Boot 4.1.1 in its own module. Keep both
+> rows accurate when either BOM moves.
 
 Documentation media
 -------------------

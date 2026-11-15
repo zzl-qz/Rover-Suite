@@ -5,6 +5,71 @@ All notable changes to Rover-Suite are documented here. Releases follow
 
 ## [Unreleased]
 
+### Fixed
+
+- Gateway: an enabled retry no longer writes a stray 502 after a successful
+  response (the deferred-error path now requires that the first attempt really
+  produced no response).
+- Gateway: responses without `Content-Length` are framed with chunked encoding
+  instead of being closed, keeping keep-alive connections usable.
+- Gateway: the rate limiter key table evicts idle keys instead of rejecting every
+  new path once it reaches capacity; hitting the cap no longer turns the limiter
+  into a 4096-path allowlist.
+- Gateway: `least_connections` rotates its scan start so idle instances share
+  traffic instead of always picking the first one.
+- Gateway: request bodies are flushed upstream every 8 KiB, and inbound reads
+  pause while the upstream is not writable.
+- WebSocket: handshaking now uses its own timeout budget
+  (`rover.gateway.proxy.websocketHandshakeTimeoutMillis`, default 10 s) instead of
+  the ordinary 3 s request timeout, and the upgraded pipeline no longer keeps
+  HTTP keep-alive/aggregation handlers.
+- Nameserver: `/_manage/events` keeps newest-first ordering after the ring buffer
+  fills up (200 events).
+- Agent: `incident` / `session` rows now save with a version predicate, so
+  concurrent updates no longer silently drop task/incident links.
+- Agent: a failure between task registration and enqueue rolls the registration
+  back instead of leaving the session permanently `SESSION_BUSY`.
+- Agent: `markRunning()` rolls back the thread-bound budget when it throws,
+  keeping the worker thread clean for the next task.
+- Agent: the 30-call read-only tool budget is enforced in local mode too, not
+  only when RBAC is managed.
+- Agent: the weight-change proposal requires an explicit user instruction, so
+  prompt-injected tool output can no longer fabricate a pending change.
+- Agent: durable task events share one scheduler thread instead of one thread per
+  subscription.
+- Admin: login redirect validation rejects backslashes and control characters
+  (`/\evil.com` no longer leaves the site).
+- Admin: `/api/agent/actions/{id}/resolve` requires `APPROVE`, and model config
+  routes are actually guarded by the `/api/model` prefix.
+- Admin: alert ingestion enforces a 16 KiB request-body limit before
+  deserialization, matching the release endpoint.
+- Admin: Actuator binds to a separate loopback management port by default.
+- Admin: `rover-admin` declares its `spring-ai-deepseek` dependency; the module
+  previously failed to compile.
+- Build: executable modules emit `app.jar` (`finalName`), so Docker builds no
+  longer break when the project version changes.
+- Config: the shipped `application.yml` stores data under `./rover-logs` instead
+  of a hard-coded absolute path.
+- Docs: production samples use one management token placeholder and state that
+  Gateway, Nameserver and Admin must share it.
+
+### Changed
+
+- `/api/agent/actions/**` writes, including `resolve`, are now covered by the
+  write-stop gate.
+
+### Removed
+
+- Root-level `eval-*.txt` evaluation logs are no longer tracked; they are
+  git-ignored.
+- Documentation links that pointed into the ignored `artifacts/` tree are now
+  plain text, so a fresh clone has no dead links.
+
+### Added
+
+- GitHub Actions CI: gateway/nameserver/agent tests, admin tests, and a
+  documentation link guard.
+
 - Unified the project under Apache License 2.0.
 - Added Admin, configuration, deployment, troubleshooting, performance and
   extension documentation.

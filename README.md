@@ -18,7 +18,7 @@
 
 ![Java](https://img.shields.io/badge/Java-17-orange?style=flat-square)
 ![Netty](https://img.shields.io/badge/Netty-4.1-blue?style=flat-square)
-![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2-green?style=flat-square)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2%20%7C%204.1-green?style=flat-square)
 ![Maven](https://img.shields.io/badge/build-Maven-brightgreen?style=flat-square)
 ![Status](https://img.shields.io/badge/status-preview-0ea5e9?style=flat-square)
 

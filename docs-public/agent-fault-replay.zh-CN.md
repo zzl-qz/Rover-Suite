@@ -124,8 +124,8 @@ python -m unittest discover -s deploy/scripts -p test_agent_fault_replay.py -v
 2026-10-18，在源码基线 `dea0f17` 上完成本批实现与验证：
 
 - Maven `verify` 构建成功，实际运行 **507 项 Java 测试，0 失败、0 错误、0 跳过**；回放脚本的 **7 项 Python 检查通过**。日志为 `.tmp/s0-replay-verify.log`，测试统计为 `.tmp/s0-replay-test-summary.json`。
-- [正常模式结果](../artifacts/agent-fault-replay/s0-validation-20261018-04/SUMMARY.md)：退出码 0，四个案例及重复性检查通过，进程清理通过。
-- [严格模式结果](../artifacts/agent-fault-replay/s0-final-strict-20261018/SUMMARY.md)：同样完成四个案例和清理，因回执生产门禁未满足，**按预期返回非零结果**（脚本定义为退出码 2）。故障控制无令牌返回 403，经 Gateway 访问控制路径返回 404。
+- `../artifacts/agent-fault-replay/s0-validation-20261018-04/SUMMARY.md`：退出码 0，四个案例及重复性检查通过，进程清理通过。
+- `../artifacts/agent-fault-replay/s0-final-strict-20261018/SUMMARY.md`：同样完成四个案例和清理，因回执生产门禁未满足，**按预期返回非零结果**（脚本定义为退出码 2）。故障控制无令牌返回 403，经 Gateway 访问控制路径返回 404。
 - 每次完整运行产生 **1920 次业务请求**（两个场景 × 两次重复 × 四个流量阶段 × 120），并触发四次真实 Agent 调查。两次完整运行的逐用户结果一致。
 
 | 场景 | 重复次数 | 每轮 baseline | 每轮 fault | 每轮停推后 | 每轮恢复配置后 |

@@ -23,7 +23,7 @@
 
 这些是小规模顺序对照，有供应商排队、网络和缓存差异，不能据此声称达到延迟 SLO。最终实现进一步使用能力名数组、最多一个新候选、512 输出上限，须以最终 JAR 的完整链路结果为准。
 
-原始请求/响应和计时保留在 `artifacts/model-diagnostics/20261020-baseline/`、`20261020-fixed/`。复核见 [测量汇总](../artifacts/model-diagnostics/20261020-reviewed-measurements.json)。原计时文件不重写；首次探针曾把新版系统提示词长度算入旧提示词的长度，汇总从保存的请求重新计算，耗时不受影响。严格 JSON 解析失败和 Agent 支持的代码围栏 JSON 也分开记录，不把可提取的 JSON 误记为无效响应。
+原始请求/响应和计时保留在 `artifacts/model-diagnostics/20261020-baseline/`、`20261020-fixed/`。复核见 `../artifacts/model-diagnostics/20261020-reviewed-measurements.json`。原计时文件不重写；首次探针曾把新版系统提示词长度算入旧提示词的长度，汇总从保存的请求重新计算，耗时不受影响。严格 JSON 解析失败和 Agent 支持的代码围栏 JSON 也分开记录，不把可提取的 JSON 误记为无效响应。
 
 ## 实际改动
 
@@ -43,16 +43,16 @@
 - `python -m unittest discover -s deploy/scripts -p test_agent_fault_replay.py`：**14 项通过**。新增真实回放报告检查，用冻结追踪原始行重新核对两版本请求数、5xx、比率、来源、阶段与报告引用；篡改数字、伪造引用或漏掉正常版本均失败。
 - Java 回归覆盖实际 HTTP 请求的思考开关和输出上限、摘要裁剪、紧凑步骤兼容、伪造事实拒绝、SSE/落库一致、供应商失败保留规则结论，以及对话虚构“已回滚恢复”的覆盖。回归使用确定性替身，不冒充真实供应商样本。
 
-最终 Admin JAR 的 [真实 GLM 完整回放](../artifacts/agent-fault-replay/s2-model-fix-live-20261020-01/result.json) 已通过，进程退出码为 0：
+最终 Admin JAR 的 `../artifacts/agent-fault-replay/s2-model-fix-live-20261020-01/result.json` 已通过，进程退出码为 0：
 
 - 1920 次真实业务请求；坏版本 503、上游超时 504 各重复两轮。证据、发布时间线、结构化假设和受约束诊断报告四项门禁通过。
 - **八次调查规划逻辑调用成功，四次模型事实选择成功**，未记录规划超时或超时重试；四轮均生成真实模型新候选，状态保持 UNKNOWN。此前相同模型回放的八次规划均超时回退。
 - 规划耗时累计 58.546 秒、平均约 7.318 秒，所有抓取中观察到的最大值 9.654 秒；事实选择平均约 5.002 秒、观察到的最大值 5.635 秒。Micrometer 的 max 会过期，不能把最后一次抓取的 max 当成全程最大值；以上最大值取全部保留抓取的最大观测值。逻辑调用指标不等于供应商 HTTP 交换次数，也不是延迟 SLO。
 - 四份告警报告与一份真实工具对话报告，均重新对照冻结追踪行核验版本对照组、请求数、5xx、比率、响应来源、故障阶段和引用。503 保留 UPSTREAM/NONE，504 保留 GATEWAY/UPSTREAM_TIMEOUT，不从 HTTP 状态码猜后端内部病因。对话执行了只读工具，没有修改路由。
 - 模拟供应商返回 503 后，任务正常结束、证据保留、AI 步骤明确失败、`aiAnalysis` 为空、路由版本不变。
-- 原模型配置和主密钥未变，测试配置副本删除，所创建 JVM 全部退出，19080～19085 端口释放。已有其他 JVM 保留。详细复核见 [validation-review.json](../artifacts/agent-fault-replay/s2-model-fix-live-20261020-01/validation-review.json)，其中同时检查当前 JAR 与运行清单一致。
+- 原模型配置和主密钥未变，测试配置副本删除，所创建 JVM 全部退出，19080～19085 端口释放。已有其他 JVM 保留。详细复核见 `../artifacts/agent-fault-replay/s2-model-fix-live-20261020-01/validation-review.json`，其中同时检查当前 JAR 与运行清单一致。
 
-本轮只改 Admin 的模型与报告代码，未重复已经通过的 Gateway 205 次回执写入与重启探测；使用 [此前实际回执结果](../artifacts/agent-fault-replay/s2-hypotheses-20261020-01/result.json)，并核验两次 Gateway 二进制摘要相同。本轮 `receiptProductionGatePassed=false` 表示没有重跑，不能单独解释为回执失败或通过。执行包装器 `.tmp/s2-model-fix-live-replay.py` 只覆盖该已验项目，摘要记录在回放结果中；其余调用标准 runner。
+本轮只改 Admin 的模型与报告代码，未重复已经通过的 Gateway 205 次回执写入与重启探测；使用 `../artifacts/agent-fault-replay/s2-hypotheses-20261020-01/result.json`，并核验两次 Gateway 二进制摘要相同。本轮 `receiptProductionGatePassed=false` 表示没有重跑，不能单独解释为回执失败或通过。执行包装器 `.tmp/s2-model-fix-live-replay.py` 只覆盖该已验项目，摘要记录在回放结果中；其余调用标准 runner。
 
 回放时工作区包含本轮尚未提交的改动，manifest 如实记录基线 `1594198` 和 `sourceDirty=true`；没有把旧提交号冒充优化源码的完整版本。原始回答、调用指标、源事实和复核记录全部保留供追溯。
 
