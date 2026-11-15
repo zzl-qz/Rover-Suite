@@ -47,6 +47,8 @@
     </profiles>
 
     <build>
+        <!-- Docker 按固定名取构件：版本号变化（SNAPSHOT → 1.0.0）不会让镜像构建失败。 -->
+        <finalName>app</finalName>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
