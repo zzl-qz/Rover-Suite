@@ -308,6 +308,16 @@ public final class OpsTools {
             actionMessage = "当前运行方式没有接入变更提议能力，只能提供只读诊断；未创建或执行变更。";
             return actionMessage;
         }
+        // 与链路采样工具对称的确定性兜底：本轮用户原文没有明确的调权意图时，
+        // 不登记任何变更。否则被围栏的日志/知识库/Trace 里的指令性文本
+        // 只要诱导模型调用一次本工具，就能凭空生成一张带真实 revision 的待审批卡。
+        if (!explicitWeightChangeRequest(task.question())) {
+            task.step(AgentStepType.ACTION_PROPOSAL, STEP_ACTION, StepStatus.FAILED,
+                    "本轮用户原始请求没有明确要求调整权重，未创建变更");
+            actionMessage = "没有创建变更计划：这一轮用户的原始请求里没有明确要求调整某个路由版本的权重。"
+                    + "如果用户确实想调整，请让他明确说出要调整的路由与目标值。";
+            return actionMessage;
+        }
         WeightRequestUnit unit = WeightRequestUnit.parse(requestedUnit);
         task.step(AgentStepType.ACTION_PROPOSAL, STEP_ACTION, StepStatus.RUNNING,
                 "正在核对路由与当前权重，生成待审批变更计划");
@@ -373,6 +383,47 @@ public final class OpsTools {
             task.step(AgentStepType.ACTION_PROPOSAL, "生成配置提案", StepStatus.FAILED, "未创建配置提案：" + reason);
             return actionMessage = "没有创建 Gateway 配置提案：" + reason;
         }
+    }
+
+    /**
+     * 本轮用户原文里有没有明确的「调权重 / 调流量」意图。
+     *
+     * <p>只看用户亲手写下的问题，不看工具取回的外部文本——后者是不可信数据。
+     * 疑问、否定、假设和建议语气一律不视为调权请求：把它们当成写操作意图，
+     * 正是提示注入想要的效果。
+     */
+    static boolean explicitWeightChangeRequest(String question) {
+        if (question == null || question.isBlank()) {
+            return false;
+        }
+        String text = question.toLowerCase(java.util.Locale.ROOT);
+        if (text.contains("?") || text.contains("？") || text.contains("吗") || text.contains("是否")
+                || text.contains("能否") || text.contains("可否") || text.contains("为什么") || text.contains("要不要")
+                || text.contains("怎么") || text.contains("如何")
+                || List.of("不要", "不需要", "无需", "禁止", "别动", "建议", "推荐", "应该", "可以",
+                        "如果", "假如", "倘若", "若", "would", "should", "could", "recommend",
+                        "if ", "if,", "if.", "not", "don't", "do not", "without")
+                        .stream().anyMatch(text::contains)) {
+            return false;
+        }
+        boolean namesChange = text.contains("权重") || text.contains("流量") || text.contains("占比")
+                || text.contains("放量") || text.contains("调权") || text.contains("weight");
+        // 「下调到 10」「停推 v1」这类方向词本身就是明确的调整意图，不必再带名词。
+        boolean directional = text.contains("下调") || text.contains("上调") || text.contains("降低到")
+                || text.contains("提高到") || text.contains("放量到") || text.contains("停推")
+                || text.contains("全量") || text.contains("切换版本");
+        if (!namesChange && !directional) {
+            return false;
+        }
+        // 必须有明确的调整动作词，单纯提及「权重是多少」不构成写意图。
+        return text.contains("调到") || text.contains("调整为") || text.contains("调整到")
+                || text.contains("改成") || text.contains("改为") || text.contains("设置为")
+                || text.contains("设为") || text.contains("下调") || text.contains("上调")
+                || text.contains("降低到") || text.contains("提高到") || text.contains("放量到")
+                || text.contains("放到") || text.contains("加到") || text.contains("提升到")
+                || text.contains("切换") || text.contains("全量") || text.contains("停推")
+                || text.contains("set ") || text.contains("change ") || text.contains("raise ")
+                || text.contains("lower ") || text.contains("shift ");
     }
 
     private static boolean explicitTraceSamplingRequest(String question, String desiredValue) {
