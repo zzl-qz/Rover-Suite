@@ -7,10 +7,12 @@ import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOption;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.buffer.Unpooled;
@@ -36,6 +38,7 @@ import io.netty.handler.codec.http.websocketx.WebSocketServerHandshaker;
 import io.netty.handler.codec.http.websocketx.WebSocketServerHandshakerFactory;
 import io.netty.handler.codec.http.websocketx.WebSocketVersion;
 import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.HttpServerKeepAliveHandler;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ScheduledFuture;
 import java.io.IOException;
@@ -398,6 +401,8 @@ final class WebSocketProxyClient {
         private final ProxyOptions.StreamOwner owner;
         private final ProxyOptions options;
         private ScheduledFuture<?> handshakeTimeout;
+        /** 上游握手是否已完成；完成后本处理器只做透传，不再拦截帧。 */
+        private boolean handshakeCompleted;
         private Channel upstream;
 
         private UpstreamHandshakeHandler(
@@ -437,6 +442,11 @@ final class WebSocketProxyClient {
 
         @Override
         public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            // 握手已完成后本处理器不再介入：帧交给后面的 RelayHandler。
+            if (handshakeCompleted) {
+                ctx.fireChannelRead(msg);
+                return;
+            }
             try {
                 if (!(msg instanceof FullHttpResponse response)) {
                     fail(ctx, new IOException("invalid WebSocket handshake response"));
@@ -454,6 +464,17 @@ final class WebSocketProxyClient {
                     return;
                 }
                 String selectedProtocol = clientHandshaker.actualSubprotocol();
+                // 握手完成后立刻把自己从上游管道摘掉：本处理器只认 FullHttpResponse，
+                // 留在管道里会把后续 WebSocket 帧当成非法握手响应并 fail 掉整条连接，
+                // 表现为双向中继都收不到帧。这里只登记一个「帧已见过」标记，
+                // 真正的摘除在 channelRead 退出后由 eventLoop 执行，避免在回调中途改动管道。
+                this.handshakeCompleted = true;
+                upstream.eventLoop().execute(() -> {
+                    if (upstream.pipeline().context(UpstreamHandshakeHandler.this) != null) {
+                        upstream.pipeline().remove(UpstreamHandshakeHandler.this);
+                    }
+                });
+                upstream.config().setAutoRead(true);
                 WebSocketServerHandshakerFactory factory = new WebSocketServerHandshakerFactory(
                         "ws://localhost" + inboundRequest.uri(), selectedProtocol, false, maxFramePayloadBytes);
                 WebSocketServerHandshaker serverHandshaker = factory.newHandshaker(inboundRequest);
@@ -470,6 +491,12 @@ final class WebSocketProxyClient {
                     return;
                 }
                 sessions.add(session);
+// 握手用完就摘掉聚合器：它只服务 HTTP 响应聚合，
+                // 留着会把后续 WebSocket 帧当成 HTTP 内容吞掉，导致双向都不通。
+                HttpObjectAggregator aggregator = upstream.pipeline().get(HttpObjectAggregator.class);
+                if (aggregator != null) {
+                    upstream.pipeline().remove(aggregator);
+                }
                 // 101 和首帧可能随同一批字节到达。暂停读取，让已解码的帧排队，等下游握手成功再转发。
                 upstream.config().setAutoRead(false);
                 ctx.pipeline().replace(this, null, new FlowControlHandler());
@@ -477,7 +504,7 @@ final class WebSocketProxyClient {
                     upstream.pipeline().addLast(new IdleStateHandler(
                             streamIdleTimeoutSeconds, 0, 0, TimeUnit.SECONDS));
                 }
-                upstream.pipeline().addLast(new RelayHandler(session, clientCtx.channel()));
+upstream.pipeline().addLast(new RelayHandler(session, clientCtx.channel()));
                 session.watchChannelClosures();
                 clientCtx.channel().eventLoop().execute(() -> handshakeClient(ctx, serverHandshaker, session));
             } finally {
@@ -622,9 +649,23 @@ final class WebSocketProxyClient {
         if (existingIdleHandler != null) {
             pipeline.remove(existingIdleHandler);
         }
+        removeIfPresent(pipeline, HttpObjectAggregator.class);
+        removeIfPresent(pipeline, HttpServerKeepAliveHandler.class);
+        // 升级之后这条连接不再走 HTTP 请求生命周期：把 HTTP 请求处理器摘掉。
+        // 否则它会先于 RelayHandler 消费 WebSocketFrame（按 HttpContent 语义处理并释放），
+        // 两个方向的中继都收不到帧。
+        removeIfPresent(pipeline, com.rover.gateway.core.server.GatewayHttpServerHandler.class);
         if (streamIdleTimeoutSeconds > 0) {
             pipeline.addLast("roverWebSocketIdle",
                     new IdleStateHandler(streamIdleTimeoutSeconds, 0, 0, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void removeIfPresent(ChannelPipeline pipeline,
+                                        Class<? extends ChannelHandler> type) {
+        ChannelHandler handler = pipeline.get(type);
+        if (handler != null) {
+            pipeline.remove(handler);
         }
     }
 

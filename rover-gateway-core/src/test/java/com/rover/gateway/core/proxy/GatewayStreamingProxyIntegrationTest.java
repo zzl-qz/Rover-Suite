@@ -278,9 +278,12 @@ class GatewayStreamingProxyIntegrationTest {
         @Override
         public void close() {
             server.close().syncUninterruptibly();
+            // runtime.close() 释放连接池时要用到出站 EventLoop，
+            // 必须在 shutdownGracefully 之前调用，否则 FixedChannelPool.close
+            // 会落到已终止的 executor 上抛 RejectedExecutionException。
+            runtime.close();
             workers.shutdownGracefully().syncUninterruptibly();
             boss.shutdownGracefully().syncUninterruptibly();
-            runtime.close();
         }
     }
 }
