@@ -122,3 +122,9 @@ artifacts/
 __pycache__/
 *.pyc
 
+# ===== 本地 DSH 插件 bundle（含访问令牌等凭据，严禁入库） =====
+.dsh-plugins/
+
+
+# ===== 模型评测日志（含厂商端点与内部用例，不入库）=====
+eval-*.txt

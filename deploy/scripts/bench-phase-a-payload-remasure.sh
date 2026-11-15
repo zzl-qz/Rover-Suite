@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DOCKER_DIR="$ROOT/deploy/docker"
 RUN_ID="${BENCH_RUN_ID:-$(date +%Y-%m-%d-%H%M%S)-phase-a-payload-remasure}"
-OUT_ROOT="${BENCH_OUT_ROOT:-/Users/smt/Desktop/stu_obj_docs/Rover-Suite/bench-results}"
+OUT_ROOT="${BENCH_OUT_ROOT:-$(pwd)/bench-results}"
 OUT="$OUT_ROOT/$RUN_ID"
 TIMEOUT="${BENCH_TIMEOUT:-180}"
 ADMIN_TOKEN="${BENCH_ADMIN_TOKEN:-rover-compose-gateway-admin-token}"

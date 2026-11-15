@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DOCKER_DIR="$ROOT/deploy/docker"
 RUN_ID="${BENCH_RUN_ID:-$(date +%Y-%m-%d-%H%M%S)-phase-a-outbound-ab}"
-OUT_ROOT="${BENCH_OUT_ROOT:-/Users/smt/Desktop/stu_obj_docs/Rover-Suite/bench-results}"
+OUT_ROOT="${BENCH_OUT_ROOT:-$(pwd)/bench-results}"
 OUT="$OUT_ROOT/$RUN_ID"
 TIMEOUT="${BENCH_TIMEOUT:-180}"
 DIRECT_URL="http://127.0.0.1:8082/api/hello"
