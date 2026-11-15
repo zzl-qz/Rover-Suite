@@ -254,8 +254,10 @@ public class NameserverMetricsRegistry {
         synchronized (eventLock) {
             System.arraycopy(events, 0, copy, 0, EVENT_CAPACITY);
         }
-        // 倒序遍历：最近写入的 index 在最后，先输出它；跳过空槽
-        int start = eventIndex.get();
+        // 倒序遍历：eventIndex 指向「下一次要写的位置」，所以最新的槽位是它的前一个。
+        // 用 eventIndex 本身作起点只在缓冲未写满时碰巧正确（那个槽是空的，会被跳过）；
+        // 一旦写满，该槽被最旧的事件占着，顺序会整体翻转成「最旧在前」。
+        int start = Math.floorMod(eventIndex.get() - 1, EVENT_CAPACITY);
         for (int step = 0; step < EVENT_CAPACITY; step++) {
             int index = Math.floorMod(start - step, EVENT_CAPACITY);
             RegistryEvent event = copy[index];
