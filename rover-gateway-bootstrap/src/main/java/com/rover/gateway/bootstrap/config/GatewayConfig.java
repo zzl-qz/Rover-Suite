@@ -244,44 +244,31 @@ public class GatewayConfig {
         if (rover == null) {
             rover = new RoverProperties();
         }
-        if (rover.getGateway() == null) {
-            rover.setGateway(new GatewayProperties());
-        }
-        GatewayProperties gateway = rover.getGateway();
-        if (gateway.getServer() == null) {
-            gateway.setServer(new ServerProperties());
-        }
-        if (gateway.getProxy() == null) {
-            gateway.setProxy(new ProxyProperties());
-        }
-        if (gateway.getFilters() == null) {
-            gateway.setFilters(new FilterProperties());
-        }
-        if (gateway.getRateLimit() == null) {
-            gateway.setRateLimit(new RateLimitProperties());
-        }
-        if (gateway.getCircuitBreaker() == null) {
-            gateway.setCircuitBreaker(new CircuitBreakerProperties());
-        }
-        if (gateway.getRetry() == null) {
-            gateway.setRetry(new RetryProperties());
-        }
-        if (gateway.getDiscovery() == null) {
-            gateway.setDiscovery(new DiscoveryProperties());
-        }
-        if (gateway.getDiscovery().getNameserver() == null) {
-            gateway.getDiscovery().setNameserver(new NameserverProperties());
-        }
-        if (gateway.getDiscovery().getNacos() == null) {
-            gateway.getDiscovery().setNacos(new NacosProperties());
-        }
-        if (gateway.getMetrics() == null) {
-            gateway.setMetrics(new MetricsProperties());
-        }
-        if (gateway.getTrace() == null) {
-            gateway.setTrace(new TraceProperties());
-        }
+        GatewayProperties gateway = fill(rover::getGateway, rover::setGateway, GatewayProperties::new);
+        fill(gateway::getServer, gateway::setServer, ServerProperties::new);
+        fill(gateway::getProxy, gateway::setProxy, ProxyProperties::new);
+        fill(gateway::getFilters, gateway::setFilters, FilterProperties::new);
+        fill(gateway::getRateLimit, gateway::setRateLimit, RateLimitProperties::new);
+        fill(gateway::getCircuitBreaker, gateway::setCircuitBreaker, CircuitBreakerProperties::new);
+        fill(gateway::getRetry, gateway::setRetry, RetryProperties::new);
+        DiscoveryProperties discovery = fill(gateway::getDiscovery, gateway::setDiscovery, DiscoveryProperties::new);
+        fill(discovery::getNameserver, discovery::setNameserver, NameserverProperties::new);
+        fill(discovery::getNacos, discovery::setNacos, NacosProperties::new);
+        fill(gateway::getMetrics, gateway::setMetrics, MetricsProperties::new);
+        fill(gateway::getTrace, gateway::setTrace, TraceProperties::new);
         return gateway;
+    }
+
+    /** YAML 绑定可能把嵌套对象留成 null，读取前补上和字段初始值相同的默认对象。 */
+    private static <T> T fill(java.util.function.Supplier<T> get, java.util.function.Consumer<T> set,
+                              java.util.function.Supplier<T> factory) {
+        T value = get.get();
+        if (value != null) {
+            return value;
+        }
+        value = factory.get();
+        set.accept(value);
+        return value;
     }
 
     String resolveStripPrefix(RouteProperties route) {

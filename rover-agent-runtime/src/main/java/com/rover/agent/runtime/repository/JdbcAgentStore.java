@@ -23,7 +23,6 @@ import com.rover.agent.core.model.ActionCertification;
 import com.rover.agent.core.model.ActionCertificationSubject;
 import com.rover.agent.core.model.ActionShadowRun;
 import com.rover.agent.core.model.ActionType;
-import com.rover.agent.core.model.AgentAction;
 import com.rover.agent.core.model.AgentCheckpoint;
 import com.rover.agent.core.model.AgentMessage;
 import com.rover.agent.core.model.AgentStepType;
