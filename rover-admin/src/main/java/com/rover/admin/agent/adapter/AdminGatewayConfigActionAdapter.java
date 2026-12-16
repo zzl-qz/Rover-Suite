@@ -5,6 +5,7 @@ import com.rover.admin.service.AdminConfigService;
 import com.rover.agent.core.port.GatewayConfigActionException;
 import com.rover.agent.core.port.GatewayConfigActionPort;
 import com.rover.agent.core.port.GatewayConfigActionReceipt;
+import com.rover.common.util.Checks;
 import java.util.Map;
 import org.springframework.stereotype.Component;
 
@@ -14,18 +15,27 @@ public final class AdminGatewayConfigActionAdapter implements GatewayConfigActio
 
     private final AdminConfigService admin;
 
-    public AdminGatewayConfigActionAdapter(AdminConfigService admin) { this.admin = admin; }
+    public AdminGatewayConfigActionAdapter(AdminConfigService admin) {
+        this.admin = admin;
+    }
 
     @Override
-    public GatewayConfigActionReceipt execute(String operationId, String configKey, String expectedValue,
-                                              String desiredValue) {
-        if (operationId == null || operationId.isBlank() || configKey == null || configKey.isBlank()
-                || expectedValue == null || desiredValue == null) {
-            throw new IllegalArgumentException("operationId, configKey and immutable values are required");
-        }
+    public GatewayConfigActionReceipt execute(
+            String operationId,
+            String configKey,
+            String expectedValue,
+            String desiredValue) {
+        boolean validArgs = operationId != null && !operationId.isBlank()
+                && configKey != null && !configKey.isBlank()
+                && expectedValue != null
+                && desiredValue != null;
+        Checks.isTrue(
+                validArgs,
+                () -> new IllegalArgumentException("operationId, configKey and immutable values are required"));
         try {
-            GatewayConfigActionReceipt receipt = receipt(admin.executeGatewayConfigAction(operationId,
-                    configKey, expectedValue, desiredValue));
+            Map<String, Object> response = admin.executeGatewayConfigAction(
+                    operationId, configKey, expectedValue, desiredValue);
+            GatewayConfigActionReceipt receipt = receipt(response);
             if (!matchesReceipt(operationId, configKey, expectedValue, desiredValue, receipt)) {
                 throw new GatewayConfigActionException("Gateway 配置动作回执与原始意图不匹配", true, null);
             }
@@ -34,16 +44,24 @@ public final class AdminGatewayConfigActionAdapter implements GatewayConfigActio
             throw ex;
         } catch (ManageApiCallException ex) {
             // Gateway 4xx is a definitive rejection; no-response and 5xx may follow a committed write.
-            throw new GatewayConfigActionException("提交 Gateway 配置动作失败: " + ex.getMessage(),
-                    !ex.hasResponse() || ex.statusCode() >= 500, ex);
+            boolean uncertain = !ex.hasResponse() || ex.statusCode() >= 500;
+            throw new GatewayConfigActionException(
+                    "提交 Gateway 配置动作失败: " + ex.getMessage(), uncertain, ex);
         } catch (RuntimeException ex) {
-            throw new GatewayConfigActionException("Gateway 配置动作回执无法解析；结果未知，请按原操作号查询", true, ex);
+            throw new GatewayConfigActionException(
+                    "Gateway 配置动作回执无法解析；结果未知，请按原操作号查询", true, ex);
         }
     }
 
     @Override
-    public GatewayConfigActionReceipt query(String operationId, String configKey, String expectedValue, String desiredValue) {
-        if (operationId == null || operationId.isBlank()) { throw new IllegalArgumentException("需要 operationId"); }
+    public GatewayConfigActionReceipt query(
+            String operationId,
+            String configKey,
+            String expectedValue,
+            String desiredValue) {
+        Checks.isTrue(
+                operationId != null && !operationId.isBlank(),
+                () -> new IllegalArgumentException("需要 operationId"));
         try {
             Map<String, Object> body = admin.gatewayConfigAction(operationId);
             GatewayConfigActionReceipt receipt = receipt(body);
@@ -59,7 +77,8 @@ public final class AdminGatewayConfigActionAdapter implements GatewayConfigActio
             }
             return receipt;
         } catch (ManageApiCallException ex) {
-            throw new GatewayConfigActionException("读取 Gateway 配置动作回执失败: " + ex.getMessage(), true, ex);
+            throw new GatewayConfigActionException(
+                    "读取 Gateway 配置动作回执失败: " + ex.getMessage(), true, ex);
         } catch (GatewayConfigActionException ex) {
             throw ex;
         } catch (RuntimeException ex) {
@@ -69,22 +88,42 @@ public final class AdminGatewayConfigActionAdapter implements GatewayConfigActio
 
     private static GatewayConfigActionReceipt receipt(Map<String, Object> body) {
         String operationId = text(body.get("operationId"));
-        if (operationId.isBlank()) throw new IllegalArgumentException("Gateway 配置回执缺少 operationId");
+        Checks.isTrue(
+                !operationId.isBlank(),
+                () -> new IllegalArgumentException("Gateway 配置回执缺少 operationId"));
         GatewayConfigActionReceipt.Status status;
-        try { status = GatewayConfigActionReceipt.Status.valueOf(text(body.get("status"))); }
-        catch (IllegalArgumentException ex) { status = GatewayConfigActionReceipt.Status.UNKNOWN; }
-        return new GatewayConfigActionReceipt(operationId, text(body.get("key")), text(body.get("expectedValue")),
-                text(body.get("desiredValue")), status, Boolean.TRUE.equals(body.get("replayed")),
+        try {
+            status = GatewayConfigActionReceipt.Status.valueOf(text(body.get("status")));
+        } catch (IllegalArgumentException ex) {
+            status = GatewayConfigActionReceipt.Status.UNKNOWN;
+        }
+        return new GatewayConfigActionReceipt(
+                operationId,
+                text(body.get("key")),
+                text(body.get("expectedValue")),
+                text(body.get("desiredValue")),
+                status,
+                Boolean.TRUE.equals(body.get("replayed")),
                 text(body.get("message")));
     }
 
-    private static String text(Object value) { return value == null ? "" : String.valueOf(value); }
+    private static String text(Object value) {
+        return value == null ? "" : String.valueOf(value);
+    }
+
     private static boolean matchesRequired(String expected, String actual) {
         return expected != null && !expected.isBlank() && actual != null && expected.equals(actual);
     }
-    private static boolean matchesReceipt(String operationId, String key, String expected, String desired,
-                                          GatewayConfigActionReceipt receipt) {
-        if (receipt == null || !operationId.equals(receipt.operationId())) return false;
+
+    private static boolean matchesReceipt(
+            String operationId,
+            String key,
+            String expected,
+            String desired,
+            GatewayConfigActionReceipt receipt) {
+        if (receipt == null || !operationId.equals(receipt.operationId())) {
+            return false;
+        }
         return matchesRequired(key, receipt.configKey())
                 && matchesRequired(expected, receipt.expectedValue())
                 && matchesRequired(desired, receipt.desiredValue());

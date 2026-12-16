@@ -11,14 +11,18 @@ import com.rover.agent.core.model.TaskView;
 import com.rover.agent.core.model.AlertEventState;
 import com.rover.agent.core.model.AlertIngestResult;
 import com.rover.agent.core.model.TimeRange;
+import com.rover.agent.core.port.AgentAccess;
 import com.rover.agent.runtime.AgentOrchestrator;
 import com.rover.agent.runtime.metrics.AgentMetrics;
+import com.rover.agent.runtime.task.AlertDeliveryConflictException;
 import com.rover.agent.runtime.task.SessionTaskRunningException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -28,6 +32,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -49,19 +54,21 @@ public class AgentController {
 
     private final AgentOrchestrator agent;
     private final AgentMetrics metrics;
-    private final com.rover.agent.core.port.AgentAccess access;
+    private final AgentAccess access;
 
     public AgentController(AgentOrchestrator agent, AgentMetrics metrics) {
-        this(agent, metrics, com.rover.agent.core.port.AgentAccess.local());
+        this(agent, metrics, AgentAccess.local());
     }
 
-    @org.springframework.beans.factory.annotation.Autowired
-    public AgentController(AgentOrchestrator agent, AgentMetrics metrics,
-                           org.springframework.beans.factory.ObjectProvider<com.rover.agent.core.port.AgentAccess> access) {
-        this(agent, metrics, access.getIfAvailable(com.rover.agent.core.port.AgentAccess::local));
+    @Autowired
+    public AgentController(
+            AgentOrchestrator agent,
+            AgentMetrics metrics,
+            ObjectProvider<AgentAccess> access) {
+        this(agent, metrics, access.getIfAvailable(AgentAccess::local));
     }
 
-    private AgentController(AgentOrchestrator agent, AgentMetrics metrics, com.rover.agent.core.port.AgentAccess access) {
+    private AgentController(AgentOrchestrator agent, AgentMetrics metrics, AgentAccess access) {
         this.agent = agent;
         this.metrics = metrics == null ? AgentMetrics.NOOP : metrics;
         this.access = access;
@@ -165,32 +172,45 @@ public class AgentController {
      * 接口需要登录；来源取认证主体，处理归属由服务端映射，不接受载荷指定账号。
      */
     @PostMapping("/events/ingest")
-    public ResponseEntity<?> ingestEvent(@RequestBody IngestRequest request,
-                                         @org.springframework.web.bind.annotation.RequestHeader(value = "Idempotency-Key", required = false) String deliveryId,
-                                         Authentication authentication) {
+    public ResponseEntity<?> ingestEvent(
+            @RequestBody IngestRequest request,
+            @RequestHeader(value = "Idempotency-Key", required = false) String deliveryId,
+            Authentication authentication) {
         String sourceUserId = user(authentication);
         if (sourceUserId == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
         if (request == null || request.path() == null || request.path().isBlank()) {
-            return ResponseEntity.badRequest().body(commandError("BAD_REQUEST", "缺少 path（要排查的路由前缀）", null));
+            return ResponseEntity.badRequest()
+                    .body(commandError("BAD_REQUEST", "缺少 path（要排查的路由前缀）", null));
         }
         if ((request.fromMillis() == null) != (request.toMillis() == null)) {
             return ResponseEntity.badRequest()
                     .body(commandError("BAD_REQUEST", "fromMillis 与 toMillis 需同时提供", null));
         }
         if (request.alertKey() == null || request.alertKey().isBlank() || request.state() == null) {
-            return ResponseEntity.badRequest().body(commandError("BAD_REQUEST", "alertKey 和 state 必填", null));
+            return ResponseEntity.badRequest()
+                    .body(commandError("BAD_REQUEST", "alertKey 和 state 必填", null));
         }
         if (deliveryId == null || deliveryId.isBlank()) {
-            return ResponseEntity.badRequest().body(commandError("BAD_REQUEST", "缺少 Idempotency-Key 请求头", null));
+            return ResponseEntity.badRequest()
+                    .body(commandError("BAD_REQUEST", "缺少 Idempotency-Key 请求头", null));
         }
         try {
-            AlertIngestResult result = agent.ingestAlert(sourceUserId, deliveryId, request.alertKey(), request.state(),
-                    request.path(), request.message(), request.fromMillis(), request.toMillis());
-            return ResponseEntity.status(result.duplicate() ? HttpStatus.OK : HttpStatus.ACCEPTED).body(result);
-        } catch (com.rover.agent.runtime.task.AlertDeliveryConflictException ex) {
-            return ResponseEntity.status(HttpStatus.CONFLICT).body(commandError("ALERT_IDEMPOTENCY_CONFLICT", ex.getMessage(), null));
+            AlertIngestResult result = agent.ingestAlert(
+                    sourceUserId,
+                    deliveryId,
+                    request.alertKey(),
+                    request.state(),
+                    request.path(),
+                    request.message(),
+                    request.fromMillis(),
+                    request.toMillis());
+            HttpStatus status = result.duplicate() ? HttpStatus.OK : HttpStatus.ACCEPTED;
+            return ResponseEntity.status(status).body(result);
+        } catch (AlertDeliveryConflictException ex) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(commandError("ALERT_IDEMPOTENCY_CONFLICT", ex.getMessage(), null));
         } catch (IllegalArgumentException ex) {
             return ResponseEntity.badRequest().body(commandError("BAD_REQUEST", ex.getMessage(), null));
         }
@@ -207,18 +227,23 @@ public class AgentController {
      * 任务不存在、不可观察或无权访问时返回 404。
      */
     @GetMapping(path = "/tasks/{taskId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public ResponseEntity<SseEmitter> taskEvents(@PathVariable String taskId, Authentication authentication,
-            @org.springframework.web.bind.annotation.RequestHeader(value = "Last-Event-ID", required = false) Long after) {
+    public ResponseEntity<SseEmitter> taskEvents(
+            @PathVariable String taskId,
+            Authentication authentication,
+            @RequestHeader(value = "Last-Event-ID", required = false) Long after) {
         SseEmitter emitter = new SseEmitter(STREAM_TIMEOUT_MILLIS);
-        TaskEventSseSubscriber subscriber = new TaskEventSseSubscriber(emitter, metrics,
-                () -> access.require(user(authentication), com.rover.agent.core.port.AgentAccess.Permission.READ));
+        TaskEventSseSubscriber subscriber = new TaskEventSseSubscriber(
+                emitter,
+                metrics,
+                () -> access.require(user(authentication), AgentAccess.Permission.READ));
         emitter.onCompletion(subscriber::cancel);
         emitter.onError(error -> subscriber.cancel());
         emitter.onTimeout(() -> {
             subscriber.cancel();
             emitter.complete();
         });
-        TaskEventSubscription subscription = (after == null ? agent.subscribeEvents(taskId, user(authentication), subscriber)
+        TaskEventSubscription subscription = (after == null
+                ? agent.subscribeEvents(taskId, user(authentication), subscriber)
                 : agent.subscribeEvents(taskId, user(authentication), after, subscriber))
                 .orElse(null);
         if (subscription == null) {
