@@ -36,5 +36,7 @@ class AgentSecurityFiltersTest {
                 "/api/agent/knowledge/resource-notes/orders/review", "POST"));
         assertEquals(Permission.READ, AgentSecurityFilters.permission(
                 "/api/agent/config-actions/sessions/s1", "GET"));
+        assertEquals(Permission.INVESTIGATE, AgentSecurityFilters.permission("/api/agent/sessions/s1", "PATCH"));
+        assertEquals(Permission.INVESTIGATE, AgentSecurityFilters.permission("/api/agent/sessions/s1", "DELETE"));
     }
 }

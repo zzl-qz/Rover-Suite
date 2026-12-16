@@ -11,7 +11,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -87,11 +89,13 @@ class AgentControllerWebTest {
 
     @Autowired private com.rover.admin.security.AdminUserStore users;
     @Autowired private com.rover.agent.core.port.RouteControlPort control;
+    @Autowired private com.rover.agent.runtime.repository.AgentStore store;
     @MockitoBean private com.rover.admin.client.ManageHttpClient manageHttpClient;
 
     @org.junit.jupiter.api.BeforeEach
     void accountExistsInLivePolicy() {
         users.saveAccount("alice", "test-account-password", java.util.Set.of("ADMIN"), control.resourceNamespace(), true);
+        users.saveAccount("viewer", "test-viewer-password", java.util.Set.of("VIEWER"), control.resourceNamespace(), true);
     }
 
     @Test
@@ -442,5 +446,30 @@ class AgentControllerWebTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"message\":\"5xx 告警\"}"))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void renameAndDeleteSessionEnforceAuthPermissionsAndCsrf() throws Exception {
+        Session owned = new Session("s-web-1", "alice", "初始名称", null, SessionStatus.ACTIVE,
+                1, 2, List.of(), control.resourceScope(), control.resourceNamespace());
+        store.sessions().save(owned);
+        when(agent.session("s-web-1", "alice")).thenReturn(Optional.of(owned));
+
+        mockMvc.perform(patch("/api/agent/sessions/s-web-1").with(user("viewer")).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"无权限\"}"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(delete("/api/agent/sessions/s-web-1").with(user("viewer")).with(csrf()))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(patch("/api/agent/sessions/s-web-1").with(user("alice")).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"已重命名会话\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.title").value("已重命名会话"));
+
+        mockMvc.perform(delete("/api/agent/sessions/s-web-1").with(user("alice")).with(csrf()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.deleted").value(true));
     }
 }
