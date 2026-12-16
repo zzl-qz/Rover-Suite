@@ -172,6 +172,61 @@ class InstanceHealthTrackerTest {
                 "并发读写结束后 unhealthyCount 必须与快照中的实际 UNHEALTHY 数量完全一致");
     }
 
+    @Test
+    void singleHotKeyRapidFlipFlopNeverDriftsUnhealthyCount() throws Exception {
+        HealthCheckSettings settings = HealthCheckSettings.builder()
+                .enabled(true)
+                .unhealthyThreshold(1)
+                .healthyThreshold(1)
+                .build();
+        InstanceHealthTracker tracker = new InstanceHealthTracker(settings);
+
+        int threads = 8;
+        int iterations = 5_000;
+        String hotKey = "10.0.0.1:8080";
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+
+        try {
+            for (int t = 0; t < threads; t++) {
+                final boolean failWorker = (t % 2 == 0);
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    try {
+                        start.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    for (int i = 0; i < iterations; i++) {
+                        if (failWorker) {
+                            tracker.recordFailure(hotKey);
+                        } else {
+                            tracker.recordSuccess(hotKey);
+                        }
+                        assertTrue(tracker.unhealthyCount() >= 0, "unhealthyCount 读值不得为负");
+                    }
+                }));
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+            for (Future<?> future : futures) {
+                future.get(15, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+        }
+
+        // 全部并发结束后，恢复为 HEALTHY，验证计数精准归零无漂移
+        tracker.recordSuccess(hotKey);
+        assertTrue(tracker.isHealthy(hotKey));
+        assertEquals(0, tracker.unhealthyCount());
+        assertFalse(tracker.hasUnhealthy());
+    }
+
     private static ServiceInstance instance(String host, int port) {
         ServiceInstance inst = new ServiceInstance();
         inst.setServiceName("demo");

@@ -67,14 +67,14 @@ public final class InstanceHealthTracker {
         return isHealthy(hostPortOf(instance));
     }
 
-    /** 当前是否存在至少一个被标记为 UNHEALTHY 的实例。 */
+    /** 当前是否存在至少一个被标记为 UNHEALTHY 的实例（瞬态 -1 亦保守走 states 查询）。 */
     public boolean hasUnhealthy() {
-        return unhealthyCount.get() > 0;
+        return unhealthyCount.get() != 0;
     }
 
     /** 当前处于 UNHEALTHY 状态的实例数量。 */
     public int unhealthyCount() {
-        return unhealthyCount.get();
+        return Math.max(0, unhealthyCount.get());
     }
 
     /**
@@ -103,7 +103,8 @@ public final class InstanceHealthTracker {
             return;
         }
         if (state.recordSuccess(settings.healthyThreshold(), clock.getAsLong())) {
-            int remaining = unhealthyCount.updateAndGet(v -> Math.max(0, v - 1));
+            // 与 HEALTHY -> UNHEALTHY 的 incrementAndGet 严格 1:1 成对，直接 -1 保证并发交换律不漂移。
+            int remaining = Math.max(0, unhealthyCount.decrementAndGet());
             log.info("上游实例主动健康检查恢复为 HEALTHY: hostPort={}, healthyThreshold={}, remainingUnhealthy={}",
                     hostPort, settings.healthyThreshold(), remaining);
         }
