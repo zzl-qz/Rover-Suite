@@ -14,6 +14,7 @@ import com.rover.gateway.core.config.GatewayRuntimeConfigManager;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.ServiceDiscoveryLoader;
 import com.rover.gateway.core.filter.FilterSettings;
+import com.rover.gateway.core.health.HealthCheckSettings;
 import com.rover.gateway.core.proxy.HttpProxyClient;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteOverlayStore;
@@ -22,6 +23,7 @@ import com.rover.gateway.core.tls.GatewayAlpnHandler;
 import com.rover.gateway.core.tls.OutboundTlsSupport;
 import com.rover.gateway.core.tls.SniCertRegistry;
 import com.rover.gateway.core.tls.TlsSettings;
+import com.rover.gateway.core.trace.OtlpSettings;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
@@ -311,7 +313,9 @@ public class GatewayHttpServer {
                 configManager,
                 this.adminToken,
                 new RouteOverlayStore(overlayPath, this.options.storage()),
-                this.options));
+                this.options,
+                builder.healthCheckSettings,
+                builder.otlpSettings));
         // 插件在 Runtime 构造期间注册自己的配置，随后再读取 overlay 才能恢复插件已保存的值。
         if (this.adminEnabled) {
             configManager.loadOverlayIfPresent();
@@ -526,6 +530,8 @@ public class GatewayHttpServer {
         private Boolean dispatchOnEventLoop;
         private GatewayOptions options;
         private TlsSettings tlsSettings;
+        private HealthCheckSettings healthCheckSettings;
+        private OtlpSettings otlpSettings;
         private Path routeOverlayPath;
         private final List<RoutePluginFactory> customPlugins = new ArrayList<>();
         private Map<String, Map<String, Map<String, Object>>> pluginConfigs;
@@ -627,6 +633,18 @@ public class GatewayHttpServer {
         /** 配置入站 TLS/SNI/HTTP2 与出站 HTTPS/WSS 信任策略（未设置或未启用时保持零开销明文 HTTP）。 */
         public Builder tls(TlsSettings value) {
             this.tlsSettings = value;
+            return this;
+        }
+
+        /** 配置主动上游健康检查（TCP/HTTP 周期探活，默认关闭）。 */
+        public Builder healthCheck(HealthCheckSettings value) {
+            this.healthCheckSettings = value;
+            return this;
+        }
+
+        /** 配置轻量异步 OTLP/HTTP JSON Trace 导出器（默认关闭）。 */
+        public Builder otlp(OtlpSettings value) {
+            this.otlpSettings = value;
             return this;
         }
 

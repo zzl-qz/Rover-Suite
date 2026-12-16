@@ -440,7 +440,8 @@ final class NettyUpstreamClient {
         if (exchange.done.get() || body.isAborted()) {
             return;
         }
-        HttpRequest outbound = ProxyHeaderSupport.buildOutboundRequest(exchange.clientCtx, request, uri, port);
+        HttpRequest outbound = ProxyHeaderSupport.buildOutboundRequest(
+                exchange.clientCtx, request, uri, port, exchange.options.requestContext());
         boolean emptyBody = !HttpUtil.isTransferEncodingChunked(outbound)
                 && outbound.headers().getInt(HttpHeaderNames.CONTENT_LENGTH, -1) == 0;
         ChannelFuture write;

@@ -3,6 +3,7 @@ package com.rover.gateway.core.proxy;
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.config.GatewayOptions;
+import com.rover.gateway.core.filter.GatewayRequestContext;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpRequest;
@@ -366,7 +367,8 @@ public class HttpProxyClient {
             String effectiveTargetUrl = targetUrl;
             try {
                 effectiveTargetUrl = ProxyHeaderSupport.resolveTargetUrl(targetUrl, options.rewrittenRequestUri());
-                java.net.http.HttpRequest proxyRequest = buildJdkRequest(ctx, request, effectiveTargetUrl, bytes);
+                java.net.http.HttpRequest proxyRequest = buildJdkRequest(
+                        ctx, request, effectiveTargetUrl, bytes, options.requestContext());
                 String finalTargetUrl = effectiveTargetUrl;
                 return httpClient
                         .sendAsync(proxyRequest,
@@ -399,12 +401,13 @@ public class HttpProxyClient {
             ChannelHandlerContext ctx,
             HttpRequest request,
             String targetUrl,
-            byte[] body) {
+            byte[] body,
+            GatewayRequestContext requestContext) {
         java.net.http.HttpRequest.Builder builder = java.net.http.HttpRequest.newBuilder()
                 .uri(URI.create(targetUrl))
                 .timeout(Duration.ofMillis(requestTimeoutMillis.get()))
                 .version(HttpClient.Version.HTTP_1_1);
-        ProxyHeaderSupport.copyRequestHeadersToJdk(ctx, request, builder);
+        ProxyHeaderSupport.copyRequestHeadersToJdk(ctx, request, builder, requestContext);
         // JDK 出站仍要整段 body；Netty 路径不走这里。
         return builder.method(request.method().name(), bodyPublisher(body)).build();
     }

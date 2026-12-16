@@ -38,6 +38,8 @@ import com.rover.gateway.core.route.RouteMatcher;
 import com.rover.gateway.core.route.RouteOverlayStore;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.route.RouteValidator;
+import com.rover.gateway.core.trace.OtlpSettings;
+import com.rover.gateway.core.trace.OtlpTraceExporter;
 import com.rover.gateway.core.trace.TraceBuffer;
 import com.rover.gateway.core.trace.TraceSettings;
 import java.util.ArrayList;
@@ -72,6 +74,8 @@ public class GatewayRuntime {
     private final MetricsRegistry metricsRegistry = new MetricsRegistry(new MetricsSettings());
     private final TraceBuffer traceBuffer = new TraceBuffer();
     private final TraceSettings traceSettings = new TraceSettings();
+    private final OtlpSettings otlpSettings;
+    private final OtlpTraceExporter otlpExporter;
     private final ServiceDiscovery serviceDiscovery;
     private final GatewayFilterAssembler assembler = new GatewayFilterAssembler();
     private final InstanceCircuitBreaker circuitBreaker;
@@ -165,6 +169,25 @@ public class GatewayRuntime {
             RouteOverlayStore routeOverlayStore,
             GatewayOptions options,
             HealthCheckSettings healthCheckSettings) {
+        this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
+                serviceDiscovery, configManager, adminToken, routeOverlayStore, options,
+                healthCheckSettings, OtlpSettings.defaults());
+    }
+
+    public GatewayRuntime(
+            int port,
+            List<RouteConfig> routes,
+            int connectTimeoutMillis,
+            int requestTimeoutMillis,
+            FilterSettings filterSettings,
+            DiscoverySettings discoverySettings,
+            ServiceDiscovery serviceDiscovery,
+            GatewayRuntimeConfigManager configManager,
+            String adminToken,
+            RouteOverlayStore routeOverlayStore,
+            GatewayOptions options,
+            HealthCheckSettings healthCheckSettings,
+            OtlpSettings otlpSettings) {
         this.options = options == null ? GatewayOptions.fromSystemProperties() : options;
         this.processingPermits = this.options.maxInflight();
         this.processingGate = new Semaphore(this.processingPermits);
@@ -177,6 +200,7 @@ public class GatewayRuntime {
         this.circuitBreaker = new InstanceCircuitBreaker(this.filterSettings.getCircuitBreaker());
         this.healthCheckSettings = healthCheckSettings == null ? HealthCheckSettings.defaults() : healthCheckSettings;
         this.healthTracker = new InstanceHealthTracker(this.healthCheckSettings);
+        this.otlpSettings = otlpSettings == null ? OtlpSettings.defaults() : otlpSettings;
         this.serviceDiscovery = serviceDiscovery;
         this.configManager = configManager;
         this.routeOverlayStore = routeOverlayStore;
@@ -231,6 +255,12 @@ public class GatewayRuntime {
         StaticUpstreamCluster.rebuild(routeTable.getRouteMatcher().listRoutes());
         this.activeHealthChecker = new ActiveHealthChecker(
                 this.healthCheckSettings, this.healthTracker, this::collectAllUpstreamInstances);
+        try {
+            this.otlpExporter = this.otlpSettings.enabled() ? new OtlpTraceExporter(this.otlpSettings) : null;
+        } catch (RuntimeException ex) {
+            closeResourcesQuietly();
+            throw ex;
+        }
         rebuildFilters();
         this.streamCoordinator.start();
         if (this.healthCheckSettings.enabled()) {
@@ -557,6 +587,9 @@ public class GatewayRuntime {
         if (activeHealthChecker != null) {
             activeHealthChecker.close();
         }
+        if (otlpExporter != null) {
+            otlpExporter.close();
+        }
         streamCoordinator.stop();
         RoutePluginSnapshot activePlugins = pluginSnapshotRef.getAndSet(RoutePluginSnapshot.empty());
         if (activePlugins != null) {
@@ -576,6 +609,9 @@ public class GatewayRuntime {
         closed.set(true);
         if (activeHealthChecker != null) {
             activeHealthChecker.close();
+        }
+        if (otlpExporter != null) {
+            otlpExporter.close();
         }
         RoutePluginSnapshot activePlugins = pluginSnapshotRef.getAndSet(RoutePluginSnapshot.empty());
         if (activePlugins != null) {

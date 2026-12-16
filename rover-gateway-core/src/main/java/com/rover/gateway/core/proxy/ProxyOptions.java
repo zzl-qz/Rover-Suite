@@ -1,6 +1,7 @@
 package com.rover.gateway.core.proxy;
 
 import com.rover.common.spi.plugin.ResponseHeaderOp;
+import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.route.RouteInstanceIsolationStore;
 import java.util.List;
 
@@ -15,6 +16,7 @@ import java.util.List;
  * @param onStreamStarted          事件流（SSE）首包响应头到达时回调一次，用于将延迟口径固定在首包并提前归还在途许可
  * @param responseHeaderOps        插件登记的响应头改写操作列表；无改写时为空列表（热路径零分配）
  * @param rewrittenRequestUri      插件改写后的请求 URI（含可选 query）；未改写时为 null
+ * @param requestContext           当前网关请求上下文（用于出站传播 W3C traceparent/tracestate）；可为 null
  */
 public record ProxyOptions(
         Integer requestTimeoutMillis,
@@ -23,9 +25,10 @@ public record ProxyOptions(
         Runnable onEstablished,
         Runnable onStreamStarted,
         List<ResponseHeaderOp> responseHeaderOps,
-        String rewrittenRequestUri) {
+        String rewrittenRequestUri,
+        GatewayRequestContext requestContext) {
 
-    public static final ProxyOptions NONE = new ProxyOptions(null, null, null, null, null, List.of(), null);
+    public static final ProxyOptions NONE = new ProxyOptions(null, null, null, null, null, List.of(), null, null);
 
     public ProxyOptions {
         responseHeaderOps = responseHeaderOps == null || responseHeaderOps.isEmpty()
@@ -34,17 +37,25 @@ public record ProxyOptions(
     }
 
     public ProxyOptions(Integer requestTimeoutMillis, Integer streamIdleTimeoutSeconds, StreamOwner owner) {
-        this(requestTimeoutMillis, streamIdleTimeoutSeconds, owner, null, null, List.of(), null);
+        this(requestTimeoutMillis, streamIdleTimeoutSeconds, owner, null, null, List.of(), null, null);
     }
 
     public ProxyOptions(Integer requestTimeoutMillis, Integer streamIdleTimeoutSeconds, StreamOwner owner,
                         Runnable onEstablished) {
-        this(requestTimeoutMillis, streamIdleTimeoutSeconds, owner, onEstablished, null, List.of(), null);
+        this(requestTimeoutMillis, streamIdleTimeoutSeconds, owner, onEstablished, null, List.of(), null, null);
     }
 
     public ProxyOptions(Integer requestTimeoutMillis, Integer streamIdleTimeoutSeconds, StreamOwner owner,
                         Runnable onEstablished, Runnable onStreamStarted) {
-        this(requestTimeoutMillis, streamIdleTimeoutSeconds, owner, onEstablished, onStreamStarted, List.of(), null);
+        this(requestTimeoutMillis, streamIdleTimeoutSeconds, owner, onEstablished, onStreamStarted,
+                List.of(), null, null);
+    }
+
+    public ProxyOptions(Integer requestTimeoutMillis, Integer streamIdleTimeoutSeconds, StreamOwner owner,
+                        Runnable onEstablished, Runnable onStreamStarted,
+                        List<ResponseHeaderOp> responseHeaderOps, String rewrittenRequestUri) {
+        this(requestTimeoutMillis, streamIdleTimeoutSeconds, owner, onEstablished, onStreamStarted,
+                responseHeaderOps, rewrittenRequestUri, null);
     }
 
     long requestTimeoutOr(long fallbackMillis) {

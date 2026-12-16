@@ -7,6 +7,7 @@ import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.manage.GatewayManageApi;
 import com.rover.gateway.core.proxy.InboundBodyPipe;
 import com.rover.gateway.core.runtime.GatewayRuntime;
+import com.rover.gateway.core.trace.OtlpTraceExporter;
 import com.rover.gateway.core.trace.TracePhase;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -358,7 +359,12 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             } catch (Exception statsError) {
                 log.warn("Final response metrics failed", statsError);
             }
-            GatewayRequestTracer.recordIfNeeded(runtime, context);
+            OtlpTraceExporter exporter = runtime.getOtlpExporter();
+            if (exporter != null && exporter.isEnabled()) {
+                GatewayRequestTracer.recordIfNeeded(runtime, context, exporter);
+            } else {
+                GatewayRequestTracer.recordIfNeeded(runtime, context);
+            }
             permitRelease.run();
         }
     }

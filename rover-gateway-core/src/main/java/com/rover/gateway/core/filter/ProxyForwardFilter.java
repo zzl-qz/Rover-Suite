@@ -184,7 +184,8 @@ public class ProxyForwardFilter implements Filter {
                                 instance,
                                 established,
                                 gatewayContext::notifyStreamStarted,
-                                gatewayContext.responseHeaderOps()))
+                                gatewayContext.responseHeaderOps(),
+                                gatewayContext))
                 .whenComplete((result, err) -> {
                     if (loadBalancer != null && instance != null) {
                         loadBalancer.onComplete(instance);
@@ -210,7 +211,8 @@ public class ProxyForwardFilter implements Filter {
             ServiceInstance instance,
             Runnable onEstablished,
             Runnable onStreamStarted,
-            List<ResponseHeaderOp> responseHeaderOps) {
+            List<ResponseHeaderOp> responseHeaderOps,
+            GatewayRequestContext requestContext) {
         RouteInstanceIsolationStore.Key isolationKey = null;
         if (instance != null && route.getResourceUid() != null && !route.getResourceUid().isBlank()
                 && route.getId() != null && !route.getId().isBlank() && route.getGeneration() > 0) {
@@ -232,7 +234,8 @@ public class ProxyForwardFilter implements Filter {
                 onEstablished,
                 onStreamStarted,
                 responseHeaderOps,
-                null);
+                null,
+                requestContext);
     }
 
     /** 仅对连接失败且请求体可重放的场景换台重试；超时、5xx 或已发出字节的不重试。 */
