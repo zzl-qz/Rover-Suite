@@ -87,15 +87,25 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
         if (msg instanceof HttpRequest request) {
             onHeaders(ctx, request);
+            if (!(msg instanceof HttpContent)) {
+                return;
+            }
         }
         if (msg instanceof HttpContent content) {
             if (msg instanceof FullHttpRequest) {
-                // FullHttpRequest 同时是 LastHttpContent。管道只拿 body 副本，别把整包 release 掉。
+                if (content.refCnt() <= 0) {
+                    return;
+                }
+                // FullHttpRequest 同时是 LastHttpContent：管道持有 body 副本，原对象在收尾统一释放避免直接内存泄漏。
                 ByteBuf data = content.content();
                 HttpContent copy = data.readableBytes() == 0
                         ? LastHttpContent.EMPTY_LAST_CONTENT
                         : new DefaultLastHttpContent(data.retainedDuplicate());
-                onContent(ctx, copy);
+                try {
+                    onContent(ctx, copy);
+                } finally {
+                    ReferenceCountUtil.safeRelease(content);
+                }
                 return;
             }
             onContent(ctx, content);
