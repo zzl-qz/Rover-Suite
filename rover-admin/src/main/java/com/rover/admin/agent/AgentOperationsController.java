@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -35,6 +36,16 @@ import org.springframework.web.bind.annotation.RestController;
 public class AgentOperationsController {
 
     private static final int SCOPED_QUERY_LIMIT = 1000;
+    private static final int MAX_AUDIT_LIMIT = 1000;
+    private static final String DEFAULT_BACKUP_PARENT = "./rover-logs";
+    private static final String BACKUP_DIR_NAME = "backups";
+    private static final String STORAGE_TYPE_MEMORY = "MEMORY";
+    private static final String SCOPE_STATE_UNBOUND_ARCHIVE = "UNBOUND_ARCHIVE";
+    private static final String AUDIT_BACKUP_REQUESTED = "BACKUP_REQUESTED";
+    private static final String EXT_H2_BACKUP = ".zip";
+    private static final String EXT_SQLITE_BACKUP = ".db";
+    private static final String CODE_STORAGE_UNAVAILABLE = "STORAGE_UNAVAILABLE";
+    private static final String CODE_BACKUP_UNSUPPORTED = "BACKUP_UNSUPPORTED";
 
     private static final EnumSet<ActionStatus> OUTSTANDING_ACTION_STATUSES = EnumSet.of(
             ActionStatus.QUEUED,
@@ -75,8 +86,8 @@ public class AgentOperationsController {
         Path embeddedFile = dbConfig.embeddedFile();
         Path parentDir = embeddedFile != null && embeddedFile.toAbsolutePath().getParent() != null
                 ? embeddedFile.toAbsolutePath().getParent()
-                : Path.of("./rover-logs").toAbsolutePath();
-        this.backups = parentDir.resolve("backups");
+                : Path.of(DEFAULT_BACKUP_PARENT).toAbsolutePath();
+        this.backups = parentDir.resolve(BACKUP_DIR_NAME);
     }
 
     public record OperationStatus(
@@ -93,20 +104,21 @@ public class AgentOperationsController {
     @GetMapping
     public ResponseEntity<?> health(Authentication actor) {
         security.require(actor.getName(), Permission.MANAGE_SYSTEM);
-        boolean healthy = store.persistent() && store.durable().healthy();
+        boolean persistent = store.persistent();
+        boolean healthy = persistent && store.durable().healthy();
         long uncertain = scopedActions(Set.of(ActionStatus.UNCERTAIN)).size()
                 + scopedConfigActions(Set.of(ConfigActionStatus.UNKNOWN)).size();
         var status = new OperationStatus(
-                store.persistent(),
-                databaseType.name(),
+                persistent,
+                persistent ? databaseType.name() : STORAGE_TYPE_MEMORY,
                 healthy,
                 security.writesStopped(),
                 tasks.draining(),
                 uncertain,
-                store.persistent() ? store.durable().schemaVersion() : 0,
+                persistent ? store.durable().schemaVersion() : 0,
                 security.writeResumeState(),
                 security.writeResumeApproverAllowed(actor.getName()));
-        return ResponseEntity.status(healthy ? 200 : 503).body(status);
+        return ResponseEntity.status(healthy ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).body(status);
     }
 
     @PostMapping("/write-stop")
@@ -118,10 +130,12 @@ public class AgentOperationsController {
     @PostMapping("/resume-approval")
     public ResponseEntity<?> approveResume(Authentication actor) {
         if (!security.writeResumeApproverAllowed(actor.getName())) {
-            return ResponseEntity.status(403).body(Map.of("message", "恢复审批只允许当前有效的系统管理员"));
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(Map.of("message", "恢复审批只允许当前有效的系统管理员"));
         }
-        if (!store.persistent() || !store.durable().healthy()) {
-            return ResponseEntity.status(503).body(Map.of("message", "持久存储未就绪，保持停写"));
+        if (!isDurableHealthy()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("message", "持久存储未就绪，保持停写"));
         }
 
         long outstandingRouteActions = store.sessions().listAll().stream()
@@ -132,7 +146,7 @@ public class AgentOperationsController {
         long outstandingConfigActions = scopedConfigActions(OUTSTANDING_CONFIG_ACTION_STATUSES).size();
         long outstanding = outstandingRouteActions + outstandingConfigActions;
         if (outstanding > 0) {
-            return ResponseEntity.status(409)
+            return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(Map.of("message", "仍有 " + outstanding + " 条待执行或待对账动作；先完成对账后再审批恢复"));
         }
 
@@ -140,7 +154,7 @@ public class AgentOperationsController {
             security.approveWriteResume(actor.getName(), outstanding);
             return health(actor);
         } catch (IllegalStateException blocked) {
-            return ResponseEntity.status(409).body(Map.of("message", blocked.getMessage()));
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("message", blocked.getMessage()));
         }
     }
 
@@ -155,8 +169,9 @@ public class AgentOperationsController {
     @PostMapping("/resume")
     public Object resume(Authentication actor) {
         security.require(actor.getName(), Permission.MANAGE_SYSTEM);
-        if (!store.durable().healthy()) {
-            return ResponseEntity.status(503).body(Map.of("message", "存储未就绪"));
+        if (!isDurableHealthy()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("message", "持久存储未就绪"));
         }
         tasks.resumeAccepting();
         // 恢复接任务与恢复写入分开操作，避免一次点击就重新放开生产变更。
@@ -164,12 +179,18 @@ public class AgentOperationsController {
     }
 
     @GetMapping("/audit")
-    public Object audit(
+    public ResponseEntity<?> audit(
             @RequestParam(defaultValue = "0") long after,
             @RequestParam(defaultValue = "100") int limit,
             Authentication actor) {
         security.require(actor.getName(), Permission.MANAGE_SYSTEM);
-        return store.durable().audit(control.resourceNamespace(), after, limit);
+        if (!isDurableHealthy()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("code", CODE_STORAGE_UNAVAILABLE, "message", "持久存储未就绪"));
+        }
+        long safeAfter = Math.max(0L, after);
+        int safeLimit = Math.min(Math.max(limit, 1), MAX_AUDIT_LIMIT);
+        return ResponseEntity.ok(store.durable().audit(control.resourceNamespace(), safeAfter, safeLimit));
     }
 
     @GetMapping("/legacy-sessions")
@@ -190,7 +211,7 @@ public class AgentOperationsController {
             return ResponseEntity.notFound().build();
         }
         return ResponseEntity.ok(Map.of(
-                "scopeState", "UNBOUND_ARCHIVE",
+                "scopeState", SCOPE_STATE_UNBOUND_ARCHIVE,
                 "session", session,
                 "messages", store.messages().bySession(id),
                 "tasks", store.tasks().findBySessionId(id),
@@ -198,15 +219,28 @@ public class AgentOperationsController {
     }
 
     @PostMapping("/backups")
-    public Object backup(Authentication actor) {
+    public ResponseEntity<?> backup(Authentication actor) {
         security.require(actor.getName(), Permission.MANAGE_SYSTEM);
-        String ext = databaseType == DatabaseType.H2 ? ".zip" : ".db";
+        if (!isDurableHealthy()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("code", CODE_STORAGE_UNAVAILABLE, "message", "持久存储未就绪，无法执行备份"));
+        }
+        if (!databaseType.isEmbedded()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                    "code", CODE_BACKUP_UNSUPPORTED,
+                    "message", "外置存储（" + databaseType.name() + "）不支持在线单文件备份，请使用数据库原生备份工具"));
+        }
+        String ext = databaseType == DatabaseType.H2 ? EXT_H2_BACKUP : EXT_SQLITE_BACKUP;
         String id = "agent-" + System.currentTimeMillis() + "-" + UUID.randomUUID() + ext;
         Path destination = backups.resolve(id);
         store.durable().appendAudit(
-                "BACKUP_REQUESTED", id, actor.getName(), control.resourceNamespace(), Map.of("id", id));
+                AUDIT_BACKUP_REQUESTED, id, actor.getName(), control.resourceNamespace(), Map.of("id", id));
         store.durable().backup(destination);
-        return Map.of("backupId", id, "path", destination.toString());
+        return ResponseEntity.ok(Map.of("backupId", id, "path", destination.toString()));
+    }
+
+    private boolean isDurableHealthy() {
+        return store.persistent() && store.durable().healthy();
     }
 
     private List<AgentAction> scopedActions(Set<ActionStatus> statuses) {

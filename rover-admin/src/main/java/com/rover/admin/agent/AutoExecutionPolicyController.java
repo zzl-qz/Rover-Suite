@@ -37,6 +37,10 @@ public class AutoExecutionPolicyController {
     private static final double MAX_TRAFFIC_PERCENT = 10.0;
     private static final int HEALTH_QUERY_LIMIT = 1000;
     private static final Pattern POLICY_ID_PATTERN = Pattern.compile("[A-Za-z0-9._-]{1,64}");
+    private static final String ROUTE_RESOURCE_KIND = "GATEWAY_ROUTE";
+    private static final String PROVENANCE_RULE_EVIDENCE_GATE = "RULE_EVIDENCE_GATE";
+    private static final String MODE_PREAUTHORIZED = "PREAUTHORIZED";
+    private static final String MODE_REQUIRE_APPROVAL = "REQUIRE_APPROVAL";
 
     private final AutoExecutionPolicyRepository policies;
     private final RouteControlPort control;
@@ -71,18 +75,25 @@ public class AutoExecutionPolicyController {
                 .filter(AutoExecutionPolicy::enabled)
                 .toList();
         long now = System.currentTimeMillis();
-        boolean healthy = !security.writesStopped()
+        boolean foundationHealthy = !security.writesStopped()
                 && store.persistent()
                 && store.durable().healthy()
-                && !enabledPolicies.isEmpty()
-                && enabledPolicies.stream().allMatch(policy -> policy.expiresAtMillis() > now)
                 && pendingBusinessEffectActionsHealthy();
+        boolean healthy = foundationHealthy
+                && !enabledPolicies.isEmpty()
+                && enabledPolicies.stream().allMatch(policy -> policy.expiresAtMillis() > now);
+        String message;
+        if (healthy) {
+            message = "已认证范围的预授权可用";
+        } else if (foundationHealthy && enabledPolicies.isEmpty()) {
+            message = "尚未启用自动处置策略，所有计划将按人工审批执行";
+        } else {
+            message = "自动处置已降级：后续计划须人工审批，直至认证与效果数据恢复健康";
+        }
         return Map.of(
                 "healthy", healthy,
-                "mode", healthy ? "PREAUTHORIZED" : "REQUIRE_APPROVAL",
-                "message", healthy
-                        ? "已认证范围的预授权可用"
-                        : "自动处置已降级：后续计划须人工审批，直至认证与效果数据恢复健康");
+                "mode", healthy ? MODE_PREAUTHORIZED : MODE_REQUIRE_APPROVAL,
+                "message", message);
     }
 
     @GetMapping("/candidates")
@@ -100,7 +111,7 @@ public class AutoExecutionPolicyController {
         security.require(actor.getName(), Permission.POLICY_ADMIN);
         var permit = security.acquirePolicyPermit(actor.getName());
         if (permit == null) {
-            return error(HttpStatus.CONFLICT, "系統停寫中，不能建立預授權");
+            return error(HttpStatus.CONFLICT, "系统停写中，不能创建预授权");
         }
         try (permit) {
             return createUnderPermit(body, actor);
@@ -218,9 +229,9 @@ public class AutoExecutionPolicyController {
         }
         ResourceRef resource = route.resourceRef();
         if (resource == null
-                || !control.resourceScope().equals(resource.scope())
-                || !control.controlTargetId().equals(resource.controlTargetId())
-                || !"GATEWAY_ROUTE".equals(resource.kind())) {
+                || !Objects.equals(control.resourceScope(), resource.scope())
+                || !Objects.equals(control.controlTargetId(), resource.controlTargetId())
+                || !ROUTE_RESOURCE_KIND.equals(resource.kind())) {
             return error(HttpStatus.CONFLICT, "Gateway 未返回当前管理范围内的可信路由身份");
         }
         var target = route.targets().stream()
@@ -264,7 +275,7 @@ public class AutoExecutionPolicyController {
                 ActionStatus.PRECONDITION_FAILED);
         return store.actions().byStatus(statuses, HEALTH_QUERY_LIMIT).stream()
                 .filter(action -> action.plan() != null
-                        && "RULE_EVIDENCE_GATE".equals(action.plan().provenance().source())
+                        && PROVENANCE_RULE_EVIDENCE_GATE.equals(action.plan().provenance().source())
                         && action.plan().verificationSpec().mode()
                                 == RemediationPlan.VerificationMode.BUSINESS_EFFECT)
                 .filter(action -> store.sessions().find(action.sessionId())

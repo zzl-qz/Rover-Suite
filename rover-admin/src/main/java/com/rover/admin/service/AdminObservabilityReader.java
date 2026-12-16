@@ -10,6 +10,7 @@ import com.rover.common.constants.RoverComponent;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -138,10 +139,32 @@ final class AdminObservabilityReader {
 
     List<Map<String, Object>> loadEvents() {
         try {
-            return httpClient.getList(properties.getNameserverManageUrl(), ManageApiPaths.EVENTS);
+            List<Map<String, Object>> events = new ArrayList<>(
+                    httpClient.getList(properties.getNameserverManageUrl(), ManageApiPaths.EVENTS));
+            // 防御性按时间戳倒序排列，避免下游环形缓冲首条落为最旧事件导致列表首行错乱。
+            events.sort(Comparator.comparingLong(AdminObservabilityReader::eventTimestampMillis).reversed());
+            return events;
         } catch (Exception ex) {
             throw new IllegalStateException("读取 Nameserver 事件失败: " + ex.getMessage(), ex);
         }
+    }
+
+    private static long eventTimestampMillis(Map<String, Object> event) {
+        if (event == null) {
+            return Long.MIN_VALUE;
+        }
+        Object raw = event.get("timestampMillis");
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        if (raw instanceof String text && !text.isBlank()) {
+            try {
+                return Long.parseLong(text.strip());
+            } catch (NumberFormatException ignored) {
+                return Long.MIN_VALUE;
+            }
+        }
+        return Long.MIN_VALUE;
     }
 
     JsonNode loadTraces(Map<String, String> params) {
