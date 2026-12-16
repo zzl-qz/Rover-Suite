@@ -213,3 +213,21 @@ test('plugin center filters catalog and saves/deletes pluginConfigs templates', 
     assert.equal(putPayloads.length, 2);
     assert.equal(putPayloads[1].pluginConfigs['public-api'], undefined);
 });
+
+test('routeActivePlugins does not collide when multiple routes share businessPrefix with distinct ids', () => {
+    const { state, helpers } = loadPages();
+    state.pluginRouteSummaries = [
+        { routeId: 'orders-get', businessPrefix: '/api/orders', plugins: [{ name: 'cors', priority: 150 }] },
+    ];
+    const routeA = { id: 'orders-get', businessPrefix: '/api/orders' };
+    const routeB = { id: 'orders-post', businessPrefix: '/api/orders' };
+    const unnamedRoute = { id: '', businessPrefix: '/api/orders' };
+
+    assert.equal(state.routeActivePlugins(routeA).length, 1);
+    assert.equal(state.routeActivePlugins(routeA)[0].name, 'cors');
+    assert.equal(state.routeActivePlugins(routeB).length, 0);
+    assert.equal(state.routeActivePlugins(unnamedRoute).length, 0);
+
+    const extPreset = helpers.presetConfigFor('ext-plugin-pre-req');
+    assert.deepEqual(JSON.parse(JSON.stringify(extPreset.conf[0].value)), { setHeaders: { 'X-Ext-Tag': 'rust' } });
+});

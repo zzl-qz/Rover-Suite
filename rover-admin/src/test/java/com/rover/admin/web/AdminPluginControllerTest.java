@@ -185,8 +185,7 @@ class AdminPluginControllerTest {
         assertThat(captor.getValue().get("operationId")).isInstanceOf(String.class);
         assertThat(String.valueOf(captor.getValue().get("operationId"))).isNotBlank();
 
-        List<Record> records = recordStore.query(new LogQuery(
-                null, null, routeId, List.of(RecordType.CONFIG_CHANGE), 10));
+        List<Record> records = awaitAuditRecords(routeId, RecordType.CONFIG_CHANGE);
         assertThat(records).isNotEmpty();
         assertThat(records.get(0).payload()).contains("updateRoutePlugins");
         assertThat(records.get(0).payload()).contains("public-api");
@@ -249,8 +248,7 @@ class AdminPluginControllerTest {
                 .andExpect(jsonPath("$.code").value(400))
                 .andExpect(jsonPath("$.message").value("未知路由插件: unknown-plugin"));
 
-        List<Record> badRecords = recordStore.query(new LogQuery(
-                null, null, badRoute, List.of(RecordType.ERROR), 10));
+        List<Record> badRecords = awaitAuditRecords(badRoute, RecordType.ERROR);
         assertThat(badRecords).isNotEmpty();
 
         String conflictRoute = "orders-conflict-" + System.nanoTime();
@@ -269,8 +267,7 @@ class AdminPluginControllerTest {
                 .andExpect(jsonPath("$.code").value(409))
                 .andExpect(jsonPath("$.message").value("版本冲突：期望 2，当前 5"));
 
-        List<Record> conflictRecords = recordStore.query(new LogQuery(
-                null, null, conflictRoute, List.of(RecordType.ERROR), 10));
+        List<Record> conflictRecords = awaitAuditRecords(conflictRoute, RecordType.ERROR);
         assertThat(conflictRecords).isNotEmpty();
     }
 
@@ -306,8 +303,7 @@ class AdminPluginControllerTest {
                 .andExpect(jsonPath("$.status").value("APPLIED"))
                 .andExpect(jsonPath("$.count").value(1));
 
-        List<Record> changeRecords = recordStore.query(new LogQuery(
-                null, null, "plugin-configs", List.of(RecordType.CONFIG_CHANGE), 20));
+        List<Record> changeRecords = awaitAuditRecords("plugin-configs", RecordType.CONFIG_CHANGE);
         assertThat(changeRecords).isNotEmpty();
         assertThat(changeRecords.get(0).payload()).contains("updatePluginConfigs");
 
@@ -325,5 +321,19 @@ class AdminPluginControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value(400))
                 .andExpect(jsonPath("$.message").value("pluginConfigs 模板 ID 不能为空"));
+    }
+
+    /** JdbcRecordStore 异步落盘，轮询等待目标审计记录可见，避免与后台写线程竞态。 */
+    private List<Record> awaitAuditRecords(String target, RecordType type) throws InterruptedException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+        List<Record> records = List.of();
+        while (System.nanoTime() < deadline) {
+            records = recordStore.query(new LogQuery(null, null, target, List.of(type), 20));
+            if (!records.isEmpty()) {
+                return records;
+            }
+            Thread.sleep(15L);
+        }
+        return records;
     }
 }

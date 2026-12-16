@@ -67,7 +67,7 @@ window.RoverAdminPages = window.RoverAdminPages || {};
             label: '外部多语言插件',
             config: {
                 socket: 'tcp://127.0.0.1:19900',
-                conf: [{ name: 'rust-tag', value: { header: 'X-Ext-Tag', value: 'rust' } }],
+                conf: [{ name: 'rust-tag', value: { setHeaders: { 'X-Ext-Tag': 'rust' } } }],
                 timeoutMillis: 500,
                 poolSize: 8,
                 allowDegradation: false,

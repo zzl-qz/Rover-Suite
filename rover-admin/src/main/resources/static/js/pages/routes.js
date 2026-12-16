@@ -603,9 +603,13 @@ window.RoverAdminPages.routes = {
         routeActivePlugins(route) {
             if (!route) return [];
             const summaries = this.pluginRouteSummaries || [];
-            const matched = summaries.find(item => item
-                && ((route.id && item.routeId === route.id)
-                    || (route.businessPrefix && item.businessPrefix === route.businessPrefix)));
+            const matched = summaries.find(item => {
+                if (!item) return false;
+                if (route.id) {
+                    return item.routeId === route.id;
+                }
+                return !item.routeId && Boolean(route.businessPrefix) && item.businessPrefix === route.businessPrefix;
+            });
             if (matched && Array.isArray(matched.plugins)) {
                 return matched.plugins;
             }
