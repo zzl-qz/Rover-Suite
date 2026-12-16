@@ -106,7 +106,8 @@ public record DatabaseConfig(
             return jdbcUrl;
         }
         return switch (type) {
-            case SQLITE -> "jdbc:sqlite:" + normalizeSqlitePath(path);
+            case SQLITE -> "jdbc:sqlite:" + normalizeSqlitePath(path)
+                    + "?transaction_mode=IMMEDIATE&busy_timeout=5000&journal_mode=WAL&synchronous=FULL&foreign_keys=ON";
             case H2 -> "jdbc:h2:file:" + path.replace('\\', '/') + ";DB_CLOSE_DELAY=0;AUTO_SERVER=TRUE;WRITE_DELAY=0";
             case MYSQL, POSTGRESQL -> throw new IllegalStateException(type + " 必须提供 jdbcUrl");
         };

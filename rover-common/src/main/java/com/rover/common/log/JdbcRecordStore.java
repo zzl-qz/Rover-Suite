@@ -39,6 +39,7 @@ public class JdbcRecordStore implements RecordStore {
     private final AtomicLong droppedNormal = new AtomicLong(0);
     private final AtomicLong droppedCritical = new AtomicLong(0);
     private final Thread writer;
+    private final Object writeLock = new Object();
     private volatile boolean running = true;
 
     public JdbcRecordStore(String dbPath) {
@@ -225,36 +226,38 @@ public class JdbcRecordStore implements RecordStore {
     }
 
     private void flushBatch(List<Record> batch) {
-        try (Connection conn = openConnection();
-             PreparedStatement ps = conn.prepareStatement(
-                     "INSERT INTO records (ts, type, target, payload) VALUES (?, ?, ?, ?)")) {
-            conn.setAutoCommit(false);
-            try {
-                for (Record r : batch) {
-                    ps.setLong(1, r.ts());
-                    ps.setString(2, r.type().name());
-                    ps.setString(3, r.target());
-                    ps.setString(4, r.payload());
-                    ps.addBatch();
+        synchronized (writeLock) {
+            try (Connection conn = openConnection();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "INSERT INTO records (ts, type, target, payload) VALUES (?, ?, ?, ?)")) {
+                conn.setAutoCommit(false);
+                try {
+                    for (Record r : batch) {
+                        ps.setLong(1, r.ts());
+                        ps.setString(2, r.type().name());
+                        ps.setString(3, r.target());
+                        ps.setString(4, r.payload());
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                    conn.commit();
+                } catch (SQLException e) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException ignored) {
+                        // 回滚失败忽略
+                    }
+                    throw e;
+                } finally {
+                    try {
+                        conn.setAutoCommit(true);
+                    } catch (SQLException ignored) {
+                        // 恢复自动提交失败忽略
+                    }
                 }
-                ps.executeBatch();
-                conn.commit();
             } catch (SQLException e) {
-                try {
-                    conn.rollback();
-                } catch (SQLException ignored) {
-                    // 回滚失败忽略
-                }
-                throw e;
-            } finally {
-                try {
-                    conn.setAutoCommit(true);
-                } catch (SQLException ignored) {
-                    // 恢复自动提交失败忽略
-                }
+                log.warn("批量写入日志失败, 丢弃 {} 条", batch.size(), e);
             }
-        } catch (SQLException e) {
-            log.warn("批量写入日志失败, 丢弃 {} 条", batch.size(), e);
         }
     }
 
@@ -347,26 +350,13 @@ public class JdbcRecordStore implements RecordStore {
 
     @Override
     public void flush() {
-        List<Record> batch = new ArrayList<>(BATCH);
-        criticalQueue.drainTo(batch);
-        normalQueue.drainTo(batch);
-        if (batch.isEmpty()) {
-            return;
-        }
-        // 用独立连接落盘，避免与后台写线程竞争 writeConn
-        try (Connection conn = openConnection();
-             PreparedStatement ps = conn.prepareStatement(
-                     "INSERT INTO records (ts, type, target, payload) VALUES (?, ?, ?, ?)")) {
-            for (Record r : batch) {
-                ps.setLong(1, r.ts());
-                ps.setString(2, r.type().name());
-                ps.setString(3, r.target());
-                ps.setString(4, r.payload());
-                ps.addBatch();
+        synchronized (writeLock) {
+            List<Record> batch = new ArrayList<>(BATCH);
+            criticalQueue.drainTo(batch);
+            normalQueue.drainTo(batch);
+            if (!batch.isEmpty()) {
+                flushBatch(batch);
             }
-            ps.executeBatch();
-        } catch (SQLException e) {
-            log.warn("flush 落盘失败, 丢弃 {} 条", batch.size(), e);
         }
     }
 
