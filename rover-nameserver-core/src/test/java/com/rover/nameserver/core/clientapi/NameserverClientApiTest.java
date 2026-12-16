@@ -2,6 +2,8 @@ package com.rover.nameserver.core.clientapi;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.rover.common.json.JsonCodec;
@@ -405,6 +407,66 @@ class NameserverClientApiTest {
         } finally {
             unauthResp.release();
             unauthReq.release();
+        }
+    }
+
+    @Test
+    void discoverSupportsEtagNotModifiedAndSecurityHeaders() {
+        Fixture fixture = fixture(true, CLIENT_TOKEN);
+        fixture.call(
+                HttpMethod.POST,
+                NameserverClientApi.REGISTER_PATH,
+                registerJson(SESSION_ONE),
+                "Bearer " + CLIENT_TOKEN);
+
+        String uri = NameserverClientApi.INSTANCES_PATH + "?serviceName=svc&healthyOnly=true";
+        FullHttpRequest firstReq = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, uri);
+        firstReq.headers().set(HttpHeaderNames.AUTHORIZATION, "Bearer " + CLIENT_TOKEN);
+        FullHttpResponse firstResp = fixture.api.handle(firstReq, NameserverClientApi.INSTANCES_PATH);
+        String etag;
+        try {
+            assertEquals(HttpResponseStatus.OK, firstResp.status());
+            assertEquals("no-store", firstResp.headers().get(HttpHeaderNames.CACHE_CONTROL));
+            assertEquals("nosniff", firstResp.headers().get("X-Content-Type-Options"));
+            etag = firstResp.headers().get(HttpHeaderNames.ETAG);
+            assertNotNull(etag);
+        } finally {
+            firstResp.release();
+            firstReq.release();
+        }
+
+        // Same revision -> 304 Not Modified with empty body
+        FullHttpRequest condReq = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, uri);
+        condReq.headers().set(HttpHeaderNames.AUTHORIZATION, "Bearer " + CLIENT_TOKEN);
+        condReq.headers().set(HttpHeaderNames.IF_NONE_MATCH, etag);
+        FullHttpResponse condResp = fixture.api.handle(condReq, NameserverClientApi.INSTANCES_PATH);
+        try {
+            assertEquals(HttpResponseStatus.NOT_MODIFIED, condResp.status());
+            assertEquals(0, condResp.content().readableBytes());
+            assertEquals(etag, condResp.headers().get(HttpHeaderNames.ETAG));
+        } finally {
+            condResp.release();
+            condReq.release();
+        }
+
+        // Revision bumps after unregister -> old ETag returns 200 with updated ETag
+        fixture.call(
+                HttpMethod.POST,
+                NameserverClientApi.UNREGISTER_PATH,
+                sessionJson(SESSION_ONE),
+                "Bearer " + CLIENT_TOKEN);
+        FullHttpRequest staleReq = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, uri);
+        staleReq.headers().set(HttpHeaderNames.AUTHORIZATION, "Bearer " + CLIENT_TOKEN);
+        staleReq.headers().set(HttpHeaderNames.IF_NONE_MATCH, etag);
+        FullHttpResponse staleResp = fixture.api.handle(staleReq, NameserverClientApi.INSTANCES_PATH);
+        try {
+            assertEquals(HttpResponseStatus.OK, staleResp.status());
+            String nextEtag = staleResp.headers().get(HttpHeaderNames.ETAG);
+            assertNotNull(nextEtag);
+            assertNotEquals(etag, nextEtag);
+        } finally {
+            staleResp.release();
+            staleReq.release();
         }
     }
 

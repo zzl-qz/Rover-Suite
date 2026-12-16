@@ -139,9 +139,14 @@ public final class NameserverClientApi {
                     firstQuery(decoder, "serviceName"), "serviceName", MAX_SERVICE_NAME_LENGTH);
             String group = optional(firstQuery(decoder, "group"), "group", MAX_GROUP_LENGTH);
             boolean healthyOnly = parseHealthyOnly(firstQuery(decoder, "healthyOnly"));
+            long revision = registrationService.registry().revisionOf(serviceName);
+            String epoch = safeEpoch();
+            String etag = discoverEtag(epoch, revision, group, healthyOnly);
+            if (matchesIfNoneMatch(request.headers().get(HttpHeaderNames.IF_NONE_MATCH), etag)) {
+                return notModifiedResponse(etag);
+            }
             List<ServiceInstance> matched = registrationService.registry()
                     .query(serviceName, group, healthyOnly);
-            long revision = registrationService.registry().revisionOf(serviceName);
             List<Map<String, Object>> rows = new ArrayList<>(matched.size());
             for (ServiceInstance instance : matched) {
                 rows.add(instanceRow(instance));
@@ -149,14 +154,16 @@ public final class NameserverClientApi {
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("code", "OK");
             payload.put("message", "OK");
-            payload.put("epoch", safeEpoch());
+            payload.put("epoch", epoch);
             payload.put("serviceName", serviceName);
             payload.put("group", group == null ? "" : group);
             payload.put("healthyOnly", healthyOnly);
             payload.put("revision", revision);
             payload.put("serverTimeMillis", System.currentTimeMillis());
             payload.put("instances", rows);
-            return jsonResponse(HttpResponseStatus.OK, payload);
+            FullHttpResponse response = jsonResponse(HttpResponseStatus.OK, payload);
+            response.headers().set(HttpHeaderNames.ETAG, etag);
+            return response;
         } catch (IllegalArgumentException ex) {
             return error(HttpResponseStatus.BAD_REQUEST, "INVALID_ARGUMENT", safeMessage(ex, "请求参数错误"));
         } catch (Exception ex) {
@@ -286,7 +293,39 @@ public final class NameserverClientApi {
                 HttpVersion.HTTP_1_1, status, Unpooled.wrappedBuffer(bytes));
         response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_JSON_UTF8);
         response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, bytes.length);
+        applySecurityHeaders(response);
         return response;
+    }
+
+    private static FullHttpResponse notModifiedResponse(String etag) {
+        FullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, HttpResponseStatus.NOT_MODIFIED, Unpooled.EMPTY_BUFFER);
+        response.headers().set(HttpHeaderNames.ETAG, etag);
+        response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0);
+        applySecurityHeaders(response);
+        return response;
+    }
+
+    private static void applySecurityHeaders(FullHttpResponse response) {
+        response.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-store");
+        response.headers().set("X-Content-Type-Options", "nosniff");
+    }
+
+    private static String discoverEtag(String epoch, long revision, String group, boolean healthyOnly) {
+        return "\"" + epoch + ":" + revision + ":" + (group == null ? "" : group) + ":" + healthyOnly + "\"";
+    }
+
+    private static boolean matchesIfNoneMatch(String header, String etag) {
+        if (header == null || header.isBlank()) {
+            return false;
+        }
+        for (String part : header.split(",")) {
+            String candidate = part.trim();
+            if ("*".equals(candidate) || etag.equals(candidate) || ("W/" + etag).equals(candidate)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean authorized(FullHttpRequest request) {
