@@ -95,15 +95,16 @@ public final class GatewayRequestTracer {
         long writeNanos = Math.max(0L, totalNanos - context.phaseCostSumNanos());
         context.markPhase(TracePhase.WRITE.phaseName(), writeNanos);
 
+        W3cTraceContext traceContext = context.traceContext();
         boolean slow = totalCostMs >= settings.getSlowThresholdMillis();
-        boolean sampled = settings.getSampleRate() > 0
-                && ThreadLocalRandom.current().nextDouble() < settings.getSampleRate();
+        boolean parentSampled = traceContext.parentSpanId() != null && traceContext.isSampled();
+        boolean sampled = parentSampled || (settings.getSampleRate() > 0
+                && ThreadLocalRandom.current().nextDouble() < settings.getSampleRate());
         if (!slow && !sampled) {
             return;
         }
 
         try {
-            W3cTraceContext traceContext = context.traceContext();
             RouteConfig route = context.getRoute();
             RequestTrace trace = new RequestTrace(
                     traceContext.traceId(),

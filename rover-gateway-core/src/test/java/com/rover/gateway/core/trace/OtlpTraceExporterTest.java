@@ -367,6 +367,72 @@ class OtlpTraceExporterTest {
         }
     }
 
+    @Test
+    void shouldHonorW3cParentSampledFlagEvenWhenSampleRateIsZero(@TempDir Path tempDir) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        CopyOnWriteArrayList<String> payloads = new CopyOnWriteArrayList<>();
+        HttpServer server = startCollectorServer(exchange -> {
+            payloads.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+            latch.countDown();
+        });
+
+        GatewayRuntimeConfigManager configManager = new GatewayRuntimeConfigManager(
+                new GatewayRuntimeConfigApplier(),
+                new RuntimeConfigOverlayStore(tempDir.resolve("parent-sampled-config.json")));
+        GatewayRuntime runtime = new GatewayRuntime(
+                0,
+                List.of(),
+                1000,
+                3000,
+                new FilterSettings(),
+                DiscoverySettings.staticDefaults(),
+                null,
+                configManager,
+                "",
+                new RouteOverlayStore(tempDir.resolve("parent-sampled-routes.json")));
+        try {
+            runtime.getTraceSettings().setEnabled(true);
+            runtime.getTraceSettings().setSampleRate(0.0);
+            runtime.getTraceSettings().setSlowThresholdMillis(60_000L);
+            OtlpSettings otlp = OtlpSettings.builder()
+                    .enabled(true)
+                    .endpoint("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/traces")
+                    .batchSize(1)
+                    .flushIntervalMillis(100L)
+                    .build();
+            try (OtlpTraceExporter exporter = new OtlpTraceExporter(otlp)) {
+                DefaultFullHttpRequest unsampledReq = new DefaultFullHttpRequest(
+                        HttpVersion.HTTP_1_1, HttpMethod.GET, "/api/unsampled");
+                unsampledReq.headers().set(W3cTraceContext.TRACEPARENT_HEADER,
+                        "00-" + TRACE_ID + "-" + PARENT_SPAN_ID + "-00");
+                GatewayRequestContext unsampledCtx = new GatewayRequestContext(null, unsampledReq, "/api/unsampled");
+                GatewayRequestTracer.attachTraceId(unsampledReq, unsampledCtx, true);
+                unsampledCtx.setStatusCode(200);
+                GatewayRequestTracer.recordIfNeeded(runtime, unsampledCtx, exporter);
+                assertTrue(runtime.getTraceBuffer().snapshot().isEmpty());
+
+                DefaultFullHttpRequest sampledReq = new DefaultFullHttpRequest(
+                        HttpVersion.HTTP_1_1, HttpMethod.GET, "/api/sampled");
+                sampledReq.headers().set(W3cTraceContext.TRACEPARENT_HEADER,
+                        "00-" + TRACE_ID + "-" + PARENT_SPAN_ID + "-01");
+                GatewayRequestContext sampledCtx = new GatewayRequestContext(null, sampledReq, "/api/sampled");
+                GatewayRequestTracer.attachTraceId(sampledReq, sampledCtx, true);
+                sampledCtx.setStatusCode(200);
+                GatewayRequestTracer.recordIfNeeded(runtime, sampledCtx, exporter);
+
+                assertTrue(latch.await(3, TimeUnit.SECONDS));
+                assertEquals(1, runtime.getTraceBuffer().snapshot().size());
+                assertEquals(TRACE_ID, runtime.getTraceBuffer().snapshot().get(0).getTraceId());
+                assertTrue(payloads.get(0).contains(TRACE_ID));
+            }
+        } finally {
+            runtime.close();
+            server.stop(0);
+        }
+    }
+
     private static RequestTrace sampleTrace(String path) {
         return new RequestTrace(
                 W3cTraceContext.generateTraceId(),
