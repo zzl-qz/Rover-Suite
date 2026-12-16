@@ -317,6 +317,97 @@ class NameserverClientApiTest {
                 "sessionId", sessionId));
     }
 
+    @Test
+    void discoverEndpointReturnsFilteredInstancesAndEnforcesMethodAuthAndValidation() {
+        Fixture fixture = fixture(true, CLIENT_TOKEN);
+        fixture.call(
+                HttpMethod.POST,
+                NameserverClientApi.REGISTER_PATH,
+                registerJson(SESSION_ONE),
+                "Bearer " + CLIENT_TOKEN);
+
+        FullHttpRequest okReq = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.GET,
+                NameserverClientApi.INSTANCES_PATH + "?serviceName=svc&group=DEFAULT&healthyOnly=true");
+        okReq.headers().set(HttpHeaderNames.AUTHORIZATION, "Bearer " + CLIENT_TOKEN);
+        FullHttpResponse okResp = fixture.api.handle(okReq, NameserverClientApi.INSTANCES_PATH);
+        try {
+            assertEquals(HttpResponseStatus.OK, okResp.status());
+            Map<String, Object> body = JsonCodec.parseObjectMap(
+                    okResp.content().toString(StandardCharsets.UTF_8));
+            assertEquals("OK", body.get("code"));
+            assertEquals("svc", body.get("serviceName"));
+            assertEquals(1, ((Number) body.get("revision")).intValue());
+            @SuppressWarnings("unchecked")
+            java.util.List<Map<String, Object>> list =
+                    (java.util.List<Map<String, Object>>) body.get("instances");
+            assertEquals(1, list.size());
+            assertEquals("instance-one", list.get(0).get("instanceId"));
+            assertEquals("127.0.0.1", list.get(0).get("host"));
+            assertEquals(8080, ((Number) list.get(0).get("port")).intValue());
+        } finally {
+            okResp.release();
+            okReq.release();
+        }
+
+        // Unmatched group returns empty list
+        FullHttpRequest emptyReq = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.GET,
+                NameserverClientApi.INSTANCES_PATH + "?serviceName=svc&group=v2");
+        emptyReq.headers().set(HttpHeaderNames.AUTHORIZATION, "Bearer " + CLIENT_TOKEN);
+        FullHttpResponse emptyResp = fixture.api.handle(emptyReq, NameserverClientApi.INSTANCES_PATH);
+        try {
+            assertEquals(HttpResponseStatus.OK, emptyResp.status());
+            Map<String, Object> body = JsonCodec.parseObjectMap(
+                    emptyResp.content().toString(StandardCharsets.UTF_8));
+            @SuppressWarnings("unchecked")
+            java.util.List<Map<String, Object>> list =
+                    (java.util.List<Map<String, Object>>) body.get("instances");
+            assertTrue(list.isEmpty());
+        } finally {
+            emptyResp.release();
+            emptyReq.release();
+        }
+
+        // Missing serviceName -> 400
+        FullHttpRequest badReq = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.GET,
+                NameserverClientApi.INSTANCES_PATH);
+        badReq.headers().set(HttpHeaderNames.AUTHORIZATION, "Bearer " + CLIENT_TOKEN);
+        FullHttpResponse badResp = fixture.api.handle(badReq, NameserverClientApi.INSTANCES_PATH);
+        try {
+            assertEquals(HttpResponseStatus.BAD_REQUEST, badResp.status());
+        } finally {
+            badResp.release();
+            badReq.release();
+        }
+
+        // POST to /v1/client/instances -> 405 Allow: GET
+        ApiResult wrongMethod = fixture.call(
+                HttpMethod.POST,
+                NameserverClientApi.INSTANCES_PATH,
+                "{}",
+                "Bearer " + CLIENT_TOKEN);
+        assertEquals(HttpResponseStatus.METHOD_NOT_ALLOWED, wrongMethod.status());
+        assertEquals("GET", wrongMethod.allow());
+
+        // Missing token -> 401
+        FullHttpRequest unauthReq = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                HttpMethod.GET,
+                NameserverClientApi.INSTANCES_PATH + "?serviceName=svc");
+        FullHttpResponse unauthResp = fixture.api.handle(unauthReq, NameserverClientApi.INSTANCES_PATH);
+        try {
+            assertEquals(HttpResponseStatus.UNAUTHORIZED, unauthResp.status());
+        } finally {
+            unauthResp.release();
+            unauthReq.release();
+        }
+    }
+
     private record Fixture(NameserverClientApi api, InMemoryServiceRegistry registry) {
 
         ApiResult call(HttpMethod method, String path, String body, String authorization) {
