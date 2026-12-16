@@ -3,6 +3,8 @@ package com.rover.gateway.core.proxy;
 import com.rover.common.constants.HttpConstants;
 import com.rover.common.json.JsonCodec;
 import com.rover.common.spi.plugin.ResponseHeaderOp;
+import com.rover.gateway.core.filter.GatewayRequestContext;
+import com.rover.gateway.core.trace.W3cTraceContext;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoop;
@@ -32,7 +34,7 @@ import java.util.Map;
 /**
  * 代理客户端共用的请求/响应头过滤、转发头重写、错误回写与 EventLoop 调度工具。
  */
-final class ProxyHeaderSupport {
+public final class ProxyHeaderSupport {
 
     static final AttributeKey<Integer> RESPONSE_STATUS = AttributeKey.valueOf("rover.proxy.responseStatus");
     static final AttributeKey<Boolean> RESPONSE_STARTED = AttributeKey.valueOf("rover.proxy.responseStarted");
@@ -49,18 +51,31 @@ final class ProxyHeaderSupport {
             HttpRequest inbound,
             URI uri,
             int port) {
+        return buildOutboundRequest(clientCtx, inbound, uri, port, null);
+    }
+
+    /** 复制可透传请求头，并补齐 Host、长度、转发链路信息与 W3C traceparent（Netty 出站）。 */
+    public static DefaultHttpRequest buildOutboundRequest(
+            ChannelHandlerContext clientCtx,
+            HttpRequest inbound,
+            URI uri,
+            int port,
+            GatewayRequestContext requestContext) {
         DefaultHttpRequest outbound = new DefaultHttpRequest(
                 HttpVersion.HTTP_1_1,
                 inbound.method(),
                 requestUri(uri));
         for (Map.Entry<String, String> header : inbound.headers()) {
-            if (HopByHopHeaders.isHopByHop(header.getKey())
-                    || HopByHopHeaders.isManagedForward(header.getKey())) {
+            String name = header.getKey();
+            if (HopByHopHeaders.isHopByHop(name)
+                    || HopByHopHeaders.isManagedForward(name)
+                    || (requestContext != null && isW3cTraceHeader(name))) {
                 continue;
             }
-            outbound.headers().add(header.getKey(), header.getValue());
+            outbound.headers().add(name, header.getValue());
         }
         addForwardedHeaders(clientCtx, inbound, outbound);
+        applyW3cTraceHeaders(requestContext, outbound);
         outbound.headers().set(HttpHeaderNames.HOST, hostHeader(uri.getHost(), port));
         String contentLength = inbound.headers().get(HttpHeaderNames.CONTENT_LENGTH);
         if (contentLength != null) {
@@ -79,12 +94,23 @@ final class ProxyHeaderSupport {
             ChannelHandlerContext clientCtx,
             HttpRequest inbound,
             java.net.http.HttpRequest.Builder builder) {
+        copyRequestHeadersToJdk(clientCtx, inbound, builder, null);
+    }
+
+    /** 复制业务头、写入转发链路头并传播 W3C traceparent（JDK HttpClient 出站）。 */
+    public static void copyRequestHeadersToJdk(
+            ChannelHandlerContext clientCtx,
+            HttpRequest inbound,
+            java.net.http.HttpRequest.Builder builder,
+            GatewayRequestContext requestContext) {
         for (Map.Entry<String, String> header : inbound.headers()) {
-            if (HopByHopHeaders.isHopByHop(header.getKey())
-                    || HopByHopHeaders.isManagedForward(header.getKey())) {
+            String name = header.getKey();
+            if (HopByHopHeaders.isHopByHop(name)
+                    || HopByHopHeaders.isManagedForward(name)
+                    || (requestContext != null && isW3cTraceHeader(name))) {
                 continue;
             }
-            builder.header(header.getKey(), header.getValue());
+            builder.header(name, header.getValue());
         }
         builder.setHeader(HttpConstants.REQUEST_ID_HEADER, resolveRequestId(inbound));
         builder.setHeader(HttpConstants.FORWARDED_PROTO_HEADER, HttpConstants.SCHEME_HTTP);
@@ -97,6 +123,7 @@ final class ProxyHeaderSupport {
             // 未配置可信代理链时丢弃客户端自带 XFF，只写直连地址，避免后端信任伪造首段。
             builder.setHeader(HttpConstants.FORWARDED_FOR_HEADER, clientIp);
         }
+        applyW3cTraceHeaders(requestContext, builder);
     }
 
     /** 过滤 WebSocket 握手头：剔除 hop-by-hop 与 sec-websocket-* 协议自管头。 */
@@ -387,10 +414,39 @@ final class ProxyHeaderSupport {
     }
 
     static String clientIp(ChannelHandlerContext ctx) {
-        if (ctx.channel().remoteAddress() instanceof InetSocketAddress address) {
+        if (ctx != null && ctx.channel() != null && ctx.channel().remoteAddress() instanceof InetSocketAddress address) {
             return address.getAddress().getHostAddress();
         }
         return null;
+    }
+
+    private static boolean isW3cTraceHeader(String name) {
+        return W3cTraceContext.TRACEPARENT_HEADER.equalsIgnoreCase(name)
+                || W3cTraceContext.TRACESTATE_HEADER.equalsIgnoreCase(name);
+    }
+
+    private static void applyW3cTraceHeaders(GatewayRequestContext requestContext, HttpRequest outbound) {
+        if (requestContext == null) {
+            return;
+        }
+        W3cTraceContext traceContext = requestContext.traceContext();
+        outbound.headers().set(W3cTraceContext.TRACEPARENT_HEADER, traceContext.outboundTraceparent());
+        if (traceContext.traceState() != null) {
+            outbound.headers().set(W3cTraceContext.TRACESTATE_HEADER, traceContext.traceState());
+        }
+    }
+
+    private static void applyW3cTraceHeaders(
+            GatewayRequestContext requestContext,
+            java.net.http.HttpRequest.Builder builder) {
+        if (requestContext == null) {
+            return;
+        }
+        W3cTraceContext traceContext = requestContext.traceContext();
+        builder.setHeader(W3cTraceContext.TRACEPARENT_HEADER, traceContext.outboundTraceparent());
+        if (traceContext.traceState() != null) {
+            builder.setHeader(W3cTraceContext.TRACESTATE_HEADER, traceContext.traceState());
+        }
     }
 
     private static void addForwardedHeaders(

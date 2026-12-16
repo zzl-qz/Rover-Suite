@@ -10,6 +10,7 @@ import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.trace.RequestTrace;
 import com.rover.gateway.core.trace.ResponseObservation;
+import com.rover.gateway.core.trace.W3cTraceContext;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
@@ -233,6 +234,10 @@ public class GatewayRequestContext implements RequestContext {
     @Getter(AccessLevel.NONE)
     private Map<String, String> pathParams;
 
+    /** 懒初始化的 W3C Trace Context；未读取前保持 null，避免无关路径额外分配。 */
+    @Getter(AccessLevel.NONE)
+    private volatile W3cTraceContext traceContext;
+
     /** 构造：记录通道、请求与请求路径，并启动耗时计时。 */
     public GatewayRequestContext(
             ChannelHandlerContext channelContext,
@@ -391,6 +396,49 @@ public class GatewayRequestContext implements RequestContext {
     /** 返回已登记的响应头改写操作列表；未登记时零分配返回 {@link List#of()}。 */
     public List<ResponseHeaderOp> responseHeaderOps() {
         return responseHeaderOps == null ? List.of() : Collections.unmodifiableList(responseHeaderOps);
+    }
+
+    /** 懒解析或生成当前请求的 W3C Trace Context（无锁快路径 + DCL 保证并发首次读取结果一致）。 */
+    public W3cTraceContext traceContext() {
+        W3cTraceContext current = traceContext;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            current = traceContext;
+            if (current == null) {
+                current = W3cTraceContext.fromIncoming(
+                        requestHeader(W3cTraceContext.TRACEPARENT_HEADER),
+                        requestHeader(W3cTraceContext.TRACESTATE_HEADER));
+                traceContext = current;
+            }
+            return current;
+        }
+    }
+
+    /** 显式覆盖当前请求的 W3C Trace Context。 */
+    public void setTraceContext(W3cTraceContext traceContext) {
+        this.traceContext = traceContext;
+    }
+
+    /** 当前请求的 W3C 32 位十六进制 traceId。 */
+    public String traceId() {
+        return traceContext().traceId();
+    }
+
+    /** 当前网关跳的 W3C 16 位十六进制 spanId。 */
+    public String spanId() {
+        return traceContext().spanId();
+    }
+
+    /** 入站上游的 W3C 16 位十六进制 parentSpanId；新根链路时为 {@code null}。 */
+    public String parentSpanId() {
+        return traceContext().parentSpanId();
+    }
+
+    /** 向下游传播的标准 W3C {@code traceparent} 头值。 */
+    public String outboundTraceparent() {
+        return traceContext().outboundTraceparent();
     }
 
     /** 写入过滤器共享属性。 */

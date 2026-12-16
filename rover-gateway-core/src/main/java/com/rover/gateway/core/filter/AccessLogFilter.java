@@ -5,6 +5,7 @@ import com.rover.common.spi.filter.FilterChain;
 import com.rover.common.spi.filter.RequestContext;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.proxy.HttpProxyClient;
+import com.rover.gateway.core.trace.W3cTraceContext;
 import java.util.concurrent.CompletableFuture;
 import lombok.extern.slf4j.Slf4j;
 
@@ -43,20 +44,26 @@ public class AccessLogFilter implements Filter {
                 return;
             }
             long costMillis = (System.nanoTime() - gatewayContext.getStartNanos()) / 1_000_000;
-            RouteConfig route = gatewayContext.getRoute();
-            Integer statusCode = gatewayContext.getStatusCode();
-            log.debug(
-                    "Gateway request completed: method={}, requestPath={}, routeId={}, businessPrefix={}, "
-                            + "targetUrl={}, statusCode={}, costMillis={}",
-                    gatewayContext.getRequest().method(),
-                    gatewayContext.getRequestPath(),
-                    route == null ? "-" : route.getId(),
-                    route == null ? "-" : route.getBusinessPrefix(),
-                    gatewayContext.getTargetUrl() == null
-                            ? "-"
-                            : HttpProxyClient.redactTargetUrl(gatewayContext.getTargetUrl()),
-                    statusCode == null ? "-" : statusCode,
-                    costMillis);
+            log.debug("{}", formatAccessLog(gatewayContext, costMillis));
         });
+    }
+
+    /** 格式化结构化访问日志行，包含 W3C {@code traceId} 与 {@code spanId}。 */
+    public static String formatAccessLog(GatewayRequestContext gatewayContext, long costMillis) {
+        W3cTraceContext traceContext = gatewayContext.traceContext();
+        RouteConfig route = gatewayContext.getRoute();
+        Integer statusCode = gatewayContext.getStatusCode();
+        String targetUrl = gatewayContext.getTargetUrl() == null
+                ? "-"
+                : HttpProxyClient.redactTargetUrl(gatewayContext.getTargetUrl());
+        return "Gateway request completed: traceId=" + traceContext.traceId()
+                + " spanId=" + traceContext.spanId()
+                + ", method=" + gatewayContext.getRequest().method()
+                + ", requestPath=" + gatewayContext.getRequestPath()
+                + ", routeId=" + (route == null ? "-" : route.getId())
+                + ", businessPrefix=" + (route == null ? "-" : route.getBusinessPrefix())
+                + ", targetUrl=" + targetUrl
+                + ", statusCode=" + (statusCode == null ? "-" : statusCode)
+                + ", costMillis=" + costMillis;
     }
 }
