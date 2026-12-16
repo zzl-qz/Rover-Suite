@@ -5,6 +5,9 @@ import com.rover.common.security.StrictSecurity;
 import com.rover.common.security.TokenAuth;
 import com.rover.common.spi.discovery.ServiceDiscovery;
 import com.rover.common.spi.loadbalance.LoadBalancer;
+import com.rover.common.spi.plugin.RoutePlugin;
+import com.rover.common.spi.plugin.RoutePluginFactory;
+import com.rover.common.util.Checks;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewayRuntimeConfigManager;
@@ -25,8 +28,11 @@ import io.netty.handler.codec.http.HttpServerKeepAliveHandler;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 
@@ -249,7 +255,10 @@ public class GatewayHttpServer {
         this.adminEnabled = builder.adminEnabled;
         this.maxContentLengthBytes = builder.maxContentLengthBytes;
         this.corsSettings = builder.corsSettings == null ? new CorsSettings() : builder.corsSettings;
-        this.options = builder.options == null ? GatewayOptions.fromSystemProperties() : builder.options;
+        GatewayOptions baseOptions = builder.options == null
+                ? GatewayOptions.fromSystemProperties()
+                : builder.options;
+        this.options = mergeBuilderPluginOptions(baseOptions, builder);
         this.dispatchOnEventLoop = builder.dispatchOnEventLoop != null
                 ? builder.dispatchOnEventLoop
                 : this.options.dispatchOnEventLoop();
@@ -411,6 +420,20 @@ public class GatewayHttpServer {
         log.warn(message);
     }
 
+    private static GatewayOptions mergeBuilderPluginOptions(GatewayOptions base, Builder builder) {
+        if (builder.customPlugins.isEmpty() && builder.pluginConfigs == null) {
+            return base;
+        }
+        GatewayOptions.Builder merged = base.toBuilder();
+        if (builder.pluginConfigs != null) {
+            merged.pluginConfigs(builder.pluginConfigs);
+        }
+        for (RoutePluginFactory factory : builder.customPlugins) {
+            merged.registerPlugin(factory);
+        }
+        return merged.build();
+    }
+
     /** 具名建造器：替代多参数构造器重载，让启动装配一眼读懂。 */
     public static final class Builder {
         private final int port;
@@ -432,6 +455,8 @@ public class GatewayHttpServer {
         private double traceSampleRate = GatewayDefaults.TRACE_SAMPLE_RATE;
         private Boolean dispatchOnEventLoop;
         private GatewayOptions options;
+        private final List<RoutePluginFactory> customPlugins = new ArrayList<>();
+        private Map<String, Map<String, Map<String, Object>>> pluginConfigs;
 
         private Builder(int port) {
             this.port = port;
@@ -524,6 +549,27 @@ public class GatewayHttpServer {
 
         public Builder options(GatewayOptions value) {
             this.options = value;
+            return this;
+        }
+
+        /** 编程式注册自定义路由插件工厂（同名覆盖内置或 SPI 插件）。 */
+        public Builder registerPlugin(RoutePluginFactory factory) {
+            Checks.isNotNull(factory, () -> new IllegalArgumentException("插件工厂不能为空"));
+            this.customPlugins.add(factory);
+            return this;
+        }
+
+        /** 一行式注册自定义路由插件。 */
+        public Builder registerPlugin(
+                String name,
+                int priority,
+                Function<Map<String, Object>, RoutePlugin> creator) {
+            return registerPlugin(RoutePluginFactory.of(name, priority, creator));
+        }
+
+        /** 设置可复用命名插件组合模板（供路由通过 pluginConfigId 引用）。 */
+        public Builder pluginConfigs(Map<String, Map<String, Map<String, Object>>> value) {
+            this.pluginConfigs = value == null ? Map.of() : value;
             return this;
         }
 

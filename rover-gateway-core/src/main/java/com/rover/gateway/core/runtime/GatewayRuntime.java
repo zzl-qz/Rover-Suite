@@ -5,6 +5,7 @@ import com.rover.common.spi.discovery.ServiceDiscoveryStatus;
 import com.rover.common.spi.filter.Filter;
 import com.rover.common.spi.loadbalance.LoadBalancer;
 import com.rover.common.spi.plugin.ConfigurablePlugin;
+import com.rover.common.spi.plugin.RoutePluginFactory;
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.config.GatewayConfigActionStore;
 import com.rover.gateway.core.config.GatewayOptions;
@@ -20,6 +21,9 @@ import com.rover.gateway.core.loadbalance.LoadBalancerFactory;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
 import com.rover.gateway.core.metrics.MetricsRegistry;
 import com.rover.gateway.core.metrics.MetricsSettings;
+import com.rover.gateway.core.plugin.RoutePluginCompiler;
+import com.rover.gateway.core.plugin.RoutePluginRegistry;
+import com.rover.gateway.core.plugin.RoutePluginSnapshot;
 import com.rover.gateway.core.proxy.HttpProxyClient;
 import com.rover.gateway.core.proxy.LongLivedRegistry;
 import com.rover.gateway.core.route.RouteConfig;
@@ -69,11 +73,16 @@ public class GatewayRuntime {
     private final GatewayConfigActionStore configActionStore;
     private final RouteOverlayStore routeOverlayStore;
     private final RouteInstanceIsolationStore instanceIsolationStore;
+    private final RoutePluginRegistry pluginRegistry;
+    private final RoutePluginCompiler pluginCompiler;
     private final RouteTableManager routeTable;
     private final StreamLifecycleCoordinator streamCoordinator;
 
     /** 当前过滤器链快照，热更新时原子替换。 */
     private final AtomicReference<List<Filter>> filters = new AtomicReference<>(List.of());
+    /** 当前路由级插件编译快照，路由或模板热更新时原子替换。 */
+    private final AtomicReference<RoutePluginSnapshot> pluginSnapshotRef =
+            new AtomicReference<>(RoutePluginSnapshot.empty());
     private final AtomicReference<LoadBalancer> loadBalancer = new AtomicReference<>();
     private final AtomicReference<String> loadBalanceStrategy = new AtomicReference<>(LoadBalancer.ROUND_ROBIN);
 
@@ -157,9 +166,23 @@ public class GatewayRuntime {
         this.loadBalancer.set(LoadBalancerFactory.create(LoadBalancer.ROUND_ROBIN, pluginDir));
         this.loadBalanceStrategy.set(LoadBalancer.ROUND_ROBIN);
 
+        this.pluginRegistry = new RoutePluginRegistry(pluginDir);
+        for (RoutePluginFactory customPlugin : this.options.customPlugins()) {
+            this.pluginRegistry.register(customPlugin);
+        }
+        this.pluginCompiler = new RoutePluginCompiler(this.pluginRegistry);
+
         RouteValidator routeValidator = new RouteValidator(this.discoveryType, this.options.proxyOutbound());
         this.routeTable = new RouteTableManager(
                 routes, routeOverlayStore, instanceIsolationStore, routeValidator, this::prepareRoutePublish);
+        try {
+            RoutePluginSnapshot initialSnapshot = this.pluginCompiler.compile(
+                    routeTable.getRouteMatcher().listRoutes(), this.options.pluginConfigs());
+            this.pluginSnapshotRef.set(initialSnapshot);
+        } catch (RuntimeException ex) {
+            closeResourcesQuietly();
+            throw ex;
+        }
         this.streamCoordinator = new StreamLifecycleCoordinator(
                 proxyClient,
                 routeTable::getRouteMatcher,
@@ -220,6 +243,10 @@ public class GatewayRuntime {
 
     public List<Filter> currentFilters() {
         return filters.get();
+    }
+
+    public RoutePluginSnapshot currentPluginSnapshot() {
+        return pluginSnapshotRef.get();
     }
 
     // ------------------------------------------------------------------ 路由版本化变更（委托 RouteTableManager）
@@ -284,15 +311,60 @@ public class GatewayRuntime {
                 expectedResourceUid, expectedGeneration);
     }
 
-    /** 路由落盘前预构建新过滤器链；落盘成功后原子切换静态集群、插件配置、过滤器链并排空失效流。 */
-    private Runnable prepareRoutePublish(RouteMatcher nextMatcher, List<RouteConfig> normalized) {
-        List<Filter> nextFilters = assembleFilters(nextMatcher);
-        return () -> {
-            StaticUpstreamCluster.rebuild(normalized);
-            configManager.replacePluginConfigs(configurablePlugins(nextFilters));
-            filters.set(nextFilters);
-            drainStreams("路由已变更", entry -> !streamCoordinator.isRouteCurrent(entry));
-            watchServices(normalized);
+    /** 原子热更新单条路由的插件编排配置（走同一乐观锁、幂等回执、预编译校验与历史回滚协议）。 */
+    public RouteChangeResult updateRoutePlugins(
+            int expectedRevision,
+            String operationId,
+            String routeKey,
+            String pluginConfigId,
+            Map<String, Map<String, Object>> plugins) {
+        return routeTable.updateRoutePlugins(expectedRevision, operationId, routeKey, pluginConfigId, plugins);
+    }
+
+    /** 原子热更新可复用命名插件组合模板；任一路由与新模板编译失败则抛异常且不触碰在线快照。 */
+    public void applyPluginConfigs(Map<String, Map<String, Map<String, Object>>> pluginConfigs) {
+        routeTable.withMutationLock(() -> {
+            List<RouteConfig> currentRoutes = routeTable.getRouteMatcher().listRoutes();
+            RoutePluginSnapshot nextSnapshot = pluginCompiler.compile(currentRoutes, pluginConfigs);
+            RoutePluginSnapshot previous = pluginSnapshotRef.getAndSet(nextSnapshot);
+            if (previous != null && previous != nextSnapshot) {
+                previous.closeAll();
+            }
+            log.info("可复用插件组合模板已热更新: templateCount={}, routeCount={}",
+                    nextSnapshot.pluginConfigs().size(), currentRoutes.size());
+        });
+    }
+
+    /** 路由落盘前预编译插件快照并组装新过滤器链；落盘成功后原子切换并释放旧快照，落盘失败则释放候选快照。 */
+    private RouteTableManager.PreparedPublish prepareRoutePublish(
+            RouteMatcher nextMatcher, List<RouteConfig> normalized) {
+        RoutePluginSnapshot nextSnapshot = pluginCompiler.compile(
+                normalized, pluginSnapshotRef.get().pluginConfigs());
+        List<Filter> nextFilters;
+        try {
+            nextFilters = assembleFilters(nextMatcher);
+        } catch (RuntimeException | Error ex) {
+            nextSnapshot.closeAll();
+            throw ex;
+        }
+        return new RouteTableManager.PreparedPublish() {
+            @Override
+            public void commit() {
+                RoutePluginSnapshot previous = pluginSnapshotRef.getAndSet(nextSnapshot);
+                StaticUpstreamCluster.rebuild(normalized);
+                configManager.replacePluginConfigs(configurablePlugins(nextFilters));
+                filters.set(nextFilters);
+                drainStreams("路由已变更", entry -> !streamCoordinator.isRouteCurrent(entry));
+                watchServices(normalized);
+                if (previous != null && previous != nextSnapshot) {
+                    previous.closeAll();
+                }
+            }
+
+            @Override
+            public void abort() {
+                nextSnapshot.closeAll();
+            }
         };
     }
 
@@ -420,8 +492,26 @@ public class GatewayRuntime {
     /** 释放运行时持有的定时任务、插件资源、持久存储连接池和出站连接池。 */
     public void close() {
         streamCoordinator.stop();
+        RoutePluginSnapshot activePlugins = pluginSnapshotRef.getAndSet(RoutePluginSnapshot.empty());
+        if (activePlugins != null) {
+            activePlugins.closeAll();
+        }
+        pluginRegistry.close();
         assembler.close();
         LoadBalancerFactory.shutdown();
+        proxyClient.close();
+        routeOverlayStore.operations().close();
+        instanceIsolationStore.close();
+        configActionStore.close();
+    }
+
+    private void closeResourcesQuietly() {
+        RoutePluginSnapshot activePlugins = pluginSnapshotRef.getAndSet(RoutePluginSnapshot.empty());
+        if (activePlugins != null) {
+            activePlugins.closeAll();
+        }
+        pluginRegistry.close();
+        assembler.close();
         proxyClient.close();
         routeOverlayStore.operations().close();
         instanceIsolationStore.close();
@@ -454,7 +544,8 @@ public class GatewayRuntime {
                 loadBalancer.get(),
                 metricsRegistry,
                 filterSettings.getCircuitBreaker().isEnabled() ? circuitBreaker : null,
-                instanceIsolationStore));
+                instanceIsolationStore,
+                pluginSnapshotRef::get));
     }
 
     private void rebuildFilters() {

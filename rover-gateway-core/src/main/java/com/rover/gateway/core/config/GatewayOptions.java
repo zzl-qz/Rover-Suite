@@ -1,8 +1,15 @@
 package com.rover.gateway.core.config;
 
 import com.rover.common.db.DatabaseConfig;
+import com.rover.common.spi.plugin.RoutePlugin;
+import com.rover.common.spi.plugin.RoutePluginFactory;
+import com.rover.common.util.Checks;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
 
 /**
  * Gateway 运行期传输、连接池、流控与长连接准入的不可变强类型配置。
@@ -32,7 +39,42 @@ public record GatewayOptions(
         int streamConnectBurst,
         int streamRetryAfterSeconds,
         List<String> trustedProxies,
-        DatabaseConfig storage) {
+        DatabaseConfig storage,
+        Map<String, Map<String, Map<String, Object>>> pluginConfigs,
+        List<RoutePluginFactory> customPlugins) {
+
+    /** 兼容旧 22 参构造器（未配置 pluginConfigs / customPlugins）。 */
+    public GatewayOptions(
+            String ioTransport,
+            int bizThreads,
+            int maxInflight,
+            int inboundIdleTimeoutSeconds,
+            int requestIdleTimeoutSeconds,
+            boolean dispatchOnEventLoop,
+            String proxyOutbound,
+            int maxConnectionsPerEventLoop,
+            int maxPendingAcquires,
+            int outboundIdleTimeoutSeconds,
+            int streamIdleTimeoutSeconds,
+            int maxSseConnections,
+            int maxWebSocketConnections,
+            int webSocketMaxFramePayloadBytes,
+            long streamDrainJitterMillis,
+            long streamReconcileIntervalMillis,
+            int maxStreamsPerIp,
+            int streamConnectRatePerSecond,
+            int streamConnectBurst,
+            int streamRetryAfterSeconds,
+            List<String> trustedProxies,
+            DatabaseConfig storage) {
+        this(ioTransport, bizThreads, maxInflight, inboundIdleTimeoutSeconds, requestIdleTimeoutSeconds,
+                dispatchOnEventLoop, proxyOutbound, maxConnectionsPerEventLoop, maxPendingAcquires,
+                outboundIdleTimeoutSeconds, streamIdleTimeoutSeconds, maxSseConnections,
+                maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
+                streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
+                streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
+                Map.of(), List.of());
+    }
 
     public GatewayOptions {
         ioTransport = normalizeOrDefault(ioTransport, "auto");
@@ -64,6 +106,8 @@ public record GatewayOptions(
         streamRetryAfterSeconds = GatewayDefaults.positiveOrDefault(
                 streamRetryAfterSeconds, GatewayDefaults.STREAM_RETRY_AFTER_SECONDS);
         trustedProxies = trustedProxies == null ? List.of() : List.copyOf(trustedProxies);
+        pluginConfigs = copyPluginConfigs(pluginConfigs);
+        customPlugins = customPlugins == null || customPlugins.isEmpty() ? List.of() : List.copyOf(customPlugins);
     }
 
     /** 全出厂默认值，不读取任何 JVM 系统属性。 */
@@ -168,6 +212,53 @@ public record GatewayOptions(
         return result;
     }
 
+    private static Map<String, Map<String, Map<String, Object>>> copyPluginConfigs(
+            Map<String, Map<String, Map<String, Object>>> source) {
+        if (source == null || source.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Map<String, Map<String, Object>>> copied = new LinkedHashMap<>(source.size());
+        for (Map.Entry<String, Map<String, Map<String, Object>>> entry : source.entrySet()) {
+            Map<String, Map<String, Object>> bundle = new LinkedHashMap<>();
+            if (entry.getValue() != null) {
+                for (Map.Entry<String, Map<String, Object>> pluginEntry : entry.getValue().entrySet()) {
+                    bundle.put(pluginEntry.getKey(), copyPluginMap(pluginEntry.getValue()));
+                }
+            }
+            copied.put(entry.getKey(), Collections.unmodifiableMap(bundle));
+        }
+        return Collections.unmodifiableMap(copied);
+    }
+
+    private static Map<String, Object> copyPluginMap(Map<String, Object> source) {
+        if (source == null || source.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> copied = new LinkedHashMap<>(source.size());
+        for (Map.Entry<String, Object> entry : source.entrySet()) {
+            copied.put(entry.getKey(), deepCopyPluginValue(entry.getValue()));
+        }
+        return Collections.unmodifiableMap(copied);
+    }
+
+    private static Object deepCopyPluginValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            Map<Object, Object> copied = new LinkedHashMap<>(map.size());
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                copied.put(entry.getKey(), deepCopyPluginValue(entry.getValue()));
+            }
+            return Collections.unmodifiableMap(copied);
+        }
+        if (value instanceof List<?> list) {
+            List<Object> copied = new ArrayList<>(list.size());
+            for (Object item : list) {
+                copied.add(deepCopyPluginValue(item));
+            }
+            return Collections.unmodifiableList(copied);
+        }
+        return value;
+    }
+
     public static final class Builder {
         private String ioTransport = "auto";
         private int bizThreads = GatewayDefaults.defaultBizThreads();
@@ -191,6 +282,8 @@ public record GatewayOptions(
         private int streamRetryAfterSeconds = GatewayDefaults.STREAM_RETRY_AFTER_SECONDS;
         private List<String> trustedProxies = List.of();
         private DatabaseConfig storage;
+        private Map<String, Map<String, Map<String, Object>>> pluginConfigs = Map.of();
+        private List<RoutePluginFactory> customPlugins = new ArrayList<>();
 
         private Builder() {
         }
@@ -218,6 +311,8 @@ public record GatewayOptions(
             this.streamRetryAfterSeconds = source.streamRetryAfterSeconds;
             this.trustedProxies = source.trustedProxies;
             this.storage = source.storage;
+            this.pluginConfigs = source.pluginConfigs;
+            this.customPlugins = new ArrayList<>(source.customPlugins);
         }
 
         public Builder ioTransport(String value) {
@@ -330,6 +425,29 @@ public record GatewayOptions(
             return this;
         }
 
+        public Builder pluginConfigs(Map<String, Map<String, Map<String, Object>>> value) {
+            this.pluginConfigs = value == null ? Map.of() : value;
+            return this;
+        }
+
+        public Builder customPlugins(List<RoutePluginFactory> value) {
+            this.customPlugins = value == null ? new ArrayList<>() : new ArrayList<>(value);
+            return this;
+        }
+
+        public Builder registerPlugin(RoutePluginFactory factory) {
+            Checks.isNotNull(factory, () -> new IllegalArgumentException("插件工厂不能为空"));
+            this.customPlugins.add(factory);
+            return this;
+        }
+
+        public Builder registerPlugin(
+                String name,
+                int priority,
+                Function<Map<String, Object>, RoutePlugin> creator) {
+            return registerPlugin(RoutePluginFactory.of(name, priority, creator));
+        }
+
         public GatewayOptions build() {
             return new GatewayOptions(
                     ioTransport, bizThreads, maxInflight, inboundIdleTimeoutSeconds, requestIdleTimeoutSeconds,
@@ -337,7 +455,8 @@ public record GatewayOptions(
                     outboundIdleTimeoutSeconds, streamIdleTimeoutSeconds, maxSseConnections,
                     maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
                     streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
-                    streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage);
+                    streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
+                    pluginConfigs, customPlugins);
         }
     }
 }

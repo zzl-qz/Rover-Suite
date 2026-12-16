@@ -47,6 +47,7 @@ public class RouteValidator {
             if (route == null) {
                 continue;
             }
+            validateRawPlugins(route);
             RouteConfig copy = copyRoute(route);
             if (copy.getId() != null && !ids.add(copy.getId())) {
                 throw new IllegalArgumentException("路由 id 重复: " + copy.getId());
@@ -89,6 +90,30 @@ public class RouteValidator {
         }
         validateStickyHeader(route);
         validateTimeouts(route);
+    }
+
+    /** 路由级 plugins 基本形态校验：插件名必须非空字符串，配置值必须为 Map 对象（允许 null 视为空配置）。 */
+    @SuppressWarnings("rawtypes")
+    private void validateRawPlugins(RouteConfig route) {
+        Map rawPlugins = route.getPlugins();
+        if (rawPlugins == null || rawPlugins.isEmpty()) {
+            return;
+        }
+        String label = route.getId() != null && !route.getId().isBlank()
+                ? route.getId()
+                : String.valueOf(route.getBusinessPrefix());
+        for (Object item : rawPlugins.entrySet()) {
+            Map.Entry entry = (Map.Entry) item;
+            Object key = entry.getKey();
+            if (!(key instanceof String pluginName) || pluginName.isBlank()) {
+                throw new IllegalArgumentException("路由 '" + label + "' 的 plugins 插件名不能为空");
+            }
+            Object value = entry.getValue();
+            if (value != null && !(value instanceof Map<?, ?>)) {
+                throw new IllegalArgumentException(
+                        "路由 '" + label + "' 的插件 '" + pluginName + "' 配置必须是对象(Map)");
+            }
+        }
     }
 
     /** 路由级超时：null 沿用全局；请求超时必须为正，流空闲超时允许 0（不限制）。 */

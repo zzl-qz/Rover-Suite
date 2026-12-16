@@ -210,6 +210,12 @@ public class RouteOverlayStore {
         if (route.getStreamIdleTimeoutSeconds() != null) {
             row.put(RouteField.STREAM_IDLE_TIMEOUT_SECONDS.jsonName(), route.getStreamIdleTimeoutSeconds());
         }
+        if (route.getPluginConfigId() != null && !route.getPluginConfigId().isBlank()) {
+            row.put(RouteField.PLUGIN_CONFIG_ID.jsonName(), route.getPluginConfigId());
+        }
+        if (route.getPlugins() != null && !route.getPlugins().isEmpty()) {
+            row.put(RouteField.PLUGINS.jsonName(), copyPluginsForRow(route.getPlugins()));
+        }
         return row;
     }
 
@@ -242,6 +248,8 @@ public class RouteOverlayStore {
             route.setStripPrefix(blankToNull(text(row.get(RouteField.STRIP_PREFIX.jsonName()))));
             route.setRequestTimeoutMillis(optionalInt(row, RouteField.REQUEST_TIMEOUT_MILLIS));
             route.setStreamIdleTimeoutSeconds(optionalInt(row, RouteField.STREAM_IDLE_TIMEOUT_SECONDS));
+            route.setPluginConfigId(blankToNull(text(row.get(RouteField.PLUGIN_CONFIG_ID.jsonName()))));
+            route.setPlugins(toPlugins(row.get(RouteField.PLUGINS.jsonName())));
             routes.add(route);
         }
         return routes;
@@ -366,5 +374,71 @@ public class RouteOverlayStore {
             }
         }
         return urls;
+    }
+
+    private static Map<String, Map<String, Object>> copyPluginsForRow(Map<String, Map<String, Object>> plugins) {
+        Map<String, Map<String, Object>> result = new LinkedHashMap<>(plugins.size());
+        for (Map.Entry<String, Map<String, Object>> entry : plugins.entrySet()) {
+            String key = text(entry.getKey());
+            if (key.isEmpty()) {
+                continue;
+            }
+            result.put(key, copyPluginConfigMap(entry.getValue()));
+        }
+        return result;
+    }
+
+    private static Map<String, Map<String, Object>> toPlugins(Object raw) {
+        Map<String, Map<String, Object>> result = new LinkedHashMap<>();
+        if (raw == null) {
+            return result;
+        }
+        if (!(raw instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException(RouteField.PLUGINS.jsonName() + " 必须是对象（以插件名为键）");
+        }
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            String pluginName = text(entry.getKey());
+            if (pluginName.isEmpty()) {
+                throw new IllegalArgumentException(RouteField.PLUGINS.jsonName() + " 的插件名不能为空");
+            }
+            Object value = entry.getValue();
+            if (value == null) {
+                result.put(pluginName, new LinkedHashMap<>());
+            } else if (value instanceof Map<?, ?> configMap) {
+                result.put(pluginName, copyPluginConfigMap(configMap));
+            } else {
+                throw new IllegalArgumentException("插件 '" + pluginName + "' 的配置必须是对象");
+            }
+        }
+        return result;
+    }
+
+    private static Map<String, Object> copyPluginConfigMap(Map<?, ?> source) {
+        Map<String, Object> copy = new LinkedHashMap<>();
+        if (source == null || source.isEmpty()) {
+            return copy;
+        }
+        for (Map.Entry<?, ?> entry : source.entrySet()) {
+            copy.put(String.valueOf(entry.getKey()), deepCopyPluginValue(entry.getValue()));
+        }
+        return copy;
+    }
+
+    private static Object deepCopyPluginValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> copy = new LinkedHashMap<>(map.size());
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                copy.put(String.valueOf(entry.getKey()), deepCopyPluginValue(entry.getValue()));
+            }
+            return copy;
+        }
+        if (value instanceof List<?> list) {
+            List<Object> copy = new ArrayList<>(list.size());
+            for (Object item : list) {
+                copy.add(deepCopyPluginValue(item));
+            }
+            return copy;
+        }
+        return value;
     }
 }

@@ -12,6 +12,8 @@ public enum RouteField {
     STRIP_PREFIX("stripPrefix"),
     REQUEST_TIMEOUT_MILLIS("requestTimeoutMillis"),
     STREAM_IDLE_TIMEOUT_SECONDS("streamIdleTimeoutSeconds"),
+    PLUGIN_CONFIG_ID("pluginConfigId"),
+    PLUGINS("plugins"),
 
     /** targets 数组内单个元素的字段名。 */
     TARGET_SERVICE_NAME("serviceName"),

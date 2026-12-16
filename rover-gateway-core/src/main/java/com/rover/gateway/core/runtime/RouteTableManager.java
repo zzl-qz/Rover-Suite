@@ -22,6 +22,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -39,12 +40,23 @@ public class RouteTableManager {
     public static final int MAX_APPLIED_HISTORY = 5;
 
     /**
-     * 路由落盘前的预构建钩子：在提交持久存储之前完成所有可能失败的运行态构建（如组装新过滤器链），
-     * 返回一个落盘成功后立即执行的无副作用发布动作。
+     * 预构建完成后的提交/回滚句柄：DB 事务提交成功后执行 {@link #commit()} 原子切换内存态，
+     * 若 DB 提交失败则执行 {@link #abort()} 立即释放候选快照资源，避免泄漏。
+     */
+    public interface PreparedPublish {
+        void commit();
+
+        default void abort() {
+        }
+    }
+
+    /**
+     * 路由落盘前的预构建钩子：在提交持久存储之前完成所有可能失败的运行态构建（如编译路由插件、组装新过滤器链），
+     * 返回落盘成功后提交、失败后释放资源的 {@link PreparedPublish} 句柄。
      */
     @FunctionalInterface
     public interface RoutePublisher {
-        Runnable preparePublish(RouteMatcher nextMatcher, List<RouteConfig> normalized);
+        PreparedPublish preparePublish(RouteMatcher nextMatcher, List<RouteConfig> normalized);
     }
 
     private record VersionedRoutes(int revision, List<RouteConfig> routes) {
@@ -265,6 +277,48 @@ public class RouteTableManager {
         return commitChange(expectedRevision, operationId, hash, current, "目标权重已更新并落盘");
     }
 
+    /** 单路由插件编排热更新：走统一幂等回执、乐观锁、预编译校验、事务落盘与历史快照协议。 */
+    public synchronized RouteChangeResult updateRoutePlugins(
+            int expectedRevision,
+            String operationId,
+            String routeKey,
+            String pluginConfigId,
+            Map<String, Map<String, Object>> plugins) {
+        String normalizedKey = routeKey == null ? "" : routeKey.trim();
+        String normalizedConfigId = pluginConfigId == null || pluginConfigId.isBlank() ? "" : pluginConfigId.trim();
+        Map<String, Map<String, Object>> effectivePlugins = plugins == null ? Map.of() : plugins;
+        String hash = requestHash(
+                "UPDATE_ROUTE_PLUGINS",
+                expectedRevision,
+                List.of(normalizedKey, normalizedConfigId, effectivePlugins));
+        RouteChangeResult replayed = replayOf(operationId, hash);
+        if (replayed != null) {
+            return replayed;
+        }
+        Checks.isNotBlank(normalizedKey, () -> new IllegalArgumentException("routeId 或 businessPrefix 不能为空"));
+
+        List<RouteConfig> current = new ArrayList<>(getRouteMatcher().listRoutes());
+        boolean matched = false;
+        for (int i = 0; i < current.size(); i++) {
+            RouteConfig route = current.get(i);
+            if (!normalizedKey.equals(route.getId()) && !normalizedKey.equals(route.getBusinessPrefix())) {
+                continue;
+            }
+            RouteConfig copy = RouteValidator.copyRoute(route);
+            copy.setPluginConfigId(normalizedConfigId.isEmpty() ? null : normalizedConfigId);
+            copy.setPlugins(plugins == null ? new LinkedHashMap<>() : plugins);
+            current.set(i, copy);
+            matched = true;
+            break;
+        }
+        if (!matched) {
+            String message = "未找到路由: " + normalizedKey;
+            recordRejection(operationId, hash, OperationStatus.REJECTED, message);
+            throw new IllegalArgumentException(message);
+        }
+        return commitChange(expectedRevision, operationId, hash, current, "路由插件已热更新并落盘");
+    }
+
     /** 统一变更协议：幂等重放 → 乐观锁 → 校验 → 预构建 → 事务落盘 → 原子发布 → 记账。 */
     private RouteChangeResult commitChange(int expectedRevision, String operationId, String requestHash,
                                            List<RouteConfig> routes, String message) {
@@ -290,17 +344,28 @@ public class RouteTableManager {
         assignIdentities(normalized, getRouteMatcher().listRoutes(), false);
         rejectInvalidatedIsolations(normalized);
         RouteMatcher nextMatcher = new RouteMatcher(normalized);
-        Runnable publishRuntime = publisher.preparePublish(nextMatcher, normalized);
+        PreparedPublish publishRuntime;
+        try {
+            publishRuntime = publisher.preparePublish(nextMatcher, normalized);
+        } catch (IllegalArgumentException ex) {
+            recordRejection(operationId, requestHash, OperationStatus.REJECTED, ex.getMessage());
+            throw ex;
+        }
 
         int nextRevision = revision + 1;
         long now = routeOverlayStore.operations().now();
-        routeOverlayStore.operations().commit(
-                currentState(),
-                new RouteOverlayStore.AppliedState(nextRevision, operationId, now, normalized),
-                receipt(operationId, requestHash, OperationStatus.APPLIED, nextRevision, message, now, normalized));
+        try {
+            routeOverlayStore.operations().commit(
+                    currentState(),
+                    new RouteOverlayStore.AppliedState(nextRevision, operationId, now, normalized),
+                    receipt(operationId, requestHash, OperationStatus.APPLIED, nextRevision, message, now, normalized));
+        } catch (RuntimeException | Error ex) {
+            publishRuntime.abort();
+            throw ex;
+        }
 
         routeMatcherRef.set(nextMatcher);
-        publishRuntime.run();
+        publishRuntime.commit();
 
         revision = nextRevision;
         appliedOperationId = operationId == null ? "" : operationId;
