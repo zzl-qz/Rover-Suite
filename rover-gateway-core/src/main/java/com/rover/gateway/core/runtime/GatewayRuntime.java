@@ -1,5 +1,6 @@
 package com.rover.gateway.core.runtime;
 
+import com.rover.common.model.ServiceInstance;
 import com.rover.common.spi.discovery.ServiceDiscovery;
 import com.rover.common.spi.discovery.ServiceDiscoveryStatus;
 import com.rover.common.spi.filter.Filter;
@@ -14,9 +15,13 @@ import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
 import com.rover.gateway.core.filter.GatewayFilterAssembler;
+import com.rover.gateway.core.filter.UpstreamSelector;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.circuit.InstanceCircuitBreaker;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
+import com.rover.gateway.core.health.ActiveHealthChecker;
+import com.rover.gateway.core.health.HealthCheckSettings;
+import com.rover.gateway.core.health.InstanceHealthTracker;
 import com.rover.gateway.core.loadbalance.LoadBalancerFactory;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
 import com.rover.gateway.core.metrics.MetricsRegistry;
@@ -39,6 +44,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import lombok.Getter;
@@ -69,6 +75,9 @@ public class GatewayRuntime {
     private final ServiceDiscovery serviceDiscovery;
     private final GatewayFilterAssembler assembler = new GatewayFilterAssembler();
     private final InstanceCircuitBreaker circuitBreaker;
+    private final HealthCheckSettings healthCheckSettings;
+    private final InstanceHealthTracker healthTracker;
+    private final ActiveHealthChecker activeHealthChecker;
     private final GatewayRuntimeConfigManager configManager;
     private final GatewayConfigActionStore configActionStore;
     private final RouteOverlayStore routeOverlayStore;
@@ -77,6 +86,11 @@ public class GatewayRuntime {
     private final RoutePluginCompiler pluginCompiler;
     private final RouteTableManager routeTable;
     private final StreamLifecycleCoordinator streamCoordinator;
+
+    /** 优雅停机摘流标志：置 false 后 /readyz 立即返回 503，供 K8s/LB 先摘除端点。 */
+    private final AtomicBoolean acceptingTraffic = new AtomicBoolean(true);
+    /** 运行时关闭终态标志：置 true 后 /healthz 与 /readyz 均不再就绪。 */
+    private final AtomicBoolean closed = new AtomicBoolean(false);
 
     /** 当前过滤器链快照，热更新时原子替换。 */
     private final AtomicReference<List<Filter>> filters = new AtomicReference<>(List.of());
@@ -133,6 +147,24 @@ public class GatewayRuntime {
             String adminToken,
             RouteOverlayStore routeOverlayStore,
             GatewayOptions options) {
+        this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
+                serviceDiscovery, configManager, adminToken, routeOverlayStore, options,
+                HealthCheckSettings.defaults());
+    }
+
+    public GatewayRuntime(
+            int port,
+            List<RouteConfig> routes,
+            int connectTimeoutMillis,
+            int requestTimeoutMillis,
+            FilterSettings filterSettings,
+            DiscoverySettings discoverySettings,
+            ServiceDiscovery serviceDiscovery,
+            GatewayRuntimeConfigManager configManager,
+            String adminToken,
+            RouteOverlayStore routeOverlayStore,
+            GatewayOptions options,
+            HealthCheckSettings healthCheckSettings) {
         this.options = options == null ? GatewayOptions.fromSystemProperties() : options;
         this.processingPermits = this.options.maxInflight();
         this.processingGate = new Semaphore(this.processingPermits);
@@ -143,6 +175,8 @@ public class GatewayRuntime {
         this.discoveryType = this.discoverySettings.getType();
         this.filterSettings = filterSettings == null ? new FilterSettings() : filterSettings;
         this.circuitBreaker = new InstanceCircuitBreaker(this.filterSettings.getCircuitBreaker());
+        this.healthCheckSettings = healthCheckSettings == null ? HealthCheckSettings.defaults() : healthCheckSettings;
+        this.healthTracker = new InstanceHealthTracker(this.healthCheckSettings);
         this.serviceDiscovery = serviceDiscovery;
         this.configManager = configManager;
         this.routeOverlayStore = routeOverlayStore;
@@ -195,8 +229,13 @@ public class GatewayRuntime {
 
         wireMetricsSuppliers();
         StaticUpstreamCluster.rebuild(routeTable.getRouteMatcher().listRoutes());
+        this.activeHealthChecker = new ActiveHealthChecker(
+                this.healthCheckSettings, this.healthTracker, this::collectAllUpstreamInstances);
         rebuildFilters();
         this.streamCoordinator.start();
+        if (this.healthCheckSettings.enabled()) {
+            this.activeHealthChecker.start();
+        }
     }
 
     private void wireMetricsSuppliers() {
@@ -247,6 +286,25 @@ public class GatewayRuntime {
 
     public RoutePluginSnapshot currentPluginSnapshot() {
         return pluginSnapshotRef.get();
+    }
+
+    // ------------------------------------------------------------------ Kubernetes 探针与优雅摘流
+
+    /** Liveness 探针口径：只要运行时未进入终态关闭即存活（drain 期间仍返回 true，避免被 kubelet 重启）。 */
+    public boolean isLive() {
+        return !closed.get();
+    }
+
+    /** Readiness 探针口径：仅在接收流量且未关闭时就绪；调用 {@link #beginDrain()} 后立刻返回 false。 */
+    public boolean isReady() {
+        return acceptingTraffic.get() && !closed.get();
+    }
+
+    /** 立即进入优雅摘流态，使 {@code /readyz} 立刻返回 503，供 K8s/LB 摘除端点后再关闭连接。 */
+    public void beginDrain() {
+        if (acceptingTraffic.compareAndSet(true, false)) {
+            log.info("Gateway 已进入优雅摘流态 (drain)，/readyz 将立即返回 503");
+        }
     }
 
     // ------------------------------------------------------------------ 路由版本化变更（委托 RouteTableManager）
@@ -474,6 +532,7 @@ public class GatewayRuntime {
     // ------------------------------------------------------------------ 长连接排空（委托 StreamLifecycleCoordinator）
 
     public void drainLongLivedConnections(long timeoutMillis) {
+        beginDrain();
         streamCoordinator.drainAll(timeoutMillis);
     }
 
@@ -489,8 +548,15 @@ public class GatewayRuntime {
         return streamCoordinator.drainIsolatedInstance(routeUid, generation, host, port);
     }
 
-    /** 释放运行时持有的定时任务、插件资源、持久存储连接池和出站连接池。 */
+    /** 释放运行时持有的定时任务、健康检查器、插件资源、持久存储连接池和出站连接池。 */
     public void close() {
+        beginDrain();
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        if (activeHealthChecker != null) {
+            activeHealthChecker.close();
+        }
         streamCoordinator.stop();
         RoutePluginSnapshot activePlugins = pluginSnapshotRef.getAndSet(RoutePluginSnapshot.empty());
         if (activePlugins != null) {
@@ -506,6 +572,11 @@ public class GatewayRuntime {
     }
 
     private void closeResourcesQuietly() {
+        beginDrain();
+        closed.set(true);
+        if (activeHealthChecker != null) {
+            activeHealthChecker.close();
+        }
         RoutePluginSnapshot activePlugins = pluginSnapshotRef.getAndSet(RoutePluginSnapshot.empty());
         if (activePlugins != null) {
             activePlugins.closeAll();
@@ -536,16 +607,48 @@ public class GatewayRuntime {
     }
 
     private List<Filter> assembleFilters(RouteMatcher matcher) {
-        return assembler.assemble(filterSettings, new GatewayFilterAssembler.Dependencies(
-                matcher,
-                proxyClient,
-                discoveryType,
-                serviceDiscovery,
-                loadBalancer.get(),
-                metricsRegistry,
-                filterSettings.getCircuitBreaker().isEnabled() ? circuitBreaker : null,
-                instanceIsolationStore,
-                pluginSnapshotRef::get));
+        return UpstreamSelector.withHealthTracker(healthTracker, () -> assembler.assemble(
+                filterSettings,
+                new GatewayFilterAssembler.Dependencies(
+                        matcher,
+                        proxyClient,
+                        discoveryType,
+                        serviceDiscovery,
+                        loadBalancer.get(),
+                        metricsRegistry,
+                        filterSettings.getCircuitBreaker().isEnabled() ? circuitBreaker : null,
+                        instanceIsolationStore,
+                        pluginSnapshotRef::get)));
+    }
+
+    /** 收集当前所有静态与服务发现路由下的上游实例，供主动健康检查器去重探测。 */
+    private List<ServiceInstance> collectAllUpstreamInstances() {
+        List<RouteConfig> routes = routeTable.getRouteMatcher().listRoutes();
+        if (routes == null || routes.isEmpty()) {
+            return List.of();
+        }
+        List<ServiceInstance> collected = new ArrayList<>();
+        for (RouteConfig route : routes) {
+            if (route == null) {
+                continue;
+            }
+            if (discoveryType.usesServiceDiscovery() && serviceDiscovery != null
+                    && route.getTargets() != null && !route.getTargets().isEmpty()) {
+                for (RouteTarget target : route.getTargets()) {
+                    List<ServiceInstance> discovered =
+                            serviceDiscovery.getInstances(target.serviceName(), target.group());
+                    if (discovered != null) {
+                        collected.addAll(discovered);
+                    }
+                }
+            } else {
+                List<ServiceInstance> staticInstances = StaticUpstreamCluster.instancesOf(route);
+                if (staticInstances != null) {
+                    collected.addAll(staticInstances);
+                }
+            }
+        }
+        return collected;
     }
 
     private void rebuildFilters() {

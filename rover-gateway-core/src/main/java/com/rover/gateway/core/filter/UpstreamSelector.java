@@ -6,6 +6,7 @@ import com.rover.common.spi.loadbalance.LoadBalanceContext;
 import com.rover.common.spi.loadbalance.LoadBalancer;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.circuit.InstanceCircuitBreaker;
+import com.rover.gateway.core.health.InstanceHealthTracker;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteInstanceIsolationStore;
@@ -17,20 +18,25 @@ import java.net.SocketAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * 上游选择器：负责灰度版本路由、实例列表获取、路由级人工隔离、熔断过滤与负载均衡选点。
+ * 上游选择器：负责灰度版本路由、实例列表获取、路由级人工隔离、主动健康过滤、熔断过滤与负载均衡选点。
  * 同时被 {@link UpstreamSelectFilter}（首次选点）和 {@link ProxyForwardFilter}（连不上换台重试）复用。
  */
 @Slf4j
 public class UpstreamSelector {
+
+    /** 仅在过滤器链装配阶段临时传递运行时健康追踪器，构造后固化为 final 字段，热路径零 ThreadLocal 访问。 */
+    private static final ThreadLocal<InstanceHealthTracker> SCOPED_HEALTH_TRACKER = new ThreadLocal<>();
 
     private final DiscoveryType discoveryType;
     private final ServiceDiscovery serviceDiscovery;
     private final LoadBalancer loadBalancer;
     private final InstanceCircuitBreaker circuitBreaker;
     private final RouteInstanceIsolationStore isolationStore;
+    private final InstanceHealthTracker healthTracker;
 
     public UpstreamSelector(
             DiscoveryType discoveryType,
@@ -38,11 +44,42 @@ public class UpstreamSelector {
             LoadBalancer loadBalancer,
             InstanceCircuitBreaker circuitBreaker,
             RouteInstanceIsolationStore isolationStore) {
+        this(discoveryType, serviceDiscovery, loadBalancer, circuitBreaker, isolationStore,
+                SCOPED_HEALTH_TRACKER.get());
+    }
+
+    public UpstreamSelector(
+            DiscoveryType discoveryType,
+            ServiceDiscovery serviceDiscovery,
+            LoadBalancer loadBalancer,
+            InstanceCircuitBreaker circuitBreaker,
+            RouteInstanceIsolationStore isolationStore,
+            InstanceHealthTracker healthTracker) {
         this.discoveryType = discoveryType == null ? DiscoveryType.STATIC : discoveryType;
         this.serviceDiscovery = serviceDiscovery;
         this.loadBalancer = loadBalancer;
         this.circuitBreaker = circuitBreaker;
         this.isolationStore = isolationStore;
+        this.healthTracker = healthTracker;
+    }
+
+    /** 在当前线程装配作用域内绑定主动健康追踪器，确保通过标准装配器构造的 Selector 自动接入健康过滤。 */
+    public static <T> T withHealthTracker(InstanceHealthTracker tracker, Supplier<T> action) {
+        InstanceHealthTracker previous = SCOPED_HEALTH_TRACKER.get();
+        if (tracker == null) {
+            SCOPED_HEALTH_TRACKER.remove();
+        } else {
+            SCOPED_HEALTH_TRACKER.set(tracker);
+        }
+        try {
+            return action.get();
+        } finally {
+            if (previous == null) {
+                SCOPED_HEALTH_TRACKER.remove();
+            } else {
+                SCOPED_HEALTH_TRACKER.set(previous);
+            }
+        }
     }
 
     /** 动态路由先按权重与粘性键选定版本目标；静态路由没有版本概念，返回 null。 */
@@ -71,6 +108,13 @@ public class UpstreamSelector {
         }
 
         List<ServiceInstance> candidates = applyIsolation(route, target, instances);
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        candidates = applyHealthFilter(candidates, clusterKey);
+        if (candidates.isEmpty()) {
+            return null;
+        }
         candidates = applyCircuitAndExclude(candidates, exclude);
         if (candidates == null) {
             return exclude.isEmpty() ? ChosenUpstream.allOpen(target) : null;
@@ -95,8 +139,33 @@ public class UpstreamSelector {
         if (instances == null || instances.isEmpty()) {
             return false;
         }
-        List<ServiceInstance> candidates = applyCircuitAndExclude(instances, Set.of(hostPortOf(chosen)));
+        List<ServiceInstance> candidates = applyIsolation(route, target, instances);
+        if (candidates == null || candidates.isEmpty()) {
+            return false;
+        }
+        candidates = applyHealthFilter(candidates, clusterKeyOf(route, target));
+        if (candidates.isEmpty()) {
+            return false;
+        }
+        candidates = applyCircuitAndExclude(candidates, Set.of(hostPortOf(chosen)));
         return candidates != null && !candidates.isEmpty();
+    }
+
+    /**
+     * 主动健康检查过滤：所有实例健康时直接原样返回（零分配、零锁）；
+     * 若全部候选实例均被主动健康检查标记为 UNHEALTHY，则与熔断语义保持一致直接返回空列表（上层回 503）并打印告警。
+     */
+    List<ServiceInstance> applyHealthFilter(List<ServiceInstance> candidates, String clusterKey) {
+        if (healthTracker == null || !healthTracker.hasUnhealthy() || candidates == null || candidates.isEmpty()) {
+            return candidates;
+        }
+        List<ServiceInstance> healthy = healthTracker.filterHealthy(candidates);
+        if (healthy.isEmpty()) {
+            log.warn("所有候选上游实例均处于主动健康检查 UNHEALTHY 状态，拒绝选点: clusterKey={}, total={}",
+                    clusterKey, candidates.size());
+            return List.of();
+        }
+        return healthy;
     }
 
     /** 路由级人工/Agent 实例隔离优先于发现健康状态与熔断恢复；存储不可读时 fail-closed。 */

@@ -9,18 +9,25 @@ import com.rover.gateway.core.proxy.InboundBodyPipe;
 import com.rover.gateway.core.runtime.GatewayRuntime;
 import com.rover.gateway.core.trace.TracePhase;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.TooLongFrameException;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpContent;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
@@ -47,6 +54,13 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     /** 429 掉的那一下，后续 chunk 丢掉，别灌进上一个请求的管道。 */
     private static final AttributeKey<Boolean> DRAIN =
             AttributeKey.valueOf("rover.inbound.drain");
+
+    private static final String HEALTHZ_PATH = "/healthz";
+    private static final String READYZ_PATH = "/readyz";
+    private static final byte[] HEALTHZ_UP_BODY = "{\"status\":\"UP\"}".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] HEALTHZ_DOWN_BODY = "{\"status\":\"DOWN\"}".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] READYZ_READY_BODY = "{\"status\":\"READY\"}".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] READYZ_DRAINING_BODY = "{\"status\":\"DRAINING\"}".getBytes(StandardCharsets.UTF_8);
 
     private final GatewayRuntime runtime;
     private final GatewayManageApi manageApi;
@@ -154,6 +168,11 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             return;
         }
 
+        // Kubernetes 存活/就绪探针：无需管理口鉴权、不占用业务在途许可、普通路径零额外分配
+        if (handleHealthProbeIfMatched(ctx, request, requestPath)) {
+            return;
+        }
+
         InboundRequestStall.arm(ctx.channel(), requestIdleTimeoutSeconds);
 
         // 管理口请求：等完整 body 到达后再同步交给 GatewayManageApi
@@ -170,6 +189,41 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         }
 
         dispatchBusinessRequest(ctx, request, requestPath);
+    }
+
+    private boolean handleHealthProbeIfMatched(
+            ChannelHandlerContext ctx, HttpRequest request, String requestPath) {
+        if (!HttpMethod.GET.equals(request.method())) {
+            return false;
+        }
+        if (HEALTHZ_PATH.equals(requestPath)) {
+            boolean live = runtime.isLive();
+            writeProbeResponse(
+                    ctx,
+                    live ? HttpResponseStatus.OK : HttpResponseStatus.SERVICE_UNAVAILABLE,
+                    live ? HEALTHZ_UP_BODY : HEALTHZ_DOWN_BODY);
+            return true;
+        }
+        if (READYZ_PATH.equals(requestPath)) {
+            boolean ready = runtime.isReady();
+            writeProbeResponse(
+                    ctx,
+                    ready ? HttpResponseStatus.OK : HttpResponseStatus.SERVICE_UNAVAILABLE,
+                    ready ? READYZ_READY_BODY : READYZ_DRAINING_BODY);
+            return true;
+        }
+        return false;
+    }
+
+    private void writeProbeResponse(ChannelHandlerContext ctx, HttpResponseStatus status, byte[] body) {
+        FullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, status, Unpooled.wrappedBuffer(body));
+        response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_JSON_UTF8);
+        response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
+        response.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-store");
+        ctx.writeAndFlush(response);
+        releaseOccupy(ctx.channel());
+        ctx.channel().attr(DRAIN).set(Boolean.TRUE);
     }
 
     private void rejectPipelined(ChannelHandlerContext ctx, HttpRequest request, String requestPath) {
