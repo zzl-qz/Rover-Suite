@@ -2,6 +2,7 @@ package com.rover.gateway.core.proxy;
 
 import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.server.IoTransport;
+import com.rover.gateway.core.tls.OutboundTlsSupport;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
@@ -38,6 +39,7 @@ final class WebSocketProxyClient {
 
     private static final int HANDSHAKE_AGGREGATOR_MAX_BYTES = 8192;
     private static final int DEFAULT_WS_PORT = 80;
+    private static final int DEFAULT_WSS_PORT = 443;
     private static final long DRAIN_POLL_INTERVAL_MILLIS = 20L;
 
     private final int connectTimeoutMillis;
@@ -49,6 +51,7 @@ final class WebSocketProxyClient {
     private final IoTransport ioTransport;
     private final LongLivedRegistry registry;
     private final StreamAdmission admission;
+    private final OutboundTlsSupport.Holder outboundTls;
     private final AtomicInteger activeConnections = new AtomicInteger();
     private final Set<WebSocketRelaySession> sessions = ConcurrentHashMap.newKeySet();
     private volatile EventLoopGroup fallbackGroup;
@@ -58,6 +61,7 @@ final class WebSocketProxyClient {
         GatewayOptions effective = options == null ? GatewayOptions.fromSystemProperties() : options;
         this.registry = registry;
         this.admission = admission;
+        this.outboundTls = OutboundTlsSupport.resolveOrDefault();
         this.connectTimeoutMillis = connectTimeoutMillis;
         this.handshakeTimeoutMillis = handshakeTimeoutMillis;
         this.ioTransport = IoTransport.resolve(effective.ioTransport());
@@ -271,11 +275,19 @@ final class WebSocketProxyClient {
             CompletableFuture<HttpProxyClient.ProxyResult> result) {
         try {
             URI target = URI.create(targetUrl);
-            if (!"http".equalsIgnoreCase(target.getScheme()) || target.getHost() == null) {
+            String scheme = target.getScheme();
+            if (scheme == null || target.getHost() == null) {
                 throw new IllegalArgumentException(
-                        "WebSocket proxy currently supports http:// (ws://) upstreams only");
+                        "WebSocket proxy supports http/https (ws/wss) upstreams only");
             }
-            return URI.create("ws" + targetUrl.substring(targetUrl.indexOf(':')));
+            if ("http".equalsIgnoreCase(scheme) || "ws".equalsIgnoreCase(scheme)) {
+                return URI.create("ws" + targetUrl.substring(targetUrl.indexOf(':')));
+            }
+            if ("https".equalsIgnoreCase(scheme) || "wss".equalsIgnoreCase(scheme)) {
+                return URI.create("wss" + targetUrl.substring(targetUrl.indexOf(':')));
+            }
+            throw new IllegalArgumentException(
+                    "WebSocket proxy supports http/https (ws/wss) upstreams only");
         } catch (Exception error) {
             releaseReservation(slotReleased);
             writeError(clientCtx, HttpResponseStatus.BAD_GATEWAY, "Invalid WebSocket upstream");
@@ -303,7 +315,10 @@ final class WebSocketProxyClient {
         WebSocketClientHandshaker handshaker = WebSocketClientHandshakerFactory.newHandshaker(
                 upstreamUri, WebSocketVersion.V13, protocols, false, extraHeaders, maxFramePayloadBytes);
         EventLoop loop = outboundLoop(clientCtx);
-        int port = upstreamUri.getPort() > 0 ? upstreamUri.getPort() : DEFAULT_WS_PORT;
+        boolean tls = "wss".equalsIgnoreCase(upstreamUri.getScheme());
+        int port = upstreamUri.getPort() > 0
+                ? upstreamUri.getPort()
+                : (tls ? DEFAULT_WSS_PORT : DEFAULT_WS_PORT);
         Bootstrap bootstrap = new Bootstrap()
                 .group(loop)
                 .channel(ioTransport.clientChannelClass())
@@ -314,6 +329,10 @@ final class WebSocketProxyClient {
                 .handler(new ChannelInitializer<>() {
                     @Override
                     protected void initChannel(Channel channel) {
+                        if (tls) {
+                            channel.pipeline().addLast(
+                                    "ssl", outboundTls.newSslHandler(channel.alloc(), upstreamUri.getHost(), port));
+                        }
                         channel.pipeline()
                                 .addLast(new HttpClientCodec())
                                 .addLast(new HttpObjectAggregator(HANDSHAKE_AGGREGATOR_MAX_BYTES))

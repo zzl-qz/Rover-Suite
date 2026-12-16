@@ -18,9 +18,14 @@ import com.rover.gateway.core.proxy.HttpProxyClient;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteOverlayStore;
 import com.rover.gateway.core.runtime.GatewayRuntime;
+import com.rover.gateway.core.tls.GatewayAlpnHandler;
+import com.rover.gateway.core.tls.OutboundTlsSupport;
+import com.rover.gateway.core.tls.SniCertRegistry;
+import com.rover.gateway.core.tls.TlsSettings;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.http.HttpServerCodec;
@@ -82,6 +87,12 @@ public class GatewayHttpServer {
     /** 网关运行时可变状态，含路由、过滤器链、配置管理。 */
     @Getter
     private final GatewayRuntime runtime;
+
+    /** 入站多域名 SNI 证书注册表；未启用入站 TLS 时为 null（零开销明文管道）。 */
+    private final SniCertRegistry sniCertRegistry;
+
+    /** 出站 HTTPS/WSS 客户端 TLS 上下文句柄（支持随 reloadTls 原子热更新）。 */
+    private final OutboundTlsSupport.Holder outboundTlsHolder;
 
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -280,10 +291,16 @@ public class GatewayHttpServer {
                 builder.traceEnabled,
                 builder.traceSlowThresholdMillis,
                 builder.traceSampleRate);
+        TlsSettings effectiveTls = builder.tlsSettings == null
+                ? TlsSettings.outboundFromSystemProperties()
+                : builder.tlsSettings;
+        this.sniCertRegistry = effectiveTls.enabled() ? new SniCertRegistry(effectiveTls) : null;
+        this.outboundTlsHolder = OutboundTlsSupport.createHolder(effectiveTls);
+
         Path overlayPath = builder.routeOverlayPath == null
                 ? RouteOverlayStore.DEFAULT_PATH
                 : builder.routeOverlayPath;
-        this.runtime = new GatewayRuntime(
+        this.runtime = OutboundTlsSupport.withHolder(this.outboundTlsHolder, () -> new GatewayRuntime(
                 this.port,
                 builder.routes,
                 builder.connectTimeoutMillis,
@@ -294,7 +311,7 @@ public class GatewayHttpServer {
                 configManager,
                 this.adminToken,
                 new RouteOverlayStore(overlayPath, this.options.storage()),
-                this.options);
+                this.options));
         // 插件在 Runtime 构造期间注册自己的配置，随后再读取 overlay 才能恢复插件已保存的值。
         if (this.adminEnabled) {
             configManager.loadOverlayIfPresent();
@@ -318,6 +335,32 @@ public class GatewayHttpServer {
 
     public void initializeManagedState() {
         runtime.initializeManagedState();
+    }
+
+    /** 是否已启用入站 TLS（HTTPS / HTTP/2 ALPN）。 */
+    public boolean isTlsEnabled() {
+        return sniCertRegistry != null;
+    }
+
+    /** 当前生效的入站 TLS 配置；未启用入站 TLS 时返回 null。 */
+    public TlsSettings getTlsSettings() {
+        return sniCertRegistry == null ? null : sniCertRegistry.currentSettings();
+    }
+
+    /**
+     * 零停机热重载 TLS/SNI 证书与出站信任配置：
+     * 新配置中任一证书编译失败都会直接抛异常，已生效的旧证书映射不受影响。
+     */
+    public void reloadTls(TlsSettings newSettings) {
+        Checks.isNotNull(newSettings, () -> new IllegalArgumentException("TlsSettings 不能为空"));
+        if (sniCertRegistry != null) {
+            sniCertRegistry.reload(newSettings);
+            outboundTlsHolder.reload(newSettings);
+            return;
+        }
+        Checks.isTrue(!newSettings.enabled(),
+                () -> new IllegalStateException("当前 Gateway 未启用入站 TLS，无法热开启入站监听"));
+        outboundTlsHolder.reload(newSettings);
     }
 
     /** 启动服务发现、Netty 服务端并开始监听。 */
@@ -346,11 +389,13 @@ public class GatewayHttpServer {
 
             serverChannel = bootstrap.bind(bindHost, port).sync().channel();
             warnIfAdminTokenBlank();
-            log.info("Rover Gateway HTTP server listening on {}:{}, ioTransport={}, discovery={}, "
-                            + "adminEnabled={}, dispatchOnEventLoop={}, inboundIdleTimeoutSeconds={}, "
-                            + "requestIdleTimeoutSeconds={}, managePrefix={}",
-                    bindHost, port, io.name().toLowerCase(), runtime.getDiscoveryType(), adminEnabled,
-                    dispatchOnEventLoop, inboundIdleSeconds, requestIdleSeconds,
+            log.info("Rover Gateway {} server listening on {}:{}, ioTransport={}, discovery={}, "
+                            + "tlsEnabled={}, http2Enabled={}, adminEnabled={}, dispatchOnEventLoop={}, "
+                            + "inboundIdleTimeoutSeconds={}, requestIdleTimeoutSeconds={}, managePrefix={}",
+                    isTlsEnabled() ? "HTTPS" : "HTTP", bindHost, port, io.name().toLowerCase(),
+                    runtime.getDiscoveryType(), isTlsEnabled(),
+                    isTlsEnabled() && sniCertRegistry.currentSettings().http2Enabled(),
+                    adminEnabled, dispatchOnEventLoop, inboundIdleSeconds, requestIdleSeconds,
                     adminEnabled ? ManageApiPaths.PREFIX : "disabled");
         } catch (InterruptedException err) {
             Thread.currentThread().interrupt();
@@ -391,12 +436,33 @@ public class GatewayHttpServer {
     }
 
     private void initChildPipeline(SocketChannel ch, int inboundIdleSeconds) {
-        var pipeline = ch.pipeline()
-                .addLast(new HttpServerCodec())
+        if (sniCertRegistry == null) {
+            configureHttp1Pipeline(ch.pipeline(), inboundIdleSeconds);
+            return;
+        }
+        ch.pipeline()
+                .addLast("sni", sniCertRegistry.newSniHandler())
+                .addLast("alpn", new GatewayAlpnHandler(
+                        pipeline -> configureHttp1Pipeline(pipeline, inboundIdleSeconds),
+                        this::configureHttp2StreamPipeline));
+    }
+
+    private void configureHttp1Pipeline(ChannelPipeline pipeline, int inboundIdleSeconds) {
+        pipeline.addLast(new HttpServerCodec())
                 .addLast(new IdleStateHandler(inboundIdleSeconds, 0, 0, TimeUnit.SECONDS))
                 .addLast("inboundIdleCloser", new InboundIdleCloser())
                 .addLast(new HttpServerKeepAliveHandler())
                 .addLast(new CorsHandler(corsSettings));
+        addBusinessHandler(pipeline);
+    }
+
+    private void configureHttp2StreamPipeline(Channel streamChannel) {
+        ChannelPipeline pipeline = streamChannel.pipeline();
+        pipeline.addLast(new CorsHandler(corsSettings));
+        addBusinessHandler(pipeline);
+    }
+
+    private void addBusinessHandler(ChannelPipeline pipeline) {
         GatewayHttpServerHandler handler = new GatewayHttpServerHandler(
                 runtime, adminEnabled, maxContentLengthBytes);
         if (dispatchOnEventLoop) {
@@ -459,6 +525,7 @@ public class GatewayHttpServer {
         private double traceSampleRate = GatewayDefaults.TRACE_SAMPLE_RATE;
         private Boolean dispatchOnEventLoop;
         private GatewayOptions options;
+        private TlsSettings tlsSettings;
         private Path routeOverlayPath;
         private final List<RoutePluginFactory> customPlugins = new ArrayList<>();
         private Map<String, Map<String, Map<String, Object>>> pluginConfigs;
@@ -554,6 +621,12 @@ public class GatewayHttpServer {
 
         public Builder options(GatewayOptions value) {
             this.options = value;
+            return this;
+        }
+
+        /** 配置入站 TLS/SNI/HTTP2 与出站 HTTPS/WSS 信任策略（未设置或未启用时保持零开销明文 HTTP）。 */
+        public Builder tls(TlsSettings value) {
+            this.tlsSettings = value;
             return this;
         }
 

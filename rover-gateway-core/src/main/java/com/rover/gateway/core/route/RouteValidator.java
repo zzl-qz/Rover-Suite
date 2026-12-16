@@ -409,7 +409,7 @@ public class RouteValidator {
         }
     }
 
-    /** 校验 targetUrl：有主机；netty 只认 http，jdk 才放 https。 */
+    /** 校验 targetUrl：必须包含主机，netty 与 jdk 出站均支持 http/https。 */
     private void validateTargetUrl(String targetUrl) {
         try {
             URI uri = URI.create(targetUrl);

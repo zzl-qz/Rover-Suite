@@ -3,6 +3,7 @@ package com.rover.gateway.core.proxy;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.server.IoTransport;
+import com.rover.gateway.core.tls.OutboundTlsSupport;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -64,6 +65,7 @@ final class NettyUpstreamClient {
     private final IoTransport ioTransport;
     private final LongLivedRegistry registry;
     private final StreamAdmission admission;
+    private final OutboundTlsSupport.Holder outboundTls;
     private final ConcurrentHashMap<PoolKey, FixedChannelPool> pools = new ConcurrentHashMap<>();
     private volatile EventLoopGroup fallbackGroup;
 
@@ -73,6 +75,7 @@ final class NettyUpstreamClient {
         GatewayOptions effective = options == null ? GatewayOptions.fromSystemProperties() : options;
         this.registry = registry;
         this.admission = admission;
+        this.outboundTls = OutboundTlsSupport.resolveOrDefault();
         this.connectTimeoutMillis = connectTimeoutMillis;
         this.requestTimeoutMillis = new AtomicLong(requestTimeoutMillis);
         this.ioTransport = IoTransport.resolve(effective.ioTransport());
@@ -166,11 +169,12 @@ final class NettyUpstreamClient {
             preAdmitted = decision.permit();
         }
 
-        int port = uri.getPort() > 0 ? uri.getPort() : 80;
+        boolean tls = "https".equalsIgnoreCase(uri.getScheme());
+        int port = uri.getPort() > 0 ? uri.getPort() : (tls ? 443 : 80);
         // 出站 Channel 优先复用入站 Channel 的 EventLoop，减少跨线程切换
         EventLoop loop = outboundLoop(clientCtx);
         FixedChannelPool pool = pools.computeIfAbsent(
-                new PoolKey(loop, uri.getHost(), port),
+                new PoolKey(loop, uri.getHost(), port, tls),
                 this::newPool);
 
         inFlight.incrementAndGet();
@@ -581,7 +585,8 @@ final class NettyUpstreamClient {
                 .remoteAddress(key.host, key.port);
         return new FixedChannelPool(
                 bootstrap,
-                new NettyUpstreamPoolHandler(this, idleTimeoutSeconds),
+                new NettyUpstreamPoolHandler(
+                        this, idleTimeoutSeconds, key.tls ? outboundTls : null, key.host, key.port),
                 ChannelHealthChecker.ACTIVE,
                 FixedChannelPool.AcquireTimeoutAction.FAIL,
                 connectTimeoutMillis,
@@ -641,9 +646,10 @@ final class NettyUpstreamClient {
         if (uri.getHost() == null || uri.getHost().isBlank()) {
             throw new IllegalArgumentException("missing host");
         }
-        if (uri.getScheme() != null && !"http".equalsIgnoreCase(uri.getScheme())) {
-            throw new IllegalArgumentException(
-                    "netty 出站只支持 http 上游；https 请设 rover.gateway.proxy.outbound=jdk");
+        if (uri.getScheme() != null
+                && !"http".equalsIgnoreCase(uri.getScheme())
+                && !"https".equalsIgnoreCase(uri.getScheme())) {
+            throw new IllegalArgumentException("targetUrl 只支持 http/https: " + targetUrl);
         }
         return uri;
     }
@@ -683,6 +689,6 @@ final class NettyUpstreamClient {
         return cause == null ? err : cause;
     }
 
-    private record PoolKey(EventLoop loop, String host, int port) {
+    private record PoolKey(EventLoop loop, String host, int port, boolean tls) {
     }
 }
