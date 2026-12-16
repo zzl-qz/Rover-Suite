@@ -113,6 +113,63 @@ public class AdminUserStore implements UserDetailsService {
         return hash != null && encoder.matches(DEFAULT_PASSWORD, hash);
     }
 
+    /** 当前登录账号自助修改口令：校验旧口令与新口令强度，写入 BCrypt 哈希并落审计记录。 */
+    public synchronized void changeOwnPassword(
+            String username, String currentPassword, String newPassword) {
+        Checks.isNotBlank(username, () -> new IllegalArgumentException("账号不能为空"));
+        Checks.isTrue(currentPassword != null && !currentPassword.isEmpty(),
+                () -> new IllegalArgumentException("当前口令不能为空"));
+        Checks.isTrue(newPassword != null && !newPassword.isBlank(),
+                () -> new IllegalArgumentException("新口令不能为空"));
+        Checks.inRange(
+                newPassword.length(),
+                MIN_PASSWORD_LENGTH,
+                MAX_PASSWORD_LENGTH,
+                () -> new IllegalArgumentException("新口令长度须为 12~256 字符"));
+        Checks.isTrue(!DEFAULT_PASSWORD.equals(newPassword),
+                () -> new IllegalArgumentException("新口令不能使用默认弱口令"));
+        Checks.isTrue(!newPassword.equals(currentPassword),
+                () -> new IllegalArgumentException("新口令不能与当前口令相同"));
+
+        String hash = findHash(username);
+        Account account = account(username);
+        Checks.isTrue(hash != null && account != null && account.enabled(),
+                () -> new IllegalArgumentException("账号不存在或已停用"));
+        Checks.isTrue(encoder.matches(currentPassword, hash),
+                () -> new IllegalArgumentException("当前口令不正确"));
+
+        String nextHash = encoder.encode(newPassword);
+        transaction(() -> {
+            try {
+                try (PreparedStatement update = connection.prepareStatement(
+                        "UPDATE admin_user SET password_hash=? WHERE username=?")) {
+                    update.setString(1, nextHash);
+                    update.setString(2, username);
+                    update.executeUpdate();
+                }
+                writePasswordAudit(username, account.namespace());
+                return null;
+            } catch (SQLException ex) {
+                throw new IllegalStateException("修改口令失败", ex);
+            }
+        });
+    }
+
+    private void writePasswordAudit(String username, String namespace) throws SQLException {
+        String auditSql = "INSERT INTO agent_audit("
+                + "event_kind, aggregate_id, actor, resource_namespace, payload_json, created_at"
+                + ") VALUES(?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement audit = connection.prepareStatement(auditSql)) {
+            audit.setString(1, "PASSWORD_CHANGED");
+            audit.setString(2, username);
+            audit.setString(3, AuditActor.current(username));
+            audit.setString(4, namespace);
+            audit.setString(5, "{\"selfService\":true}");
+            audit.setLong(6, System.currentTimeMillis());
+            audit.executeUpdate();
+        }
+    }
+
     public synchronized List<Account> accounts() {
         String sql = "SELECT username, roles, resource_namespace, enabled FROM admin_user ORDER BY username";
         try (Statement statement = connection.createStatement();

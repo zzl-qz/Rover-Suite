@@ -5,6 +5,8 @@ import com.rover.common.constants.HttpConstants;
 import com.rover.common.constants.ManageApiPaths;
 import com.rover.common.constants.RoverComponent;
 import com.rover.common.json.JsonCodec;
+import com.rover.common.security.StrictSecurity;
+import com.rover.common.security.TokenAuth;
 import com.rover.common.spi.discovery.ServiceDiscovery;
 import com.rover.common.spi.discovery.ServiceDiscoveryStatus;
 import com.rover.gateway.core.config.GatewayOptions;
@@ -96,6 +98,8 @@ final class ManageRuntimeHandler {
         status.put("component", RoverComponent.GATEWAY.id());
         status.put("up", true);
         status.put("port", runtime.getPort());
+        status.put("adminTokenConfigured", !TokenAuth.isBlank(runtime.getAdminToken()));
+        status.put("strictSecurity", StrictSecurity.enabled());
         status.put("discoveryType", runtime.getDiscoveryType().name());
         if (runtime.getServiceDiscovery() instanceof ServiceDiscoveryStatus discoveryStatus) {
             status.put("discovery", discoveryStatus.status());

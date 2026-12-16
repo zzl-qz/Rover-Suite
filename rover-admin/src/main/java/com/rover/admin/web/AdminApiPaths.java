@@ -38,6 +38,8 @@ public final class AdminApiPaths {
 
     /** 当前登录态与 CSRF 令牌下发。 */
     public static final String AUTH_STATUS = "/auth/status";
+    /** 当前登录账号自助修改口令。 */
+    public static final String AUTH_PASSWORD = "/auth/password";
     /** 登出。 */
     public static final String LOGOUT = "/logout";
 

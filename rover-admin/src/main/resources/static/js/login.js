@@ -9,7 +9,10 @@
     var submitBtn = document.getElementById('submitBtn');
 
     var params = new URLSearchParams(window.location.search);
-    if (params.get('error')) {
+    if (params.get('locked')) {
+        errorBanner.textContent = '连续登录失败次数过多，请 5 分钟后再试';
+        errorBanner.hidden = false;
+    } else if (params.get('error')) {
         errorBanner.hidden = false;
     }
 

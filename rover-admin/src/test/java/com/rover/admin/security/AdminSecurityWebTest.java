@@ -5,6 +5,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -92,6 +93,29 @@ class AdminSecurityWebTest {
     @Test
     void logoutRequiresPost() throws Exception {
         mockMvc.perform(get("/api/logout"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void sendsHardeningSecurityHeadersAndProtectsActuatorInfo() throws Exception {
+        mockMvc.perform(get("/login.html"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Frame-Options", "DENY"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andExpect(header().string("Content-Security-Policy", containsString("frame-ancestors 'none'")));
+
+        mockMvc.perform(get("/actuator/info"))
+                .andExpect(status().isFound())
+                .andExpect(redirectedUrl("/login.html"));
+    }
+
+    @Test
+    void rejectsPasswordChangeWithoutAuthentication() throws Exception {
+        mockMvc.perform(post("/api/auth/password")
+                        .with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"admin\",\"newPassword\":\"strong-pass-1234\"}"))
                 .andExpect(status().isUnauthorized());
     }
 }

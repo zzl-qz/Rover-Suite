@@ -354,6 +354,14 @@ public class AgentSecurityService implements AgentAccess {
         }
     }
 
+    public boolean usingDefaultPassword() {
+        return users.usesDefaultPassword();
+    }
+
+    public void changeOwnPassword(String username, String currentPassword, String newPassword) {
+        users.changeOwnPassword(username, currentPassword, newPassword);
+    }
+
     private void requireHandler() {
         boolean validHandler = alertOwner != null
                 && !alertOwner.isBlank()
