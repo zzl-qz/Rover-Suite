@@ -25,33 +25,62 @@
 
 ### 2.1 四大核心场景实测汇总
 
-#### A. 真实 Netty HTTP/1.1 Keep-Alive 端到端数据面（16 并发，每场景 24,000 请求）
+#### A. 真实 Netty HTTP/1.1 Keep-Alive 端到端数据面（进程内隔离套件：16 并发，每场景 24,000 请求）
 
 | 场景 | 链路描述 | QPS | Avg 延迟 (µs) | P50 (ms) | P95 (ms) | P99 (ms) | 非 200 错误 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1. Baseline Pass-Through** | 0 插件纯透传代理至 Netty 上游 | **12,903.6** | 1,125.2 | 0.583 | 2.906 | 8.550 | 0 |
-| **2. Multi-Plugin Pipeline** | `ip-restriction` + `key-auth` + `rate-limit` + `header-rewrite` + `response-rewrite` | **12,553.6** | 1,202.0 | 0.574 | 2.988 | 11.735 | 0 |
-| **3. Short-Circuit Mock** | `mock-response` 网关入口直接短路（0 上游往返） | **44,935.0** | 336.6 | 0.202 | 0.554 | 1.770 | 0 |
+| **1. Baseline Pass-Through** | 0 插件纯透传代理至 Netty 上游 | **48,568.7** | 313.5 | 0.299 | 0.423 | 0.614 | 0 |
+| **2. Multi-Plugin Pipeline** | `ip-restriction` + `key-auth` + `rate-limit` + `header-rewrite` + `response-rewrite` | **45,192.0** | 332.3 | 0.315 | 0.452 | 0.664 | 0 |
+| **3. Short-Circuit Mock** | `mock-response` 网关入口直接短路（0 上游往返） | **81,426.9** | 177.0 | 0.150 | 0.324 | 0.771 | 0 |
 
 **5 插件生产链路相对 0 插件透传基线的端到端开销差值（ABBA 对称采样）：**
-- **平均延迟增量**：`+76.9 µs/req`（相对 1,125.2 µs 基线约 `+6.8%`；主要来自插件请求/响应头改写、URI 前缀替换与多出的头字节编解码）
-- **P50 中位延迟差值**：`-9.2 µs/req`（与 0 插件透传处于同一亚毫秒档位 `~0.58 ms`）
-- **吞吐变化**：`-2.71%`（12,903.6 → 12,553.6 QPS，全部 24,000 请求 100% 200 OK）
-- **短路入口能力**：剥离上游网络往返后，`mock-response` 单节点本地回环吞吐达到 **44,935.0 QPS**，P50 **0.202 ms**、P99 **1.770 ms**，且上游命中数严格为 `0`。
+- **平均延迟增量**：`+18.8 µs/req`（相对 313.5 µs 基线约 `+6.0%`；主要来自插件请求/响应头改写、URI 前缀替换与多出的头字节编解码）
+- **P50 中位延迟差值**：`+15.5 µs/req`（与 0 插件透传同处 `~0.30 ms` 亚毫秒档位）
+- **吞吐变化**：`-6.95%`（48,568.7 → 45,192.0 QPS，全部 24,000 请求 100% 200 OK）
+- **短路入口能力**：剥离上游网络往返后，`mock-response` 单节点进程内回环吞吐达到 **81,426.9 QPS**，P50 **0.150 ms**、P99 **0.771 ms**，且上游命中数严格为 `0`。
 
 #### B. `RoutePluginFilter` 进程内热路径微基准（纯 CPU 路径隔离）
 
 | 基准项 | 执行次数 | 吞吐（ops/sec） | 单次耗时（ns/op） | 总耗时（ms） | 设计验证 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **0-Plugin Fast-Path** | 1,000,000 | **76,508,899** | **13.07 ns/op** | 13.1 ms | `IdentityHashMap` O(1) 定位 + 共享 `RoutePluginSnapshot.EMPTY` 零分配直接透传 |
-| **5-Plugin Compiled Chain** | 200,000 | **1,028,794** | **972.01 ns/op** | 194.4 ms | 预编译 `CompiledPlugin[]` 数组下标推进，依次执行 5 个内置插件完整逻辑 |
-| **5 插件编译链净开销** | — | — | **+958.94 ns/op（0.959 µs/req）** | — | 5 个插件完整执行（CIDR 匹配 + 恒定时间 API Key 比对 + 令牌桶 + 头/URI 改写 + 响应头登记）合计仅约 **1 µs** |
+| **0-Plugin Fast-Path** | 1,000,000 | **125,389,884** | **7.98 ns/op** | 8.0 ms | `IdentityHashMap` O(1) 定位 + 共享 `RoutePluginSnapshot.EMPTY` 零分配直接透传 |
+| **5-Plugin Chain** | 200,000 | **2,109,414** | **474.07 ns/op** | 94.8 ms | 预编译 `CompiledPlugin[]` 数组下标推进，依次执行 5 个内置插件完整逻辑 |
+| **5 插件编译链净开销** | — | — | **+466.09 ns/op（0.466 µs/req）** | — | 5 个插件完整执行（CIDR 匹配 + 恒定时间 API Key 比对 + 令牌桶 + 头/URI 改写 + 响应头登记）合计不到 **0.5 µs** |
 
-### 2.2 热路径开销拆解结论
+### 2.2 真实跨进程端到端性能摸底矩阵（A–H 全场景，串行独占 CPU）
 
-1. **零插件路由真正接近零开销**：`RoutePluginFilter` 在命中无插件路由时仅需 **13.07 ns/op**（7,650 万次/秒），无需列表拷贝、排序或 Lambda 包装，对裸转发路径几乎无感知。
-2. **预编译插件链 CPU 成本不到 1 微秒**：完整串联 5 个生产级内置插件的纯执行开销仅 **+0.959 µs/req**，远低于单次本地 TCP 回环往返与线程切换耗时（~600–1,200 µs），因此在真实代理链路中吞吐仅下降 **2.71%**。
-3. **数据面瓶颈主要在 I/O 往返与线程切换**：对比场景 3（44.9k QPS，无上游往返）与场景 1（12.9k QPS，含完整 Netty 出站连接池 + 上游往返），可见数据面主要耗时落在入站/出站编解码、EventLoop ↔ 业务线程池切换以及上游网络 RTT。
+为消除同 JVM 线程与 GC 争抢，采用 **3 个独立操作系统进程** 串行独占 CPU 实测：
+- **独立高速上游进程**：基于 Netty 4.1 原生 KQueue 的 HTTP/1.1 Keep-Alive 服务（预分配直写 `ByteBuf`，直连裸基线 **137,425 QPS**）。
+- **独立被测网关进程**：打包后的 `rover-gateway-bootstrap-1.0.0-SNAPSHOT.jar`（`-Xms512m -Xmx512m -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -Dio.netty.allocator.type=pooled -Dio.netty.leakDetection.level=disabled`，`ioTransport=auto`（KQueue）、`outbound=netty`、`accessLog=false`、`metrics=true`、`maxInflight=1024`、`maxConnectionsPerEventLoop=128`、默认 `INFO` 级别 `logback.xml`）。
+- **独立压测进程**：HTTP 场景全部使用编译后的零依赖 Rust CLI `./roverctl/target/release/roverctl bench`（`c=32`，HTTP/1.1 Keep-Alive，每组先做 25,000 次冷启动 C2 JIT 预热 + 10,000–15,000 次场景预热）；HTTPS/TLS 入站场景使用独立 JVM 的 `TlsKeepAliveBench`（`c=32`，TLS 1.3 Keep-Alive）；每次实测完成后通过 `ps -o rss=` 采样网关真实物理内存（RSS）。
+
+| 编号 | 实测场景 | 并发 | 实测请求数 | QPS | Avg (ms) | P50 (ms) | P95 (ms) | P99 (ms) | 错误/5xx | Gateway RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **A** | Direct Upstream（直连 Netty KQueue 裸基线） | 32 | 50,000 | **137,425.1** | 0.23 | 0.21 | 0.35 | 0.82 | 0 | — |
+| **B1** | Gateway 0 插件透传（`dispatchOnEventLoop=false` 默认） | 32 | 50,000 | **60,668.0** | 0.53 | 0.52 | 0.60 | **0.74** | 0 | 556.4 MiB |
+| **B2** | Gateway 0 插件透传（`dispatchOnEventLoop=true`） | 32 | 50,000 | **50,785.6** | 0.63 | **0.30** | 1.47 | 5.96 | 0 | 434.8 MiB |
+| **C1** | Gateway 5 插件生产链（`EL=false`） | 32 | 50,000 | **60,812.6** | 0.52 | 0.52 | 0.59 | **0.65** | 0 | 562.0 MiB |
+| **C2** | Gateway 5 插件生产链（`EL=true`） | 32 | 50,000 | **52,171.7** | 0.61 | **0.28** | 1.41 | 7.50 | 0 | 436.6 MiB |
+| **D1** | Gateway 全安全可观测链（5 插件 + `waf` + `jwt-auth` + W3C `traceparent`，`EL=false`） | 32 | 50,000 | **60,494.6** | 0.53 | 0.52 | 0.59 | **0.65** | 0 | 566.8 MiB |
+| **D2** | Gateway 全安全可观测链（同上，`EL=true`） | 32 | 50,000 | **46,714.5** | 0.68 | **0.28** | 1.22 | 6.25 | 0 | 443.6 MiB |
+| **E1** | 1,000 条 Radix Tree 路由规模透传（命中第 1,000 条 `:id` 路由，`EL=false`） | 32 | 50,000 | **42,536.1** | 0.75 | 0.34 | 1.38 | 4.95 | 0 | 546.8 MiB |
+| **E2** | 1,000 条 Radix Tree 路由规模透传（命中第 1,000 条 `:id` 路由，`EL=true`） | 32 | 50,000 | **56,483.9** | 0.57 | 0.39 | 1.20 | 4.64 | 0 | 603.1 MiB |
+| **F1** | HTTPS/TLS 入站代理（`EL=false`） | 32 | 50,000 | **28,139.9** | 1.09 | 0.43 | 1.88 | 7.40 | 0 | 636.6 MiB |
+| **F2** | HTTPS/TLS 入站代理（`EL=true`） | 32 | 50,000 | **31,003.8** | 0.99 | **0.36** | 3.46 | 7.96 | 0 | 490.8 MiB |
+| **G** | ReDoS 对抗载荷高并发压测（`waf` 开启 + 1,910B 近似回溯攻击载荷，`EL=true`） | 32 | 10,000 | **52,702.3** | 0.60 | **0.28** | 1.47 | 6.05 | 0 | 448.9 MiB |
+| **H1** | `mock-response` 网关纯入口短路极限（`EL=false`） | 32 | 100,000 | **113,600.6** | 0.28 | 0.28 | 0.32 | **0.36** | 0 | 567.0 MiB |
+| **H2** | `mock-response` 网关纯入口短路极限（`EL=true`） | 32 | 100,000 | **90,512.1** | 0.35 | **0.18** | 1.03 | 3.29 | 0 | 457.2 MiB |
+
+> **与历史参考样本对比**（参见 [performance-report.zh-CN.md](./performance-report.zh-CN.md)）：历史上在 2 核 Docker Desktop 容器内，旧版 JDK 出站约 `2,100 QPS`（直连保留率 `12%`），切换 Netty 出站后升至约 `6,800 QPS`（直连保留率 `40%`）；当前原生宿主机跨进程实测下，完整 7 插件安全可观测链路（`D1`）直连保留率达 **`44.0%`**（**60,495 / 137,425 QPS**），710,000 次全矩阵压测请求 **0 错误、0 5xx、0 超时**。
+
+### 2.3 热路径开销拆解与选型结论
+
+1. **零插件路由与全安全链几乎无感**：`RoutePluginFilter` 零插件快路径仅 **7.98 ns/op**（1.25 亿 ops/s）；完整 5 插件编译链纯 CPU 成本仅 **+0.466 µs/req**。在真实跨进程压测中，从 0 插件（`B1`: 60,668 QPS）叠加到 7 插件全安全可观测链（`D1`: `ip-restriction` + `waf` + `key-auth` + `jwt-auth` + `rate-limit` + `header-rewrite` + `response-rewrite` + W3C `traceparent`，60,495 QPS），端到端吞吐变化仅 **-0.29%**，P99 稳定在 **0.65 ms**。
+2. **`dispatchOnEventLoop=false` vs `true` 实测权衡**：
+   - 默认 `dispatchOnEventLoop=false` 通过 I/O 线程与业务线程池流水线解耦，在小包纯 HTTP 代理与短路场景下 **尾延迟极稳（P99 0.36–0.74 ms）且吞吐更高**（`B1` 60.7k / `H1` 113.6k QPS）；
+   - 开启 `dispatchOnEventLoop=true` 可将 **P50 中位延迟再压低约 40%**（`0.52ms → 0.28ms`、`mock` `0.28ms → 0.18ms`）、**降低约 110–145 MiB RSS 内存**，并在 **HTTPS/TLS（`F2` 31.0k vs `F1` 28.1k，+10.2%）** 与 **1,000 路由规模（`E2` 56.5k vs `E1` 42.5k）** 场景下获得更高吞吐，但高并发多连接争抢同一 EventLoop 时 P99 尾延迟波动更大。
+3. **1,000 条 Radix 路由与 ReDoS 抗性验证**：1,000 条动态 `:id` 路由下 `O(L)` 查表维持 **56,484 QPS**（`E2`）；面对 1,910 字节 SQLi/XSS 近似回溯对抗载荷，Aho-Corasick 自动机 WAF 在 32 并发下维持 **52,702 QPS、P50 0.28 ms、0 阻塞、0 5xx**。
+4. **日志级别对数据面吞吐影响巨大**：默认生产包已内置 `INFO` 级别 `logback.xml`（抑制 `io.netty` / `com.zaxxer.hikari` 为 `WARN`）；压测前排查曾发现无 `logback.xml` 时 Logback 退化为同步 `DEBUG` stdout 输出，导致吞吐被腰斩至 24–27k QPS，修复后直接提升 **2.3–2.5 倍**。
 
 ---
 
@@ -91,7 +120,7 @@ rover:
       idleTimeoutSeconds: 60
       requestIdleTimeoutSeconds: 30
     proxy:
-      # 强制 HTTP 上游走 Netty 异步流式出站池（相对 JDK HttpClient 小包吞吐提升 ~3 倍）；仅 HTTPS 上游需设为 jdk
+      # 强制 HTTP/HTTPS/WSS 上游全部走 Netty 异步流式出站池（相对 JDK HttpClient 小包吞吐提升 ~3 倍，已原生支持出站 TLS/SNI/自定义 CA 信任）
       outbound: netty
       # 按「每条 EventLoop × 每个后端 host:port」建池，默认 64。高并发少上游场景可调至 128~256，注意同时放开 OS ulimit -n
       maxConnectionsPerEventLoop: 128
