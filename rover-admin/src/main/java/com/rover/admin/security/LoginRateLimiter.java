@@ -1,5 +1,6 @@
 package com.rover.admin.security;
 
+import com.rover.common.util.Checks;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -20,6 +21,7 @@ public final class LoginRateLimiter {
     public static final int DEFAULT_MAX_FAILURES = 10;
     public static final Duration DEFAULT_WINDOW = Duration.ofMinutes(5);
     private static final int MAX_BUCKETS = 4096;
+    private static final int MAX_USERNAME_KEY_LENGTH = 64;
 
     private final int maxFailures;
     private final long windowMillis;
@@ -31,14 +33,10 @@ public final class LoginRateLimiter {
     }
 
     LoginRateLimiter(int maxFailures, Duration window, Clock clock) {
-        if (maxFailures <= 0) {
-            throw new IllegalArgumentException("maxFailures 必须为正数");
-        }
+        this.maxFailures = Checks.isPositive(maxFailures, () -> new IllegalArgumentException("maxFailures 必须为正数"));
         Objects.requireNonNull(window, "window");
-        if (window.isNegative() || window.isZero()) {
-            throw new IllegalArgumentException("window 必须为正数");
-        }
-        this.maxFailures = maxFailures;
+        Checks.isTrue(!window.isNegative() && !window.isZero(),
+                () -> new IllegalArgumentException("window 必须为正数"));
         this.windowMillis = window.toMillis();
         this.clock = Objects.requireNonNull(clock, "clock");
     }
@@ -47,8 +45,8 @@ public final class LoginRateLimiter {
     public static String keyOf(String remoteAddr, String username) {
         String ip = remoteAddr == null || remoteAddr.isBlank() ? "unknown" : remoteAddr.trim();
         String user = username == null ? "" : username.trim().toLowerCase(Locale.ROOT);
-        if (user.length() > 64) {
-            user = user.substring(0, 64);
+        if (user.length() > MAX_USERNAME_KEY_LENGTH) {
+            user = user.substring(0, MAX_USERNAME_KEY_LENGTH);
         }
         return ip + "|" + user;
     }

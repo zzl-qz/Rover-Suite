@@ -1,5 +1,6 @@
 package com.rover.admin.service;
 
+import com.rover.common.json.JsonCodec;
 import com.rover.common.log.LogQuery;
 import com.rover.common.log.Record;
 import com.rover.common.log.RecordStore;
@@ -28,11 +29,12 @@ final class AdminAuditLogger {
             return;
         }
         try {
-            String payload = "{\"action\":\"" + escape(action)
-                    + "\",\"routeId\":\"" + escape(routeId)
-                    + "\",\"serviceName\":\"" + escape(serviceName)
-                    + "\",\"detail\":\"" + escape(detail) + "\"}";
-            store.log(Record.of(type, routeId, payload));
+            Map<String, String> payload = new LinkedHashMap<>();
+            payload.put("action", nullToEmpty(action));
+            payload.put("routeId", nullToEmpty(routeId));
+            payload.put("serviceName", nullToEmpty(serviceName));
+            payload.put("detail", nullToEmpty(detail));
+            store.log(Record.of(type, routeId, JsonCodec.toJson(payload)));
         } catch (Exception ex) {
             log.debug("记录运维操作日志失败: type={} action={}", type, action, ex);
         }
@@ -77,10 +79,7 @@ final class AdminAuditLogger {
         return parsed;
     }
 
-    private static String escape(String value) {
-        if (value == null) {
-            return "";
-        }
-        return value.replace("\\", "\\\\").replace("\"", "\\\"");
+    private static String nullToEmpty(String value) {
+        return value == null ? "" : value;
     }
 }

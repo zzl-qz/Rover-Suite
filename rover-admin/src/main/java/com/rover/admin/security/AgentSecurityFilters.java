@@ -3,6 +3,7 @@ package com.rover.admin.security;
 import com.rover.agent.core.port.AgentAccess;
 import com.rover.agent.core.port.AgentAccess.Permission;
 import com.rover.agent.core.util.AuditActor;
+import com.rover.common.json.JsonCodec;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ReadListener;
 import jakarta.servlet.ServletException;
@@ -12,7 +13,9 @@ import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
@@ -69,7 +72,7 @@ final class AgentSecurityFilters {
             String requestPath = path(request);
             boolean isIngestEndpoint = INGEST.equals(requestPath) || RELEASE_INGEST.equals(requestPath);
             if (!isIngestEndpoint || !"POST".equals(request.getMethod())) {
-                error(response, 403, "机器令牌仅可向对应事件入口提交");
+                error(response, HttpServletResponse.SC_FORBIDDEN, "机器令牌仅可向对应事件入口提交");
                 return;
             }
 
@@ -77,11 +80,11 @@ final class AgentSecurityFilters {
             try {
                 machine = security.authenticate(header.substring(BEARER_PREFIX.length()));
             } catch (AgentAccess.Denied denied) {
-                error(response, 403, "机器来源没有有效处理账号");
+                error(response, HttpServletResponse.SC_FORBIDDEN, "机器来源没有有效处理账号");
                 return;
             }
             if (machine == null) {
-                error(response, 401, "机器令牌无效、过期或已撤销");
+                error(response, HttpServletResponse.SC_UNAUTHORIZED, "机器令牌无效、过期或已撤销");
                 return;
             }
 
@@ -89,7 +92,7 @@ final class AgentSecurityFilters {
                     ? RELEASE_INGEST
                     : INGEST;
             if (!allowedPath.equals(requestPath)) {
-                error(response, 403, "机器令牌用途与事件入口不匹配");
+                error(response, HttpServletResponse.SC_FORBIDDEN, "机器令牌用途与事件入口不匹配");
                 return;
             }
 
@@ -139,13 +142,13 @@ final class AgentSecurityFilters {
             try {
                 security.require(actor.getName(), permission(requestPath, request.getMethod()));
             } catch (AgentAccess.Denied denied) {
-                error(response, 403, "当前账号没有此操作权限，或已被撤权");
+                error(response, HttpServletResponse.SC_FORBIDDEN, "当前账号没有此操作权限，或已被撤权");
                 return;
             }
 
             boolean isReadOnlyMethod = "GET".equals(request.getMethod()) || "HEAD".equals(request.getMethod());
             if (!isReadOnlyMethod && !requestPath.startsWith("/api/agent/") && security.writesStopped()) {
-                error(response, 403, "生产写入已暂停");
+                error(response, HttpServletResponse.SC_FORBIDDEN, "生产写入已暂停");
                 return;
             }
 
@@ -168,12 +171,12 @@ final class AgentSecurityFilters {
                 return;
             }
             if (request.getContentLengthLong() > MAX_RELEASE_PAYLOAD_BYTES) {
-                error(response, 413, "发布事件不得超过 16KiB");
+                error(response, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "发布事件不得超过 16KiB");
                 return;
             }
             byte[] bytes = request.getInputStream().readNBytes(MAX_RELEASE_PAYLOAD_BYTES + 1);
             if (bytes.length > MAX_RELEASE_PAYLOAD_BYTES) {
-                error(response, 413, "发布事件不得超过 16KiB");
+                error(response, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "发布事件不得超过 16KiB");
                 return;
             }
 
@@ -299,6 +302,9 @@ final class AgentSecurityFilters {
     private static void error(HttpServletResponse response, int status, String message) throws IOException {
         response.setStatus(status);
         response.setContentType("application/json;charset=UTF-8");
-        response.getWriter().write("{\"code\":" + status + ",\"message\":\"" + message + "\"}");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("code", status);
+        body.put("message", message);
+        response.getWriter().write(JsonCodec.toJson(body));
     }
 }
