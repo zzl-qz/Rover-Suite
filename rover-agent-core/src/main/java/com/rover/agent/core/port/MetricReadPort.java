@@ -11,7 +11,8 @@ public interface MetricReadPort {
         throw new SnapshotUnavailableException("当前 Gateway 未提供原生最终响应窗口");
     }
 
-    default com.rover.agent.core.snapshot.RouteWindowSnapshot routeWindow(String routeId, com.rover.agent.core.model.TimeRange range) {
+    default com.rover.agent.core.snapshot.RouteWindowSnapshot routeWindow(
+            String routeId, com.rover.agent.core.model.TimeRange range) {
         throw new SnapshotUnavailableException("当前 Gateway 未提供历史最终响应窗口");
     }
 

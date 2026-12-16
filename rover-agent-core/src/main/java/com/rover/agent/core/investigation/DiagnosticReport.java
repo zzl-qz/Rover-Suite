@@ -24,12 +24,18 @@ public final class DiagnosticReport {
             if (populations instanceof List<?> rows) {
                 for (Object raw : rows) {
                     if (raw instanceof Map<?, ?> row) {
-                        add(item, "保留的追踪样本：路由=" + text(row.get("routeId")) + "，服务=" + text(row.get("serviceName")) + "，版本=" + text(row.get("group"))
-                                + "，实例=" + text(row.get("hostPort")) + "，请求=" + row.get("sampleRequests")
-                                + "，5xx=" + row.get("sample5xx") + "，sample5xxRate=" + row.get("sample5xxRate")
-                                + "，状态分布=" + text(row.get("statuses")) + "，响应来源=" + text(row.get("responseOrigins"))
+                        add(item, "保留的追踪样本：路由=" + text(row.get("routeId"))
+                                + "，服务=" + text(row.get("serviceName"))
+                                + "，版本=" + text(row.get("group"))
+                                + "，实例=" + text(row.get("hostPort"))
+                                + "，请求=" + row.get("sampleRequests")
+                                + "，5xx=" + row.get("sample5xx")
+                                + "，sample5xxRate=" + row.get("sample5xxRate")
+                                + "，状态分布=" + text(row.get("statuses"))
+                                + "，响应来源=" + text(row.get("responseOrigins"))
                                 + "，故障阶段样本=" + phaseCounts(item, row)
-                                + "；调查窗口=" + item.envelope().requestedRange().describe() + "；质量=" + item.envelope().qualityStatus()
+                                + "；调查窗口=" + item.envelope().requestedRange().describe()
+                                + "；质量=" + item.envelope().qualityStatus()
                                 + "。仅代表保留样本，不代表完整流量或版本整体健康。", true);
                     }
                 }
@@ -44,8 +50,13 @@ public final class DiagnosticReport {
                 int changes = 0;
                 if (events instanceof List<?> rows) {
                     for (Object raw : rows) {
-                        if (!(raw instanceof Map<?, ?> event) || String.valueOf(event.get("kind")).endsWith("_BASELINE")) { continue; }
-                        if (changes++ >= 4) { break; }
+                        if (!(raw instanceof Map<?, ?> event)
+                                || String.valueOf(event.get("kind")).endsWith("_BASELINE")) {
+                            continue;
+                        }
+                        if (changes++ >= 4) {
+                            break;
+                        }
                         Object at = event.get("occurredAtMillis");
                         String time = at instanceof Number n ? Instant.ofEpochMilli(n.longValue()).toString() : "具体发生时间未知，仅有观测区间";
                         add(item, "已记录变更：" + text(event.get("kind")) + "；源时间=" + time
@@ -60,7 +71,8 @@ public final class DiagnosticReport {
                     case ROUTE, INSTANCE, CONFIG -> "状态参考（仅在其取证时间有效，不证明历史状态）：";
                     default -> "来源记录（不作因果推断）：";
                 };
-                add(item, prefix + text(item.title()) + "：" + text(item.summary()) + "；质量=" + item.envelope().qualityStatus(), false);
+                add(item, prefix + text(item.title()) + "：" + text(item.summary())
+                        + "；质量=" + item.envelope().qualityStatus(), false);
             }
         }
     }

@@ -27,7 +27,10 @@ public final class ActionShadowAssessmentService {
 
     public ActionShadowAssessmentService(AgentActionRepository actions, RouteControlPort control,
             ActionCertificationRepository repository, java.util.function.BooleanSupplier persistentHealthy) {
-        this.actions = actions; this.control = control; this.repository = repository; this.persistentHealthy = persistentHealthy;
+        this.actions = actions;
+        this.control = control;
+        this.repository = repository;
+        this.persistentHealthy = persistentHealthy;
     }
 
     public boolean ready() { return repository != null && persistentHealthy.getAsBoolean(); }
@@ -76,7 +79,8 @@ public final class ActionShadowAssessmentService {
                     .noneMatch(item -> item.weight() > 0)) {
                 throw new IllegalStateException("target weight or alternate traffic capacity changed");
             }
-            RouteChangePreview preview = control.shadowPreview(step.routeId(), step.serviceName(), step.group(), step.desiredWeight());
+            RouteChangePreview preview = control.shadowPreview(
+                    step.routeId(), step.serviceName(), step.group(), step.desiredWeight());
             if (preview.revision() != revision || preview.changes().isEmpty()) {
                 throw new IllegalStateException("gateway preview is empty or based on a different revision");
             }
@@ -98,7 +102,11 @@ public final class ActionShadowAssessmentService {
         return message.length() <= 2000 ? message : message.substring(0, 2000);
     }
     private static String sha256(String value) {
-        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8))); }
-        catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException("SHA-256 unavailable", impossible); }
+        try {
+            return HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
     }
 }

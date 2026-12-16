@@ -13,6 +13,7 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
 import lombok.extern.slf4j.Slf4j;
@@ -30,6 +31,9 @@ public class NameserverHttpManageServer {
 
     /** HTTP 请求体大小上限（字节），注册/心跳请求都很小，1MB 足够。 */
     private static final int MAX_BODY_BYTES = ProtocolConstants.MAX_BODY_LENGTH;
+
+    /** 空闲连接自动回收阈值（秒），防止慢连接/半开连接耗尽管理与客户端 HTTP 端口。 */
+    private static final int IDLE_TIMEOUT_SECONDS = 60;
 
     /** HTTP 管理口监听端口，0 或未配置表示不启用 */
     private final int port;
@@ -87,6 +91,7 @@ public class NameserverHttpManageServer {
                         @Override
                         protected void initChannel(SocketChannel ch) {
                             ch.pipeline()
+                                    .addLast(new IdleStateHandler(0, 0, IDLE_TIMEOUT_SECONDS))
                                     .addLast(new HttpServerCodec())
                                     .addLast(new HttpObjectAggregator(MAX_BODY_BYTES))
                                     .addLast(bizGroup, new NameserverHttpApiHandler(clientApi, manageApi));

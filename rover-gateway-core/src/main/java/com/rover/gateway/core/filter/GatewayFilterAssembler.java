@@ -1,28 +1,37 @@
 package com.rover.gateway.core.filter;
 
-import com.rover.common.spi.filter.Filter;
 import com.rover.common.plugin.PluginSpiLoader;
-import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.common.spi.discovery.ServiceDiscovery;
+import com.rover.common.spi.filter.Filter;
 import com.rover.common.spi.loadbalance.LoadBalancer;
+import com.rover.gateway.core.discovery.DiscoveryType;
+import com.rover.gateway.core.filter.circuit.InstanceCircuitBreaker;
+import com.rover.gateway.core.filter.ratelimit.RateLimitFilter;
 import com.rover.gateway.core.metrics.MetricsFilter;
 import com.rover.gateway.core.metrics.MetricsRegistry;
-import com.rover.gateway.core.filter.circuit.InstanceCircuitBreaker;
-import com.rover.gateway.core.route.RouteInstanceIsolationStore;
-import com.rover.gateway.core.filter.ratelimit.RateLimitFilter;
+import com.rover.gateway.core.plugin.RoutePluginFilter;
+import com.rover.gateway.core.plugin.RoutePluginSnapshot;
 import com.rover.gateway.core.proxy.HttpProxyClient;
+import com.rover.gateway.core.route.RouteInstanceIsolationStore;
 import com.rover.gateway.core.route.RouteMatcher;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Author: Daylight
- * Created: 2026-08-08 16:53:00
- * Description: 组装内置过滤器、配置过滤器和 plugins 外挂过滤器
+ * 组装清晰四段式网关过滤器链：
+ * <pre>
+ *   AccessLog (MIN+100) → Metrics (MIN+200)
+ *     → 1. RouteMatchFilter (MIN+250)       路由匹配前置，挂上 RouteConfig
+ *     → 1.5 RoutePluginFilter (MIN+275)     路由级预编译插件链（无插件路由零分配跳过）
+ *     → 2. RateLimit / 外部插件 (MIN+300~)  治理与扩展过滤器（可感知当前路由）
+ *     → 3. UpstreamSelectFilter (MAX-100)   灰度版本 + 服务发现 + 隔离/熔断 + LB
+ *     → 4. ProxyForwardFilter (MAX)         流式转发 + 失败换台重试
+ * </pre>
  */
 @Slf4j
 public class GatewayFilterAssembler {
@@ -30,44 +39,8 @@ public class GatewayFilterAssembler {
     /** 负责从 plugins 目录和 classpath 加载用户扩展 Filter。 */
     private final PluginFilterLoader pluginFilterLoader = new PluginFilterLoader();
 
-    /**
-     * @DL 扩展 API：供静态模式独立组装过滤器链；Gateway 运行时使用全参数重载。
-     */
-    public List<Filter> assemble(
-            FilterSettings settings,
-            RouteMatcher routeMatcher,
-            HttpProxyClient proxyClient) {
-        return assemble(settings, routeMatcher, proxyClient, DiscoveryType.STATIC, null, null, null, null);
-    }
-
-    /** 全参数组装过滤器链：访问日志 → 指标采集 → 插件/配置 Filter → 路由转发终端。 */
-    public List<Filter> assemble(
-            FilterSettings settings,
-            RouteMatcher routeMatcher,
-            HttpProxyClient proxyClient,
-            DiscoveryType discoveryType,
-            ServiceDiscovery serviceDiscovery,
-            LoadBalancer loadBalancer,
-            MetricsRegistry metricsRegistry) {
-        return assemble(
-                settings, routeMatcher, proxyClient, discoveryType, serviceDiscovery, loadBalancer, metricsRegistry, null);
-    }
-
-    public List<Filter> assemble(
-            FilterSettings settings,
-            RouteMatcher routeMatcher,
-            HttpProxyClient proxyClient,
-            DiscoveryType discoveryType,
-            ServiceDiscovery serviceDiscovery,
-            LoadBalancer loadBalancer,
-            MetricsRegistry metricsRegistry,
-            InstanceCircuitBreaker circuitBreaker) {
-        return assemble(settings, routeMatcher, proxyClient, discoveryType, serviceDiscovery, loadBalancer,
-                metricsRegistry, circuitBreaker, null);
-    }
-
-    public List<Filter> assemble(
-            FilterSettings settings,
+    /** 组装过滤器链所需的强类型依赖集合，替代多参数重载。 */
+    public record Dependencies(
             RouteMatcher routeMatcher,
             HttpProxyClient proxyClient,
             DiscoveryType discoveryType,
@@ -75,67 +48,113 @@ public class GatewayFilterAssembler {
             LoadBalancer loadBalancer,
             MetricsRegistry metricsRegistry,
             InstanceCircuitBreaker circuitBreaker,
-            RouteInstanceIsolationStore isolationStore) {
-        // key 用类名，避免同名过滤器被重复加入。
+            RouteInstanceIsolationStore isolationStore,
+            Supplier<RoutePluginSnapshot> pluginSnapshotSupplier) {
+
+        public Dependencies(
+                RouteMatcher routeMatcher,
+                HttpProxyClient proxyClient,
+                DiscoveryType discoveryType,
+                ServiceDiscovery serviceDiscovery,
+                LoadBalancer loadBalancer,
+                MetricsRegistry metricsRegistry,
+                InstanceCircuitBreaker circuitBreaker,
+                RouteInstanceIsolationStore isolationStore) {
+            this(routeMatcher, proxyClient, discoveryType, serviceDiscovery, loadBalancer,
+                    metricsRegistry, circuitBreaker, isolationStore, null);
+        }
+    }
+
+    /** 推荐入口：以强类型依赖对象组装完整过滤器链。 */
+    public List<Filter> assemble(FilterSettings settings, Dependencies deps) {
         Map<String, Filter> filters = new LinkedHashMap<>();
 
-        // 访问日志可关：默认装配，内容走 debug，避免热路径 info 刷盘。
         if (settings == null || settings.isAccessLog()) {
-            AccessLogFilter accessLogFilter = new AccessLogFilter();
-            filters.put(accessLogFilter.getClass().getName(), accessLogFilter);
+            register(filters, new AccessLogFilter());
         } else {
             log.info("访问日志过滤器已关闭 (filters.accessLog=false)");
         }
 
-        // 指标采集始终装配，内部受 metrics.enabled 总开关控制，可一键降级。
-        if (metricsRegistry != null) {
-            MetricsFilter metricsFilter = new MetricsFilter(metricsRegistry);
-            filters.put(metricsFilter.getClass().getName(), metricsFilter);
+        if (deps.metricsRegistry() != null) {
+            register(filters, new MetricsFilter(deps.metricsRegistry()));
         }
 
-        // 本地限流默认关闭，开启后放在外部插件之前，超额请求尽早短路。
+        // 第 1 段：路由匹配前置，让后续路由插件、限流与业务插件都能直接读取命中路由。
+        register(filters, new RouteMatchFilter(deps.routeMatcher()));
+
+        // 第 1.5 段：路由级预编译插件编排（未注入快照提供器时不装配）。
+        if (deps.pluginSnapshotSupplier() != null) {
+            register(filters, new RoutePluginFilter(deps.pluginSnapshotSupplier()));
+        }
+
+        // 第 2 段：本地限流与外部插件（路由已启用路由级 rate-limit 插件时自动跳过全局限流）。
         if (settings != null && settings.getRateLimit().isEnabled()) {
-            RateLimitFilter rateLimitFilter = new RateLimitFilter(settings.getRateLimit());
-            filters.put(rateLimitFilter.getClass().getName(), rateLimitFilter);
+            register(filters, new RateLimitFilter(settings.getRateLimit(), deps.pluginSnapshotSupplier()));
         }
+        loadExternalFilters(settings, filters);
 
-        if (settings == null || settings.isEnabled()) {
-            // 1) 从 plugins 目录自动发现 SPI 过滤器。
-            String pluginDir = settings == null ? PluginSpiLoader.DEFAULT_DIR : settings.getPluginDir();
-            for (Filter pluginFilter : pluginFilterLoader.loadFromDirectory(pluginDir)) {
-                filters.putIfAbsent(pluginFilter.getClass().getName(), pluginFilter);
-            }
-
-            // 2) 再加载配置文件里显式指定的过滤器类名。
-            List<String> classes = settings == null ? List.of() : settings.getClasses();
-            if (classes != null) {
-                for (String className : classes) {
-                    if (className == null || className.isBlank()) {
-                        continue;
-                    }
-                    Filter configuredFilter = pluginFilterLoader.createFilter(className.trim());
-                    filters.put(configuredFilter.getClass().getName(), configuredFilter);
-                    log.info(
-                            "Loaded configured filter: name={}, order={}, class={}",
-                            configuredFilter.getName(),
-                            configuredFilter.getOrder(),
-                            configuredFilter.getClass().getName());
-                }
-            }
-        } else {
-            pluginFilterLoader.close();
-            log.info("External filters disabled by config, only builtin filters will run");
-        }
-
-        // 先按 order 排序，数值越小越先执行。
+        // 先按 order 排序，确保前置观察、路由匹配、限流和外部插件有序执行。
         List<Filter> orderedFilters = new ArrayList<>(filters.values());
         orderedFilters.sort(Comparator.comparingInt(Filter::getOrder));
 
-        // 终端过滤器固定放最后，负责路由匹配和真实转发。
-        orderedFilters.add(new RouteAndProxyFilter(
-                routeMatcher, proxyClient, discoveryType, serviceDiscovery, loadBalancer, metricsRegistry,
-                circuitBreaker, settings == null ? null : settings.getRetry(), isolationStore));
+        // 第 3 & 4 段：共享同一个 UpstreamSelector，分别负责选上游与流式转发/重试。
+        UpstreamSelector selector = new UpstreamSelector(
+                deps.discoveryType(),
+                deps.serviceDiscovery(),
+                deps.loadBalancer(),
+                deps.circuitBreaker(),
+                deps.isolationStore());
+        orderedFilters.add(new UpstreamSelectFilter(selector, deps.metricsRegistry()));
+        orderedFilters.add(new ProxyForwardFilter(
+                deps.proxyClient(),
+                selector,
+                deps.loadBalancer(),
+                deps.metricsRegistry(),
+                deps.circuitBreaker(),
+                settings == null ? null : settings.getRetry()));
 
+        logAssembledChain(orderedFilters);
+        return List.copyOf(orderedFilters);
+    }
+
+    /** 便捷重载：供静态模式独立组装过滤器链。 */
+    public List<Filter> assemble(FilterSettings settings, RouteMatcher routeMatcher, HttpProxyClient proxyClient) {
+        return assemble(settings, new Dependencies(
+                routeMatcher, proxyClient, DiscoveryType.STATIC, null, null, null, null, null));
+    }
+
+    private void loadExternalFilters(FilterSettings settings, Map<String, Filter> filters) {
+        if (settings != null && !settings.isEnabled()) {
+            pluginFilterLoader.close();
+            log.info("External filters disabled by config, only builtin filters will run");
+            return;
+        }
+        String pluginDir = settings == null ? PluginSpiLoader.DEFAULT_DIR : settings.getPluginDir();
+        for (Filter pluginFilter : pluginFilterLoader.loadFromDirectory(pluginDir)) {
+            filters.putIfAbsent(pluginFilter.getClass().getName(), pluginFilter);
+        }
+        List<String> classes = settings == null ? List.of() : settings.getClasses();
+        if (classes == null) {
+            return;
+        }
+        for (String className : classes) {
+            if (className == null || className.isBlank()) {
+                continue;
+            }
+            Filter configuredFilter = pluginFilterLoader.createFilter(className.trim());
+            register(filters, configuredFilter);
+            log.info("Loaded configured filter: name={}, order={}, class={}",
+                    configuredFilter.getName(),
+                    configuredFilter.getOrder(),
+                    configuredFilter.getClass().getName());
+        }
+    }
+
+    private static void register(Map<String, Filter> filters, Filter filter) {
+        filters.put(filter.getClass().getName(), filter);
+    }
+
+    private static void logAssembledChain(List<Filter> orderedFilters) {
         log.info("Gateway filter chain ready, size={}", orderedFilters.size());
         for (Filter filter : orderedFilters) {
             log.info("Filter chain item: order={}, name={}, class={}",
@@ -143,7 +162,6 @@ public class GatewayFilterAssembler {
                     filter.getName(),
                     filter.getClass().getName());
         }
-        return List.copyOf(orderedFilters);
     }
 
     /** Gateway 关闭时释放当前 Filter 插件 loader。 */

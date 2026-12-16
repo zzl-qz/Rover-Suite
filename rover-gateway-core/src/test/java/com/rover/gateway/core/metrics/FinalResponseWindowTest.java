@@ -1,10 +1,14 @@
 package com.rover.gateway.core.metrics;
 
 import com.rover.gateway.core.trace.ResponseObservation;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -124,6 +128,221 @@ class FinalResponseWindowTest {
         var expired = window.snapshotRange("orders", 1000, 5000, NOW);
         assertEquals("OUT_OF_RANGE", expired.get("qualityStatus")); assertNull(expired.get("coverageFromMillis"));
         assertThrows(IllegalArgumentException.class, () -> window.snapshotRange("orders", NOW, NOW + 1, NOW));
+    }
+
+    @Test
+    void highConcurrencyMixedTrafficPreservesExactCountsHistogramAndP95() throws Exception {
+        var window = new FinalResponseWindow(NOW - 500_000);
+        int writers = 16;
+        int samplesPerWriter = 3_000;
+        var startGate = new CountDownLatch(1);
+        var writersDone = new CountDownLatch(writers);
+        var running = new AtomicBoolean(true);
+        var readerError = new AtomicReference<Throwable>();
+        var pool = Executors.newFixedThreadPool(writers + 2);
+        try {
+            for (int r = 0; r < 2; r++) {
+                pool.submit(() -> {
+                    while (running.get()) {
+                        try {
+                            var live = window.snapshot("orders", 60, NOW);
+                            long req = (long) live.get("finalRequests");
+                            long hist = Arrays.stream((long[]) live.get("latencyBucketCounts")).sum();
+                            long f5 = (long) live.get("final5xx");
+                            long u5 = (long) live.get("upstream5xx");
+                            long g5 = (long) live.get("gateway5xx");
+                            assertEquals(req, hist);
+                            assertTrue(f5 <= req);
+                            assertTrue(u5 + g5 <= f5);
+                            if (req > 0) {
+                                assertNotNull(live.get("p95UpperBoundMillis"));
+                            }
+                        } catch (Throwable err) {
+                            readerError.compareAndSet(null, err);
+                            return;
+                        }
+                    }
+                });
+            }
+            for (int t = 0; t < writers; t++) {
+                int threadIdx = t;
+                pool.submit(() -> {
+                    try {
+                        startGate.await();
+                        var okObs = observation("UPSTREAM", "NONE", null, "v1", "uid-1", 1, true);
+                        var up503 = observation("UPSTREAM", "NONE", null, "v2", "uid-1", 1, true);
+                        var gwTimeout = observation("GATEWAY", "UPSTREAM_TIMEOUT", null, "v2", "uid-1", 1, false);
+                        var gwReject = observation("GATEWAY", "DISCOVERY", "NO_UPSTREAM", "v2", "uid-1", 1, true);
+                        for (int i = 0; i < samplesPerWriter; i++) {
+                            long ts = NOW - ((i + threadIdx) % 3) * 1_000L;
+                            int mod = i % 20;
+                            if (mod < 16) {
+                                window.record(ts, 200, 4, okObs);
+                            } else if (mod < 18) {
+                                window.record(ts, 503, 60, up503);
+                            } else if (mod == 18) {
+                                window.record(ts, 504, 200, gwTimeout);
+                            } else {
+                                window.record(ts, 503, 1000, gwReject);
+                            }
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        writersDone.countDown();
+                    }
+                });
+            }
+            startGate.countDown();
+            assertTrue(writersDone.await(15, TimeUnit.SECONDS));
+            running.set(false);
+        } finally {
+            pool.shutdown();
+        }
+        assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        assertNull(readerError.get());
+
+        long expectedTotal = (long) writers * samplesPerWriter;
+        var result = window.snapshot("orders", 60, NOW);
+        assertEquals(expectedTotal, result.get("finalRequests"));
+        assertEquals(expectedTotal, Arrays.stream((long[]) result.get("latencyBucketCounts")).sum());
+        assertEquals(9_600L, result.get("final5xx"));
+        assertEquals(4_800L, result.get("upstream5xx"));
+        assertEquals(4_800L, result.get("gateway5xx"));
+        assertEquals(2_400L, result.get("incompleteResponses"));
+        assertEquals(Map.of("UPSTREAM_TIMEOUT", 2_400L, "DISCOVERY", 2_400L), result.get("failurePhases"));
+        assertEquals(Map.of("NO_UPSTREAM", 2_400L), result.get("rejectReasons"));
+        assertEquals(256L, result.get("p95UpperBoundMillis"));
+        assertEquals(69.2, (double) result.get("avgMillis"), 1e-6);
+        assertEquals("AVAILABLE", result.get("qualityStatus"));
+    }
+
+    @Test
+    void highConcurrencyDimensionCapEnforcesExact256LimitAndDroppedCount() throws Exception {
+        var window = new FinalResponseWindow(NOW - 500_000);
+        int writers = 16;
+        int keysPerWriter = 25;
+        var startGate = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(writers);
+        try {
+            for (int t = 0; t < writers; t++) {
+                int base = t * keysPerWriter;
+                pool.submit(() -> {
+                    try {
+                        startGate.await();
+                        for (int i = 0; i < keysPerWriter; i++) {
+                            var obs = observation("UPSTREAM", "NONE", null, "v" + (base + i), "uid", 1, true);
+                            window.record(NOW, 503, 5, obs);
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            startGate.countDown();
+        } finally {
+            pool.shutdown();
+        }
+        assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+
+        var result = window.snapshot("orders", 60, NOW);
+        assertEquals(256, ((List<?>) result.get("dimensions")).size());
+        assertEquals(256L, result.get("finalRequests"));
+        assertEquals(144L, result.get("droppedDimensionRequests"));
+        assertEquals(400L, (long) result.get("finalRequests") + (long) result.get("droppedDimensionRequests"));
+        assertEquals("PARTIAL", result.get("qualityStatus"));
+        assertNull(result.get("final5xxRate"));
+    }
+
+    @Test
+    void highConcurrencyExact256DimensionsNeverFalseDrop() throws Exception {
+        var window = new FinalResponseWindow(NOW - 500_000);
+        int writers = 16;
+        int repeat = 20;
+        var startGate = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(writers);
+        try {
+            for (int t = 0; t < writers; t++) {
+                int offset = t * 16;
+                pool.submit(() -> {
+                    try {
+                        startGate.await();
+                        for (int r = 0; r < repeat; r++) {
+                            for (int k = 0; k < FinalResponseWindow.MAX_DIMENSIONS_PER_SECOND; k++) {
+                                int keyIdx = (k + offset) % FinalResponseWindow.MAX_DIMENSIONS_PER_SECOND;
+                                var obs = observation("UPSTREAM", "NONE", null, "v" + keyIdx, "uid", 1, true);
+                                window.record(NOW, 200, 3, obs);
+                            }
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            startGate.countDown();
+        } finally {
+            pool.shutdown();
+        }
+        assertTrue(pool.awaitTermination(15, TimeUnit.SECONDS));
+
+        long expectedTotal = (long) writers * repeat * FinalResponseWindow.MAX_DIMENSIONS_PER_SECOND;
+        var result = window.snapshot("orders", 60, NOW);
+        assertEquals(256, ((List<?>) result.get("dimensions")).size());
+        assertEquals(expectedTotal, result.get("finalRequests"));
+        assertEquals(0L, result.get("droppedDimensionRequests"));
+        assertEquals(expectedTotal, Arrays.stream((long[]) result.get("latencyBucketCounts")).sum());
+    }
+
+    @Test
+    void histogramIndexMatchesPowerOfTwoUpperBounds() {
+        assertEquals(0, FinalResponseWindow.histogramIndex(-10));
+        assertEquals(0, FinalResponseWindow.histogramIndex(0));
+        assertEquals(0, FinalResponseWindow.histogramIndex(1));
+        assertEquals(1, FinalResponseWindow.histogramIndex(2));
+        assertEquals(2, FinalResponseWindow.histogramIndex(3));
+        assertEquals(2, FinalResponseWindow.histogramIndex(4));
+        assertEquals(3, FinalResponseWindow.histogramIndex(5));
+        assertEquals(16, FinalResponseWindow.histogramIndex(65536));
+        assertEquals(17, FinalResponseWindow.histogramIndex(65537));
+        assertEquals(17, FinalResponseWindow.histogramIndex(Long.MAX_VALUE));
+    }
+
+    @Test
+    void inflightRequestsLongAdderIsExactUnderConcurrencyAndClampedAtZero() throws Exception {
+        var registry = new MetricsRegistry(new MetricsSettings());
+        registry.requestFinished();
+        assertEquals(0, registry.getInflightRequests());
+
+        var fresh = new MetricsRegistry(new MetricsSettings());
+        int threads = 16;
+        int ops = 5_000;
+        var startGate = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (int t = 0; t < threads; t++) {
+                pool.submit(() -> {
+                    try {
+                        startGate.await();
+                        for (int i = 0; i < ops; i++) {
+                            fresh.requestStarted();
+                            fresh.requestFinished();
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            startGate.countDown();
+        } finally {
+            pool.shutdown();
+        }
+        assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        assertEquals(0, fresh.getInflightRequests());
+        fresh.requestStarted();
+        fresh.requestStarted();
+        assertEquals(2, fresh.getInflightRequests());
+        fresh.requestFinished();
+        assertEquals(1, fresh.getInflightRequests());
     }
 
     private static ResponseObservation observation(String origin, String phase, String reject, String group,

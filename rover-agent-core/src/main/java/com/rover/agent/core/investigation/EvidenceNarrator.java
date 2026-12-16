@@ -362,12 +362,15 @@ public final class EvidenceNarrator {
                 .append(window.facts().get("rejectReasons"));
         if (window.facts().get("dimensions") instanceof List<?> rows) {
             rows.stream().filter(item -> item instanceof Map<?, ?>).map(item -> (Map<?, ?>) item)
-                    .sorted(java.util.Comparator.comparingLong((Map<?, ?> row) -> ((Number) row.get("final5xx")).longValue()).reversed())
+                    .sorted(java.util.Comparator
+                            .comparingLong((Map<?, ?> row) -> ((Number) row.get("final5xx")).longValue())
+                            .reversed())
                     .limit(10).forEach(row -> text.append("；uid=").append(row.get("resourceUid"))
                             .append(" generation=").append(row.get("generation"))
                             .append(" service=").append(row.get("serviceName")).append(" group=").append(row.get("group"))
                             .append(" instance=").append(row.get("hostPort"))
-                            .append(" finalRequests=").append(row.get("finalRequests")).append(" final5xx=").append(row.get("final5xx"))
+                            .append(" finalRequests=").append(row.get("finalRequests"))
+                            .append(" final5xx=").append(row.get("final5xx"))
                             .append(" upstream5xx=").append(row.get("upstream5xx"))
                             .append(" gateway5xx=").append(row.get("gateway5xx"))
                             .append(" final5xxRate=").append(row.get("final5xxRate"))
@@ -431,7 +434,9 @@ public final class EvidenceNarrator {
         }
         List<String> lines = new ArrayList<>();
         for (KnowledgeEntry entry : rows) {
-            String source = "builtin".equals(entry.sourceVersion()) ? "" : " [文档版本 " + entry.version() + "，来源 " + entry.sourceVersion() + "]";
+            String source = "builtin".equals(entry.sourceVersion())
+                    ? ""
+                    : " [文档版本 " + entry.version() + "，来源 " + entry.sourceVersion() + "]";
             lines.add(entry.title() + source + "：" + truncate(entry.content(), 200));
         }
         return new EvidenceNarration("命中 " + rows.size() + " 条相关知识：" + String.join("；", lines),

@@ -48,7 +48,9 @@ public record ActionEffectVerification(String actionId, Phase phase, int planVer
     }
 
     private static String required(String value, int max) {
-        if (value == null || value.isBlank() || value.length() > max) { throw new IllegalArgumentException("actionId is invalid"); }
+        if (value == null || value.isBlank() || value.length() > max) {
+            throw new IllegalArgumentException("actionId is invalid");
+        }
         return value.trim();
     }
     private static Map<String, Double> finite(Map<String, Double> values) {

@@ -6,33 +6,90 @@ import com.rover.gateway.bootstrap.config.GatewayConfig.FilterProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NameserverProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NacosProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.CircuitBreakerProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.HealthCheckProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.OtlpProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.ProxyProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RateLimitProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.RouteConditionProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteTargetProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.ServerProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.SniCertProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.TlsProperties;
 import com.rover.gateway.core.config.GatewayDefaults;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
+import com.rover.gateway.core.health.HealthCheckSettings;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
+import com.rover.gateway.core.route.RouteCondition;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.server.CorsSettings;
+import com.rover.gateway.core.tls.TlsSettings;
+import com.rover.gateway.core.trace.OtlpSettings;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.IntConsumer;
 
 /**
- * Gateway YAML → core 运行时对象（CORS / Filter / Route / Discovery）。
+ * Gateway YAML → core 运行时对象（CORS / Filter / Route / Discovery / PluginConfigs）。
  */
-final class GatewayConfigMapper {
+public final class GatewayConfigMapper {
 
     private static final String NAMESERVER_ADDRESS_CONFIG = "discovery.nameserver.address";
 
     private GatewayConfigMapper() {
+    }
+
+    /** 按 {@code YAML > -D > 默认值} 合并生成不可变运行期配置，不污染全局系统属性。 */
+    static GatewayOptions toGatewayOptions(GatewayConfig config) {
+        ServerProperties server = config.gatewayProperties().getServer();
+        ProxyProperties proxy = config.gatewayProperties().getProxy();
+        GatewayOptions.Builder builder = GatewayOptions.fromSystemProperties().toBuilder()
+                .ioTransport(config.getIoTransportOrDefault())
+                .dispatchOnEventLoop(config.isDispatchOnEventLoop())
+                .proxyOutbound(config.getProxyOutboundOrDefault());
+
+        overrideIfPositive(server.getWorkerThreads(), builder::workerThreads);
+        overrideIfPositive(server.getMaxInflight(), builder::maxInflight);
+        overrideIfPositive(server.getIdleTimeoutSeconds(), builder::inboundIdleTimeoutSeconds);
+        overrideIfPositive(server.getRequestIdleTimeoutSeconds(), builder::requestIdleTimeoutSeconds);
+        overrideIfPositive(server.getMaxWebSocketConnections(), builder::maxWebSocketConnections);
+        overrideIfPositive(server.getMaxSseConnections(), builder::maxSseConnections);
+        overrideIfPositive(server.getMaxStreamsPerIp(), builder::maxStreamsPerIp);
+        overrideIfPositive(server.getStreamConnectRatePerSecond(), builder::streamConnectRatePerSecond);
+        overrideIfPositive(server.getStreamConnectBurst(), builder::streamConnectBurst);
+        overrideIfPositive(proxy.getMaxConnectionsPerEventLoop(), builder::maxConnectionsPerEventLoop);
+        overrideIfPositive(proxy.getMaxPendingAcquires(), builder::maxPendingAcquires);
+        overrideIfPositive(proxy.getIdleTimeoutSeconds(), builder::outboundIdleTimeoutSeconds);
+        overrideIfPositive(proxy.getStreamIdleTimeoutSeconds(), builder::streamIdleTimeoutSeconds);
+        overrideIfPositive(proxy.getWebSocketMaxFramePayloadBytes(), builder::webSocketMaxFramePayloadBytes);
+        overrideIfPositive(proxy.getStreamRetryAfterSeconds(), builder::streamRetryAfterSeconds);
+
+        List<String> trusted = server.getTrustedProxies();
+        if (trusted != null && !trusted.isEmpty()) {
+            builder.trustedProxies(trusted);
+        }
+        builder.storage(config.toStorageConfig());
+        builder.pluginConfigs(toPluginConfigs(config));
+        return builder.build();
+    }
+
+    private static void overrideIfPositive(int value, IntConsumer setter) {
+        if (value > 0) {
+            setter.accept(value);
+        }
     }
 
     static CorsSettings toCorsSettings(GatewayConfig config) {
@@ -119,6 +176,10 @@ final class GatewayConfigMapper {
             RouteConfig routeConfig = new RouteConfig();
             routeConfig.setId(route.getId());
             routeConfig.setBusinessPrefix(route.getBusinessPrefix());
+            routeConfig.setHosts(copyHosts(route.getHosts()));
+            routeConfig.setMethods(copyMethods(route.getMethods()));
+            routeConfig.setPriority(route.getPriority());
+            routeConfig.setConditions(toConditions(route.getConditions()));
             routeConfig.setTargetUrl(route.getTargetUrl());
             routeConfig.setTargetUrls(copyTargetUrls(route.getTargetUrls()));
             routeConfig.setTargets(targets);
@@ -126,9 +187,34 @@ final class GatewayConfigMapper {
             routeConfig.setStripPrefix(config.resolveStripPrefix(route));
             routeConfig.setRequestTimeoutMillis(route.getRequestTimeoutMillis());
             routeConfig.setStreamIdleTimeoutSeconds(route.getStreamIdleTimeoutSeconds());
+            routeConfig.setPluginConfigId(trimToNull(route.getPluginConfigId()));
+            routeConfig.setPlugins(copyPlugins(route.getPlugins()));
             routeConfigs.add(routeConfig);
         }
         return routeConfigs;
+    }
+
+    /**
+     * 将 YAML 中定义的可复用插件组合（{@code rover.gateway.pluginConfigs}）深拷贝为防御性副本，
+     * 避免调用方修改结果后污染原始配置对象。
+     */
+    public static Map<String, Map<String, Map<String, Object>>> toPluginConfigs(GatewayConfig config) {
+        Map<String, Map<String, Map<String, Object>>> copied = new LinkedHashMap<>();
+        if (config == null) {
+            return copied;
+        }
+        Map<String, Map<String, Map<String, Object>>> source = config.gatewayProperties().getPluginConfigs();
+        if (source == null || source.isEmpty()) {
+            return copied;
+        }
+        for (Map.Entry<String, Map<String, Map<String, Object>>> entry : source.entrySet()) {
+            String bundleId = trimToNull(entry.getKey());
+            if (bundleId == null) {
+                continue;
+            }
+            copied.put(bundleId, copyPlugins(entry.getValue()));
+        }
+        return copied;
     }
 
     /** YAML 的版本目标转 core 值对象；serviceName 为空的项直接丢弃。 */
@@ -180,8 +266,141 @@ final class GatewayConfigMapper {
         return settings;
     }
 
+    static TlsSettings toTlsSettings(GatewayConfig config) {
+        TlsSettings outboundBase = TlsSettings.outboundFromSystemProperties();
+        TlsProperties tls = config == null ? null : config.gatewayProperties().getTls();
+        if (tls == null) {
+            return outboundBase;
+        }
+        TlsSettings.Builder builder = TlsSettings.builder()
+                .enabled(tls.isEnabled())
+                .certPath(tls.getCertPath())
+                .keyPath(tls.getKeyPath())
+                .keyPassword(tls.getKeyPassword())
+                .http2Enabled(tls.isHttp2Enabled())
+                .protocols(tls.getProtocols())
+                .outboundInsecureSkipVerify(
+                        tls.isOutboundInsecureSkipVerify() || outboundBase.outboundInsecureSkipVerify())
+                .outboundTrustCertPath(trimToNull(tls.getOutboundTrustCertPath()) != null
+                        ? tls.getOutboundTrustCertPath()
+                        : outboundBase.outboundTrustCertPath());
+        if (tls.getSniCerts() != null && !tls.getSniCerts().isEmpty()) {
+            Map<String, TlsSettings.CertPair> mapped = new LinkedHashMap<>(tls.getSniCerts().size());
+            for (Map.Entry<String, SniCertProperties> entry : tls.getSniCerts().entrySet()) {
+                SniCertProperties pair = entry.getValue();
+                mapped.put(entry.getKey(), pair == null ? null
+                        : new TlsSettings.CertPair(pair.getCertPath(), pair.getKeyPath(), pair.getKeyPassword()));
+            }
+            builder.sniCerts(mapped);
+        }
+        return builder.build();
+    }
+
+    static HealthCheckSettings toHealthCheckSettings(GatewayConfig config) {
+        HealthCheckProperties hc = config == null ? null : config.gatewayProperties().getHealthCheck();
+        if (hc == null) {
+            return HealthCheckSettings.defaults();
+        }
+        HealthCheckSettings.Type type = parseHealthCheckType(hc.getType());
+        Set<Integer> expected = null;
+        if (hc.getExpectedStatuses() != null && !hc.getExpectedStatuses().isEmpty()) {
+            expected = new LinkedHashSet<>();
+            for (Integer status : hc.getExpectedStatuses()) {
+                if (status != null) {
+                    expected.add(status);
+                }
+            }
+        }
+        return HealthCheckSettings.builder()
+                .enabled(hc.isEnabled())
+                .type(type)
+                .httpPath(hc.getHttpPath())
+                .intervalMillis(hc.getIntervalMillis())
+                .timeoutMillis(hc.getTimeoutMillis())
+                .unhealthyThreshold(hc.getUnhealthyThreshold())
+                .healthyThreshold(hc.getHealthyThreshold())
+                .expectedStatuses(expected)
+                .build();
+    }
+
+    static OtlpSettings toOtlpSettings(GatewayConfig config) {
+        OtlpProperties otlp = config == null ? null : config.gatewayProperties().getOtlp();
+        if (otlp == null) {
+            return OtlpSettings.defaults();
+        }
+        return OtlpSettings.builder()
+                .enabled(otlp.isEnabled())
+                .endpoint(otlp.getEndpoint())
+                .serviceName(otlp.getServiceName())
+                .headers(otlp.getHeaders())
+                .batchSize(otlp.getBatchSize())
+                .flushIntervalMillis(otlp.getFlushIntervalMillis())
+                .queueCapacity(otlp.getQueueCapacity())
+                .timeoutMillis(otlp.getTimeoutMillis())
+                .build();
+    }
+
+    static HealthCheckSettings.Type parseHealthCheckType(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return HealthCheckSettings.DEFAULT_TYPE;
+        }
+        String normalized = raw.trim().toUpperCase(Locale.ROOT);
+        if ("TCP".equals(normalized)) {
+            return HealthCheckSettings.Type.TCP;
+        }
+        if ("HTTP".equals(normalized)) {
+            return HealthCheckSettings.Type.HTTP;
+        }
+        throw new IllegalArgumentException("healthCheck.type 仅支持 tcp/http：" + raw);
+    }
+
     static boolean hasStaticUpstream(RouteProperties route) {
         return StaticUpstreamCluster.hasRawTargets(route.getTargetUrl(), route.getTargetUrls());
+    }
+
+    static List<String> copyHosts(List<String> source) {
+        if (source == null || source.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<String> copy = new ArrayList<>(source.size());
+        for (String raw : source) {
+            if (raw != null && !raw.isBlank()) {
+                copy.add(raw.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        return copy;
+    }
+
+    static List<String> copyMethods(List<String> source) {
+        if (source == null || source.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<String> copy = new ArrayList<>(source.size());
+        for (String raw : source) {
+            if (raw != null && !raw.isBlank()) {
+                copy.add(raw.trim().toUpperCase(Locale.ROOT));
+            }
+        }
+        return copy;
+    }
+
+    static List<RouteCondition> toConditions(List<RouteConditionProperties> source) {
+        if (source == null || source.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<RouteCondition> result = new ArrayList<>(source.size());
+        for (RouteConditionProperties item : source) {
+            if (item == null) {
+                continue;
+            }
+            result.add(new RouteCondition(
+                    item.getSource(),
+                    item.getName(),
+                    item.getOperator(),
+                    item.getValue(),
+                    item.getValues()));
+        }
+        return result;
     }
 
     static List<String> copyTargetUrls(List<String> source) {
@@ -195,5 +414,57 @@ final class GatewayConfigMapper {
             }
         }
         return copy;
+    }
+
+    static Map<String, Map<String, Object>> copyPlugins(Map<String, Map<String, Object>> source) {
+        Map<String, Map<String, Object>> copied = new LinkedHashMap<>();
+        if (source == null || source.isEmpty()) {
+            return copied;
+        }
+        for (Map.Entry<String, Map<String, Object>> entry : source.entrySet()) {
+            String pluginName = trimToNull(entry.getKey());
+            if (pluginName == null) {
+                continue;
+            }
+            copied.put(pluginName, copyPluginMap(entry.getValue()));
+        }
+        return copied;
+    }
+
+    private static Map<String, Object> copyPluginMap(Map<String, Object> source) {
+        Map<String, Object> copied = new LinkedHashMap<>();
+        if (source == null || source.isEmpty()) {
+            return copied;
+        }
+        for (Map.Entry<String, Object> entry : source.entrySet()) {
+            copied.put(entry.getKey(), deepCopyPluginValue(entry.getValue()));
+        }
+        return copied;
+    }
+
+    private static Object deepCopyPluginValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            Map<Object, Object> copied = new LinkedHashMap<>(map.size());
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                copied.put(entry.getKey(), deepCopyPluginValue(entry.getValue()));
+            }
+            return copied;
+        }
+        if (value instanceof Collection<?> items) {
+            List<Object> copied = new ArrayList<>(items.size());
+            for (Object item : items) {
+                copied.add(deepCopyPluginValue(item));
+            }
+            return copied;
+        }
+        return value;
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 }

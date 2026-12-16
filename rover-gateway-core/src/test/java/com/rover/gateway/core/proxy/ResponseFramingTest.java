@@ -27,10 +27,10 @@ class ResponseFramingTest {
         return new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.valueOf(status));
     }
 
-    /** 给响应定界并返回。 */
+    /** 给响应定界并返回（按 HTTP/1.1 入站）。 */
     private static HttpResponse framed(int status, String contentLength) {
         HttpResponse response = response(status);
-        NettyUpstreamClient.applyResponseFraming(response, contentLength);
+        ProxyHeaderSupport.applyResponseFraming(response, contentLength, false);
         return response;
     }
 

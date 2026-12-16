@@ -415,7 +415,7 @@ flowchart TB
 - `rover-agent-runtime` 的运行层只依赖端口 `ChatModelGateway`（`com.rover.agent.runtime.llm.ChatModelGateway`，默认实现 `NoopChatModelGateway`）；
   Admin 侧提供 OpenAI 兼容适配器 `AdminChatModelGateway`（热切换、三态），以及 `ModelConfigStore`、`SecretCipher`、`ModelVendor` 和 `ModelPresets`。
   Spring AI 依赖只出现在 `rover-agent-runtime` 与 `rover-admin` 两个模块。
-- Admin 控制台鉴权：`AdminSecurityConfiguration` 提供 `SecurityFilterChain`；登录限流过滤器 `LoginAttemptGuardFilter`
+- Admin 控制台鉴权：`AdminSecurityConfiguration` 提供 `SecurityFilterChain`；登录限流过滤器（由 `LoginRateLimiter` 支撑）
   插在 `UsernamePasswordAuthenticationFilter` 之前；登录态查询在 `AdminAuthController`；登出由 Spring Security 的 `LogoutFilter` 处理。
 - 依赖方向保持单向：`rover-admin` → `rover-agent-runtime` → `rover-agent-core`（core 是纯 Java，无 Spring、无 Jackson）。
 - `rover-gateway-adapter-nacos` 当前是可选的 Nacos 服务发现适配器，可通过 Maven `nacos` profile 打包。

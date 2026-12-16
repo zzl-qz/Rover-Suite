@@ -12,7 +12,24 @@ rover:
   admin:
     gateway-url: http://10.0.10.12:80
     nameserver-manage-url: http://10.0.10.11:8889
-    log-store-path: "${ROVER_ADMIN_LOG_STORE_PATH:./rover-logs/rover}"
+    # 持久化存储（日志库 / 控制台账号 / 安全策略 / Agent 状态库共用）：
+    # 默认内置 SQLite 单文件（零配置）；多节点或集中式部署可切为 MySQL 或 PostgreSQL。
+    storage:
+      # 可选：sqlite（默认） | mysql | postgresql（别名 pg） | h2（历史兼容）
+      type: "${ROVER_ADMIN_STORAGE_TYPE:sqlite}"
+      path: "${ROVER_ADMIN_STORAGE_PATH:./rover-logs/rover}"
+      # --- MySQL 示例 ---
+      # type: mysql
+      # url: "jdbc:mysql://10.0.10.20:3306/rover_admin?useSSL=false&serverTimezone=UTC"
+      # username: rover
+      # password: "REPLACE_WITH_DB_PASSWORD"
+      # max-pool-size: 10
+      # --- PostgreSQL 示例 ---
+      # type: postgresql
+      # url: "jdbc:postgresql://10.0.10.20:5432/rover_admin"
+      # username: rover
+      # password: "REPLACE_WITH_DB_PASSWORD"
+      # max-pool-size: 10
     # 当前 Admin 只有一个管理 token，需与所管理的两端一致。
     admin-token: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
 

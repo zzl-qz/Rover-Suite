@@ -54,10 +54,15 @@ public final class InvestigationService {
         tasks.handler("ALERT", (task, payload) -> {
             try {
                 TimeRange range = new com.fasterxml.jackson.databind.ObjectMapper()
-                        .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false).readValue(payload, TimeRange.class);
+                        .configure(
+                                com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                                false)
+                        .readValue(payload, TimeRange.class);
                 task.bind(task.incidentId(), task.path(), task.target(), range);
                 runAlert(task);
-            } catch (com.fasterxml.jackson.core.JsonProcessingException ex) { throw new IllegalArgumentException("告警 Job 输入损坏", ex); }
+            } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
+                throw new IllegalArgumentException("告警 Job 输入损坏", ex);
+            }
         });
     }
 
@@ -88,7 +93,8 @@ public final class InvestigationService {
         String message = alertMessage == null ? "" : alertMessage.trim();
         if (message.length() > MAX_QUESTION_LENGTH) { throw new IllegalArgumentException("告警文本过长"); }
         TimeRange range = timeRange == null ? TimeRange.unspecified() : timeRange;
-        String fingerprint = fingerprint(state.name(), target, message, Long.toString(range.fromMillis()), Long.toString(range.toMillis()));
+        String fingerprint = fingerprint(
+                state.name(), target, message, Long.toString(range.fromMillis()), Long.toString(range.toMillis()));
         String lifecycleFingerprint = fingerprint(target, Long.toString(range.fromMillis()), Long.toString(range.toMillis()));
         long now = System.currentTimeMillis();
         AlertDelivery previous = alertLifecycles.transaction(tx -> tx.delivery(source, delivery).orElse(null));
@@ -263,7 +269,9 @@ public final class InvestigationService {
         tasks.enqueue(task, kind, payload, fallback);
     }
 
-    public void handler(String kind, java.util.function.BiConsumer<InvestigationTask,String> handler) { tasks.handler(kind, handler); }
+    public void handler(String kind, java.util.function.BiConsumer<InvestigationTask, String> handler) {
+        tasks.handler(kind, handler);
+    }
 
     /** 提交执行失败时回滚登记，避免留下永远 PENDING 的任务。 */
     public void discard(String taskId) {

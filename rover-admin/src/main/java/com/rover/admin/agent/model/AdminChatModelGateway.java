@@ -1,17 +1,25 @@
 package com.rover.admin.agent.model;
 
+import com.rover.agent.core.model.ModelIdentity;
 import com.rover.agent.runtime.llm.ChatModelGateway;
+import com.rover.agent.runtime.llm.ModelClient;
+import com.rover.agent.runtime.llm.ModelContracts;
+import com.rover.agent.runtime.llm.ModelFailures;
+import com.rover.agent.runtime.llm.ModelProviderFailure;
+import com.rover.agent.runtime.llm.ProviderIsolation;
 import com.rover.agent.runtime.llm.TracingToolCallingManager;
 import com.rover.agent.runtime.task.AgentRunLimits;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import jakarta.annotation.PostConstruct;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
@@ -33,8 +41,11 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.retry.RetryPolicy;
 import org.springframework.core.retry.RetryTemplate;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.client.ClientHttpResponse;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResponseErrorHandler;
 import org.springframework.web.client.RestClient;
 
 /**
@@ -49,10 +60,11 @@ public class AdminChatModelGateway implements ChatModelGateway {
     private final ModelConfigStore store;
     private final ObjectProvider<ToolCallingManager> toolCallingManagers;
     private final AgentRunLimits runLimits;
-    private final com.rover.agent.runtime.llm.ProviderIsolation.Policy isolationPolicy;
-    private volatile com.rover.agent.runtime.llm.ProviderIsolation isolation;
-    private final String isolationSalt=java.util.UUID.randomUUID().toString();
+    private final ProviderIsolation.Policy isolationPolicy;
+    private final String isolationSalt = UUID.randomUUID().toString();
+    private final AtomicLong buildSequence = new AtomicLong();
 
+    private volatile ProviderIsolation isolation;
     private volatile ModelSettings applied = ModelSettings.none();
     private volatile ChatClient client;
     /** 快速模型客户端：承接廉价调用；未配置或构建失败时为 null（回退主模型）。 */
@@ -62,27 +74,33 @@ public class AdminChatModelGateway implements ChatModelGateway {
     private volatile Map<Integer, ChatClient> sceneClients = new ConcurrentHashMap<>();
     /** 快速模型的场景超时客户端缓存。 */
     private volatile Map<Integer, ChatClient> fastSceneClients = new ConcurrentHashMap<>();
-    private final AtomicLong buildSequence = new AtomicLong();
     private volatile long buildId;
     private volatile Instant appliedAt;
 
-    public AdminChatModelGateway(ModelConfigStore store, ObjectProvider<ToolCallingManager> toolCallingManagers) {
+    public AdminChatModelGateway(
+            ModelConfigStore store,
+            ObjectProvider<ToolCallingManager> toolCallingManagers) {
         this(store, toolCallingManagers, AgentRunLimits.defaults());
     }
 
-    public AdminChatModelGateway(ModelConfigStore store, ObjectProvider<ToolCallingManager> toolCallingManagers,
-                                AgentRunLimits runLimits) {
-        this(store,toolCallingManagers,runLimits,com.rover.agent.runtime.llm.ProviderIsolation.Policy.defaults());
+    public AdminChatModelGateway(
+            ModelConfigStore store,
+            ObjectProvider<ToolCallingManager> toolCallingManagers,
+            AgentRunLimits runLimits) {
+        this(store, toolCallingManagers, runLimits, ProviderIsolation.Policy.defaults());
     }
 
     @Autowired
-    public AdminChatModelGateway(ModelConfigStore store,ObjectProvider<ToolCallingManager> toolCallingManagers,
-                                 AgentRunLimits runLimits,com.rover.agent.runtime.llm.ProviderIsolation.Policy isolationPolicy) {
+    public AdminChatModelGateway(
+            ModelConfigStore store,
+            ObjectProvider<ToolCallingManager> toolCallingManagers,
+            AgentRunLimits runLimits,
+            ProviderIsolation.Policy isolationPolicy) {
         this.store = store;
         this.toolCallingManagers = toolCallingManagers;
         this.runLimits = runLimits;
-        this.isolationPolicy=isolationPolicy;
-        this.isolation=new com.rover.agent.runtime.llm.ProviderIsolation(isolationPolicy);
+        this.isolationPolicy = isolationPolicy;
+        this.isolation = new ProviderIsolation(isolationPolicy);
     }
 
     @PostConstruct
@@ -96,35 +114,17 @@ public class AdminChatModelGateway implements ChatModelGateway {
      */
     public synchronized void apply(ModelSettings candidate) {
         if (!candidate.configured()) {
-            this.applied = candidate;
-            this.client = null;
-            this.fastClient = null;
-            this.sceneClients = new ConcurrentHashMap<>();
-            this.fastSceneClients = new ConcurrentHashMap<>();
-            this.lastError = null;
+            clearClients(candidate, null);
             return;
         }
         if (candidate.keyState() == ModelSettings.KeyState.UNREADABLE) {
-            this.applied = candidate;
-            this.client = null;
-            this.fastClient = null;
-            this.sceneClients = new ConcurrentHashMap<>();
-            this.fastSceneClients = new ConcurrentHashMap<>();
-            this.lastError = "API 密钥无法解密，请重新填写";
+            clearClients(candidate, "API 密钥无法解密，请重新填写");
             log.warn("模型 API 密钥无法解密，模型停用");
             return;
         }
         try {
             ChatClient built = build(candidate);
-            ChatClient fastBuilt = null;
-            if (candidate.fastConfigured()) {
-                try {
-                    fastBuilt = buildFast(candidate, candidate.timeoutSeconds());
-                } catch (RuntimeException | LinkageError ex) {
-                    // 快速模型只是加速项：构建失败只降级（fastClient=null → 回退主模型），不拖累主诊断链。
-                    log.warn("快速模型客户端构建失败，廉价调用回退主模型：{}", ex.toString());
-                }
-            }
+            ChatClient fastBuilt = buildFastBestEffort(candidate);
             this.applied = candidate;
             this.client = built;
             this.fastClient = fastBuilt;
@@ -133,13 +133,35 @@ public class AdminChatModelGateway implements ChatModelGateway {
             this.lastError = null;
             this.buildId = buildSequence.incrementAndGet();
             this.appliedAt = Instant.now();
-            this.isolation=new com.rover.agent.runtime.llm.ProviderIsolation(isolationPolicy);
+            this.isolation = new ProviderIsolation(isolationPolicy);
             log.info("模型已生效：{}（buildId={}）", description(), buildId);
         } catch (RuntimeException | LinkageError ex) {
             // LinkageError（类缺失、依赖版本不匹配）也在这里收敛：模型建不起来只是「模型不可用」，
             // 规则诊断与其余功能都不需要模型，不该让一件配置问题把整个 Admin 拖得住不了。
             this.lastError = "模型客户端构建失败：" + describe(ex);
             log.warn("模型客户端构建失败，继续使用上一个生效配置：{}", ex.toString());
+        }
+    }
+
+    private void clearClients(ModelSettings candidate, String errorMessage) {
+        this.applied = candidate;
+        this.client = null;
+        this.fastClient = null;
+        this.sceneClients = new ConcurrentHashMap<>();
+        this.fastSceneClients = new ConcurrentHashMap<>();
+        this.lastError = errorMessage;
+    }
+
+    private ChatClient buildFastBestEffort(ModelSettings candidate) {
+        if (!candidate.fastConfigured()) {
+            return null;
+        }
+        try {
+            return buildFast(candidate, candidate.timeoutSeconds());
+        } catch (RuntimeException | LinkageError ex) {
+            // 快速模型只是加速项：构建失败只降级（fastClient=null → 回退主模型），不拖累主诊断链。
+            log.warn("快速模型客户端构建失败，廉价调用回退主模型：{}", ex.toString());
+            return null;
         }
     }
 
@@ -162,25 +184,55 @@ public class AdminChatModelGateway implements ChatModelGateway {
     }
 
     @Override
-    public synchronized com.rover.agent.runtime.llm.ModelClient select(Purpose purpose,int timeoutSeconds,boolean thinkingEnabled) {
-        ChatClient selected=switch(purpose) {
+    public synchronized ModelClient select(Purpose purpose, int timeoutSeconds, boolean thinkingEnabled) {
+        ChatClient selected = switch (purpose) {
             case CONVERSATION -> chatClient();
             case LIGHTWEIGHT -> chatClient(timeoutSeconds);
         };
-        ModelSettings settings=applied;
-        if (purpose==Purpose.LIGHTWEIGHT && settings.fastConfigured() && fastClient!=null) {
-            var fast=settings.fast();
-            settings=new ModelSettings(true,fast.baseUrl(),fast.apiKey(),fast.model(),settings.timeoutSeconds(),settings.source(),ModelSettings.keyStateOf(fast.apiKey()));
+        ModelSettings settings = effectiveSettingsFor(purpose);
+        int rawTimeout = purpose == Purpose.CONVERSATION || timeoutSeconds <= 0
+                ? settings.timeoutSeconds()
+                : Math.min(settings.timeoutSeconds(), timeoutSeconds);
+        int effectiveTimeout = ModelSettings.clampTimeout(rawTimeout);
+        boolean thinking = purpose == Purpose.CONVERSATION;
+
+        URI endpoint = URI.create(settings.baseUrl());
+        String endpointId = ModelContracts.digest(
+                endpoint.getScheme(),
+                endpoint.getHost(),
+                Integer.toString(endpoint.getPort()),
+                endpoint.getRawPath());
+        String revision = ModelContracts.digest(
+                endpointId,
+                settings.model(),
+                Integer.toString(effectiveTimeout),
+                Boolean.toString(thinking),
+                Integer.toString(runLimits.maxOutputTokens()));
+        ModelIdentity identity = new ModelIdentity(
+                vendorOf(settings.baseUrl()).name(),
+                settings.model(),
+                endpointId,
+                revision,
+                effectiveTimeout,
+                thinking);
+        String isolationKey = ModelContracts.digest(isolationSalt, endpointId, settings.apiKey());
+        return new ModelClient(selected, identity, isolation, isolationKey);
+    }
+
+    private ModelSettings effectiveSettingsFor(Purpose purpose) {
+        ModelSettings settings = applied;
+        if (purpose == Purpose.LIGHTWEIGHT && settings.fastConfigured() && fastClient != null) {
+            FastModel fast = settings.fast();
+            return new ModelSettings(
+                    true,
+                    fast.baseUrl(),
+                    fast.apiKey(),
+                    fast.model(),
+                    settings.timeoutSeconds(),
+                    settings.source(),
+                    ModelSettings.keyStateOf(fast.apiKey()));
         }
-        int effective=purpose==Purpose.CONVERSATION || timeoutSeconds<=0 ? settings.timeoutSeconds() : Math.min(settings.timeoutSeconds(),timeoutSeconds);
-        effective=ModelSettings.clampTimeout(effective);
-        boolean thinking=purpose==Purpose.CONVERSATION;
-        URI endpoint=URI.create(settings.baseUrl());
-        String endpointId=com.rover.agent.runtime.llm.ModelContracts.digest(endpoint.getScheme(),endpoint.getHost(),Integer.toString(endpoint.getPort()),endpoint.getRawPath());
-        String revision=com.rover.agent.runtime.llm.ModelContracts.digest(endpointId,settings.model(),Integer.toString(effective),Boolean.toString(thinking),Integer.toString(runLimits.maxOutputTokens()));
-        var identity=new com.rover.agent.core.model.ModelIdentity(vendorOf(settings.baseUrl()).name(),settings.model(),endpointId,revision,effective,thinking);
-        String key=com.rover.agent.runtime.llm.ModelContracts.digest(isolationSalt,endpointId,settings.apiKey());
-        return new com.rover.agent.runtime.llm.ModelClient(selected,identity,isolation,key);
+        return settings;
     }
 
     @Override
@@ -236,8 +288,14 @@ public class AdminChatModelGateway implements ChatModelGateway {
     /** 用快速模型配置建客户端：不做深度思考，也不落盘、不改当前生效配置。 */
     private ChatClient buildFast(ModelSettings settings, int timeoutSeconds) {
         FastModel fast = settings.fast();
-        ModelSettings fastSettings = new ModelSettings(true, fast.baseUrl(), fast.apiKey(), fast.model(),
-                ModelSettings.clampTimeout(timeoutSeconds), settings.source(), ModelSettings.keyStateOf(fast.apiKey()));
+        ModelSettings fastSettings = new ModelSettings(
+                true,
+                fast.baseUrl(),
+                fast.apiKey(),
+                fast.model(),
+                ModelSettings.clampTimeout(timeoutSeconds),
+                settings.source(),
+                ModelSettings.keyStateOf(fast.apiKey()));
         return build(fastSettings, false);
     }
 
@@ -282,9 +340,18 @@ public class AdminChatModelGateway implements ChatModelGateway {
         // 场景客户端服务的是「廉价调用」（见 ChatModelGateway#chatClient(int)），因此不开深度思考：
         // 场景客户端统一采用低成本配置。
         int configured = ModelSettings.clampTimeout(settings.timeoutSeconds());
-        int effective = timeoutSeconds <= 0 ? configured : Math.min(configured, ModelSettings.clampTimeout(timeoutSeconds));
-        return build(new ModelSettings(settings.enabled(), settings.baseUrl(), settings.apiKey(), settings.model(),
-                effective, settings.source(), settings.keyState()), false);
+        int effective = timeoutSeconds <= 0
+                ? configured
+                : Math.min(configured, ModelSettings.clampTimeout(timeoutSeconds));
+        ModelSettings scoped = new ModelSettings(
+                settings.enabled(),
+                settings.baseUrl(),
+                settings.apiKey(),
+                settings.model(),
+                effective,
+                settings.source(),
+                settings.keyState());
+        return build(scoped, false);
     }
 
     /** 构建客户端；构建不成功必须抛异常，由 {@link #apply(ModelSettings)} 决定是否保留上一个可用客户端。 */
@@ -303,8 +370,13 @@ public class AdminChatModelGateway implements ChatModelGateway {
         };
         // 工具循环在 ChatClient 的 advisor 里跑，不走模型上的 ToolCallingManager。
         // 调用号必须从这里绑上，证据才能对上这一次 tool call。
-        return ChatClient.builder(model, ObservationRegistry.NOOP, null, null,
-                ToolCallingAdvisor.builder().toolCallingManager(toolCallingManager())).build();
+        return ChatClient.builder(
+                        model,
+                        ObservationRegistry.NOOP,
+                        null,
+                        null,
+                        ToolCallingAdvisor.builder().toolCallingManager(toolCallingManager()))
+                .build();
     }
 
     /** 按服务地址选择协议；智谱和 DeepSeek 使用支持 reasoning_content 的客户端。 */
@@ -348,13 +420,7 @@ public class AdminChatModelGateway implements ChatModelGateway {
                 .baseUrl(settings.baseUrl())
                 .apiKey(key(settings))
                 .restClientBuilder(restClient(settings))
-                .responseErrorHandler(new org.springframework.web.client.ResponseErrorHandler() {
-                    @Override public boolean hasError(org.springframework.http.client.ClientHttpResponse response) throws java.io.IOException { return response.getStatusCode().isError(); }
-                    @Override public void handleError(URI uri,org.springframework.http.HttpMethod method,org.springframework.http.client.ClientHttpResponse response) throws java.io.IOException {
-                        int retry=com.rover.agent.runtime.llm.ModelFailures.parseRetryAfter(response.getHeaders().getFirst("Retry-After"));
-                        throw new com.rover.agent.runtime.llm.ModelProviderFailure(response.getStatusCode().value(),retry);
-                    }
-                })
+                .responseErrorHandler(providerErrorHandler())
                 .build();
         return DeepSeekChatModel.builder()
                 .deepSeekApi(api)
@@ -363,6 +429,23 @@ public class AdminChatModelGateway implements ChatModelGateway {
                 .retryTemplate(noRetry())
                 .observationRegistry(ObservationRegistry.NOOP)
                 .build();
+    }
+
+    private static ResponseErrorHandler providerErrorHandler() {
+        return new ResponseErrorHandler() {
+            @Override
+            public boolean hasError(ClientHttpResponse response) throws IOException {
+                return response.getStatusCode().isError();
+            }
+
+            @Override
+            public void handleError(URI uri, HttpMethod method, ClientHttpResponse response)
+                    throws IOException {
+                int retryAfter = ModelFailures.parseRetryAfter(
+                        response.getHeaders().getFirst("Retry-After"));
+                throw new ModelProviderFailure(response.getStatusCode().value(), retryAfter);
+            }
+        };
     }
 
     /** OpenAI 兼容客户端：本地 Ollama / vLLM 与其余兼容服务都走这条。 */
@@ -424,8 +507,11 @@ public class AdminChatModelGateway implements ChatModelGateway {
     /** 按模型名判断深度思考支持；未知模型默认禁用。 */
     private static boolean supportsThinking(String model) {
         String name = model == null ? "" : model.trim().toLowerCase(Locale.ROOT);
-        return name.startsWith("glm-4.5") || name.startsWith("glm-4.6") || name.startsWith("glm-4.7")
-                || name.startsWith("glm-5") || name.startsWith("glm-z1");
+        return name.startsWith("glm-4.5")
+                || name.startsWith("glm-4.6")
+                || name.startsWith("glm-4.7")
+                || name.startsWith("glm-5")
+                || name.startsWith("glm-z1");
     }
 
     /** 读取响应帧中的 reasoning_content 增量；字段缺失或类型不符时返回空串。 */

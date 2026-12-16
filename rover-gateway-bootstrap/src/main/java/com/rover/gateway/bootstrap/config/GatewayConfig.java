@@ -1,20 +1,28 @@
 package com.rover.gateway.bootstrap.config;
 
 import com.rover.common.constants.NameserverConstants;
+import com.rover.common.db.DatabaseConfig;
+import com.rover.common.db.DatabaseType;
 import com.rover.common.plugin.PluginSpiLoader;
 import com.rover.common.spi.loadbalance.LoadBalancer;
 import com.rover.gateway.core.config.GatewayDefaults;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
+import com.rover.gateway.core.health.HealthCheckSettings;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.server.CorsSettings;
+import com.rover.gateway.core.tls.TlsSettings;
+import com.rover.gateway.core.trace.OtlpSettings;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import lombok.Data;
 
 /**
@@ -116,58 +124,48 @@ public class GatewayConfig {
                         GatewayDefaults.STREAM_IDLE_TIMEOUT_SECONDS));
     }
 
-    /** 用户在 YAML 里填了正数，才写进 -D，给连接池、闸门、空闲超时和半截请求超时读。 */
-    public void exportPositiveOverrides() {
-        putIfPositive(GatewaySystemProperties.MAX_INFLIGHT, gatewayProperties().getServer().getMaxInflight());
-        putIfPositive(
-                GatewaySystemProperties.MAX_CONNECTIONS_PER_EVENT_LOOP,
-                gatewayProperties().getProxy().getMaxConnectionsPerEventLoop());
-        putIfPositive(
-                GatewaySystemProperties.MAX_PENDING_ACQUIRES,
-                gatewayProperties().getProxy().getMaxPendingAcquires());
-        putIfPositive(
-                GatewaySystemProperties.INBOUND_IDLE_TIMEOUT_SECONDS,
-                gatewayProperties().getServer().getIdleTimeoutSeconds());
-        putIfPositive(
-                GatewaySystemProperties.REQUEST_IDLE_TIMEOUT_SECONDS,
-                gatewayProperties().getServer().getRequestIdleTimeoutSeconds());
-        putIfPositive(
-                GatewaySystemProperties.MAX_WEBSOCKET_CONNECTIONS,
-                gatewayProperties().getServer().getMaxWebSocketConnections());
-        putIfPositive(
-                GatewaySystemProperties.OUTBOUND_IDLE_TIMEOUT_SECONDS,
-                gatewayProperties().getProxy().getIdleTimeoutSeconds());
-        putIfPositive(
-                GatewaySystemProperties.STREAM_IDLE_TIMEOUT_SECONDS,
-                gatewayProperties().getProxy().getStreamIdleTimeoutSeconds());
-        putIfPositive(
-                GatewaySystemProperties.MAX_SSE_CONNECTIONS,
-                gatewayProperties().getServer().getMaxSseConnections());
-        putIfPositive(
-                GatewaySystemProperties.WEBSOCKET_MAX_FRAME_PAYLOAD_BYTES,
-                gatewayProperties().getProxy().getWebSocketMaxFramePayloadBytes());
-        putIfPositive(
-                GatewaySystemProperties.MAX_STREAMS_PER_IP,
-                gatewayProperties().getServer().getMaxStreamsPerIp());
-        putIfPositive(
-                GatewaySystemProperties.STREAM_CONNECT_RATE_PER_SECOND,
-                gatewayProperties().getServer().getStreamConnectRatePerSecond());
-        putIfPositive(
-                GatewaySystemProperties.STREAM_CONNECT_BURST,
-                gatewayProperties().getServer().getStreamConnectBurst());
-        putIfPositive(
-                GatewaySystemProperties.STREAM_RETRY_AFTER_SECONDS,
-                gatewayProperties().getProxy().getStreamRetryAfterSeconds());
-        List<String> trusted = gatewayProperties().getServer().getTrustedProxies();
-        if (trusted != null && !trusted.isEmpty()) {
-            System.setProperty(GatewaySystemProperties.TRUSTED_PROXIES, String.join(",", trusted));
+    /** YAML > -D > 默认 0（按 CPU 自动收敛至 [2, 16]）。 */
+    public int getWorkerThreadsOrDefault() {
+        int yaml = gatewayProperties().getServer().getWorkerThreads();
+        if (yaml > 0) {
+            return yaml;
         }
+        return Math.max(0, Integer.getInteger(GatewaySystemProperties.WORKER_THREADS, 0));
     }
 
-    private static void putIfPositive(String key, int value) {
-        if (value > 0) {
-            System.setProperty(key, Integer.toString(value));
+    /**
+     * 按 {@code YAML > -D > 默认值} 合并生成不可变运行期配置，不再向全局 {@code System.properties} 回写。
+     */
+    public GatewayOptions toGatewayOptions() {
+        return GatewayConfigMapper.toGatewayOptions(this);
+    }
+
+    /**
+     * 解析 Gateway 持久化存储配置。
+     * 未显式配置时默认返回 null（由各存储默认在 overlay 同目录创建内置 SQLite 单文件）。
+     */
+    public DatabaseConfig toStorageConfig() {
+        StorageProperties storage = gatewayProperties().getStorage();
+        if (storage == null) {
+            return null;
         }
+        boolean hasType = storage.getType() != null && !storage.getType().isBlank();
+        boolean hasUrl = storage.getUrl() != null && !storage.getUrl().isBlank();
+        boolean hasPath = storage.getPath() != null && !storage.getPath().isBlank();
+        if (!hasType && !hasUrl && !hasPath) {
+            return null;
+        }
+        DatabaseType resolvedType = !hasType && hasUrl
+                ? DatabaseType.detectFromJdbcUrl(storage.getUrl())
+                : DatabaseType.from(storage.getType());
+        if (resolvedType.isEmbedded() && !hasUrl && !hasPath) {
+            // 仅指定 type=sqlite / type=h2 而未指定路径时，沿用默认 overlay 目录（通过非空占位路径触发 deriveSibling）
+            String fallbackPath = com.rover.gateway.core.route.RouteOverlayStore.DEFAULT_PATH.toString();
+            return DatabaseConfig.resolve(resolvedType.name(), fallbackPath, null,
+                    storage.getUsername(), storage.getPassword(), storage.getMaxPoolSize());
+        }
+        return DatabaseConfig.resolve(storage.getType(), storage.getPath(), storage.getUrl(),
+                storage.getUsername(), storage.getPassword(), storage.getMaxPoolSize());
     }
 
     public String getProxyOutboundOrDefault() {
@@ -236,52 +234,64 @@ public class GatewayConfig {
         return GatewayConfigMapper.toRouteConfigs(this);
     }
 
+    /** 把配置的可复用插件组合（pluginConfigs）转换为防御性深拷贝副本。 */
+    public Map<String, Map<String, Map<String, Object>>> toPluginConfigs() {
+        return GatewayConfigMapper.toPluginConfigs(this);
+    }
+
     public DiscoverySettings toDiscoverySettings() {
         return GatewayConfigMapper.toDiscoverySettings(this);
+    }
+
+    /** 把 yml 的 tls 配置转为 core 的不可变 TlsSettings。 */
+    public TlsSettings toTlsSettings() {
+        return GatewayConfigMapper.toTlsSettings(this);
+    }
+
+    /** 把 yml 的 healthCheck 配置转为 core 的不可变 HealthCheckSettings。 */
+    public HealthCheckSettings toHealthCheckSettings() {
+        return GatewayConfigMapper.toHealthCheckSettings(this);
+    }
+
+    /** 把 yml 的 otlp 配置转为 core 的不可变 OtlpSettings。 */
+    public OtlpSettings toOtlpSettings() {
+        return GatewayConfigMapper.toOtlpSettings(this);
     }
 
     GatewayProperties gatewayProperties() {
         if (rover == null) {
             rover = new RoverProperties();
         }
-        if (rover.getGateway() == null) {
-            rover.setGateway(new GatewayProperties());
-        }
-        GatewayProperties gateway = rover.getGateway();
-        if (gateway.getServer() == null) {
-            gateway.setServer(new ServerProperties());
-        }
-        if (gateway.getProxy() == null) {
-            gateway.setProxy(new ProxyProperties());
-        }
-        if (gateway.getFilters() == null) {
-            gateway.setFilters(new FilterProperties());
-        }
-        if (gateway.getRateLimit() == null) {
-            gateway.setRateLimit(new RateLimitProperties());
-        }
-        if (gateway.getCircuitBreaker() == null) {
-            gateway.setCircuitBreaker(new CircuitBreakerProperties());
-        }
-        if (gateway.getRetry() == null) {
-            gateway.setRetry(new RetryProperties());
-        }
-        if (gateway.getDiscovery() == null) {
-            gateway.setDiscovery(new DiscoveryProperties());
-        }
-        if (gateway.getDiscovery().getNameserver() == null) {
-            gateway.getDiscovery().setNameserver(new NameserverProperties());
-        }
-        if (gateway.getDiscovery().getNacos() == null) {
-            gateway.getDiscovery().setNacos(new NacosProperties());
-        }
-        if (gateway.getMetrics() == null) {
-            gateway.setMetrics(new MetricsProperties());
-        }
-        if (gateway.getTrace() == null) {
-            gateway.setTrace(new TraceProperties());
-        }
+        GatewayProperties gateway = fill(rover::getGateway, rover::setGateway, GatewayProperties::new);
+        fill(gateway::getServer, gateway::setServer, ServerProperties::new);
+        fill(gateway::getProxy, gateway::setProxy, ProxyProperties::new);
+        fill(gateway::getFilters, gateway::setFilters, FilterProperties::new);
+        fill(gateway::getRateLimit, gateway::setRateLimit, RateLimitProperties::new);
+        fill(gateway::getCircuitBreaker, gateway::setCircuitBreaker, CircuitBreakerProperties::new);
+        fill(gateway::getRetry, gateway::setRetry, RetryProperties::new);
+        DiscoveryProperties discovery = fill(gateway::getDiscovery, gateway::setDiscovery, DiscoveryProperties::new);
+        fill(discovery::getNameserver, discovery::setNameserver, NameserverProperties::new);
+        fill(discovery::getNacos, discovery::setNacos, NacosProperties::new);
+        fill(gateway::getMetrics, gateway::setMetrics, MetricsProperties::new);
+        fill(gateway::getTrace, gateway::setTrace, TraceProperties::new);
+        fill(gateway::getTls, gateway::setTls, TlsProperties::new);
+        fill(gateway::getHealthCheck, gateway::setHealthCheck, HealthCheckProperties::new);
+        fill(gateway::getOtlp, gateway::setOtlp, OtlpProperties::new);
+        fill(gateway::getStorage, gateway::setStorage, StorageProperties::new);
+        fill(gateway::getPluginConfigs, gateway::setPluginConfigs, LinkedHashMap::new);
         return gateway;
+    }
+
+    /** YAML 绑定可能把嵌套对象留成 null，读取前补上和字段初始值相同的默认对象。 */
+    private static <T> T fill(java.util.function.Supplier<T> get, java.util.function.Consumer<T> set,
+                              java.util.function.Supplier<T> factory) {
+        T value = get.get();
+        if (value != null) {
+            return value;
+        }
+        value = factory.get();
+        set.accept(value);
+        return value;
     }
 
     String resolveStripPrefix(RouteProperties route) {
@@ -318,7 +328,27 @@ public class GatewayConfig {
         private DiscoveryProperties discovery = new DiscoveryProperties();
         private MetricsProperties metrics = new MetricsProperties();
         private TraceProperties trace = new TraceProperties();
+        private TlsProperties tls = new TlsProperties();
+        private HealthCheckProperties healthCheck = new HealthCheckProperties();
+        private OtlpProperties otlp = new OtlpProperties();
+        private StorageProperties storage = new StorageProperties();
+        /** 可复用命名插件组合（模板）：key 为组合 ID，value 为 插件名 -> 插件参数表。 */
+        private Map<String, Map<String, Map<String, Object>>> pluginConfigs = new LinkedHashMap<>();
         private List<RouteProperties> routes = new ArrayList<>();
+    }
+
+    @Data
+    public static class StorageProperties {
+        /** 数据库类型：sqlite（默认内置）| mysql | postgresql | h2。 */
+        private String type;
+        /** 嵌入式数据库（sqlite / h2）基础文件路径；留空默认落在 routes.overlay.json 同目录。 */
+        private String path;
+        /** 外置数据库（mysql / postgresql）完整 JDBC URL。 */
+        private String url;
+        private String username;
+        private String password;
+        /** 连接池大小；<=0 按数据库类型取默认值（嵌入式 1，外置 10）。 */
+        private int maxPoolSize;
     }
 
     @Data
@@ -332,6 +362,51 @@ public class GatewayConfig {
         private boolean enabled = true;
         private long slowThresholdMillis = GatewayDefaults.TRACE_SLOW_THRESHOLD_MILLIS;
         private double sampleRate = GatewayDefaults.TRACE_SAMPLE_RATE;
+    }
+
+    @Data
+    public static class TlsProperties {
+        private boolean enabled = false;
+        private String certPath;
+        private String keyPath;
+        private String keyPassword;
+        private boolean http2Enabled = true;
+        private Map<String, SniCertProperties> sniCerts = new LinkedHashMap<>();
+        private List<String> protocols = new ArrayList<>();
+        private boolean outboundInsecureSkipVerify = false;
+        private String outboundTrustCertPath;
+    }
+
+    @Data
+    public static class SniCertProperties {
+        private String certPath;
+        private String keyPath;
+        private String keyPassword;
+    }
+
+    @Data
+    public static class HealthCheckProperties {
+        private boolean enabled = HealthCheckSettings.DEFAULT_ENABLED;
+        /** tcp | http */
+        private String type = HealthCheckSettings.DEFAULT_TYPE.name().toLowerCase();
+        private String httpPath = HealthCheckSettings.DEFAULT_HTTP_PATH;
+        private long intervalMillis = HealthCheckSettings.DEFAULT_INTERVAL_MILLIS;
+        private int timeoutMillis = HealthCheckSettings.DEFAULT_TIMEOUT_MILLIS;
+        private int unhealthyThreshold = HealthCheckSettings.DEFAULT_UNHEALTHY_THRESHOLD;
+        private int healthyThreshold = HealthCheckSettings.DEFAULT_HEALTHY_THRESHOLD;
+        private List<Integer> expectedStatuses = new ArrayList<>();
+    }
+
+    @Data
+    public static class OtlpProperties {
+        private boolean enabled = OtlpSettings.DEFAULT_ENABLED;
+        private String endpoint = OtlpSettings.DEFAULT_ENDPOINT;
+        private String serviceName = OtlpSettings.DEFAULT_SERVICE_NAME;
+        private Map<String, String> headers = new LinkedHashMap<>();
+        private int batchSize = OtlpSettings.DEFAULT_BATCH_SIZE;
+        private long flushIntervalMillis = OtlpSettings.DEFAULT_FLUSH_INTERVAL_MILLIS;
+        private int queueCapacity = OtlpSettings.DEFAULT_QUEUE_CAPACITY;
+        private long timeoutMillis = OtlpSettings.DEFAULT_TIMEOUT_MILLIS;
     }
 
     @Data
@@ -415,6 +490,8 @@ public class GatewayConfig {
         private boolean dispatchOnEventLoop = false;
         /** auto / nio / epoll / kqueue。auto 有原生库就用。 */
         private String ioTransport = "auto";
+        /** Netty Worker EventLoop 线程数。0=自动收敛 min(max(2, CPU), 16)，允许 0~256，也可 -Drover.gateway.workerThreads */
+        private int workerThreads;
         /** 在途闸门。0=默认 max(64, CPU×8)，也可 -Drover.gateway.maxInflight */
         private int maxInflight;
         /** 入站读空闲超时（秒）。0=默认 60 */
@@ -474,6 +551,14 @@ public class GatewayConfig {
     public static class RouteProperties {
         private String id;
         private String businessPrefix;
+        /** 可选：匹配的 Host 列表（精确 api.example.com 或通配 *.example.com）。 */
+        private List<String> hosts = new ArrayList<>();
+        /** 可选：匹配的 HTTP 方法列表（GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS 等）。 */
+        private List<String> methods = new ArrayList<>();
+        /** 可选：显式路由优先级，值越大越优先；不写默认 0。 */
+        private Integer priority;
+        /** 可选：请求头/查询参数匹配条件列表（全部满足才命中）。 */
+        private List<RouteConditionProperties> conditions = new ArrayList<>();
         private String targetUrl;
         /** 静态多上游，元素可写 http://host:port|weight */
         private List<String> targetUrls = new ArrayList<>();
@@ -486,6 +571,25 @@ public class GatewayConfig {
         private Integer requestTimeoutMillis;
         /** 本路由 SSE/WS 无数据期间的超时（秒）；不写沿用 proxy.streamIdleTimeoutSeconds，0=不限制 */
         private Integer streamIdleTimeoutSeconds;
+        /** 可选：引用的可复用插件组合 ID（对应 rover.gateway.pluginConfigs 下的键）。 */
+        private String pluginConfigId;
+        /** 路由级插件编排配置：key 为插件名，value 为该插件参数表；与 pluginConfigId 合并时以内联配置优先。 */
+        private Map<String, Map<String, Object>> plugins = new LinkedHashMap<>();
+    }
+
+    /** 路由的多维匹配条件（YAML 绑定形态，对应 {@link com.rover.gateway.core.route.RouteCondition}）。 */
+    @Data
+    public static class RouteConditionProperties {
+        /** 条件来源：header 或 query。 */
+        private String source;
+        /** 请求头名或查询参数名。 */
+        private String name;
+        /** 操作符：== / != / ~= / in / exists。 */
+        private String operator;
+        /** 单值或正则表达式（用于 == / != / ~=）。 */
+        private String value;
+        /** 候选值集合（用于 in）。 */
+        private List<String> values = new ArrayList<>();
     }
 
     /** 路由的一个版本目标：注册中心里的某个服务 + 分组，以及它在该路由上的权重。 */

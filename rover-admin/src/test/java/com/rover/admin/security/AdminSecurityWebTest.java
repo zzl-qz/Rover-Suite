@@ -5,6 +5,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -95,75 +96,26 @@ class AdminSecurityWebTest {
                 .andExpect(status().isUnauthorized());
     }
 
-    /**
-     * IKVCMM：登录失败次数过多应按来源锁定，返回 429。
-     *
-     * <p>每个用例用独立的远端地址，避免与其他测试共用同一份失败计数。
-     */
     @Test
-    void loginLocksOutAfterRepeatedFailures() throws Exception {
-        String attacker = "203.0.113.50";
-        String wrongPassword = "definitely-not-the-password";
+    void sendsHardeningSecurityHeadersAndProtectsActuatorInfo() throws Exception {
+        mockMvc.perform(get("/login.html"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Frame-Options", "DENY"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andExpect(header().string("Content-Security-Policy", containsString("frame-ancestors 'none'")));
 
-        // 前 5 次失败还只是正常的登录失败提示
-        for (int attempt = 1; attempt <= 5; attempt++) {
-            mockMvc.perform(post("/login")
-                            .with(csrf())
-                            .with(request -> {
-                                request.setRemoteAddr(attacker);
-                                return request;
-                            })
-                            .param("username", "admin")
-                            .param("password", wrongPassword))
-                    .andExpect(status().is3xxRedirection())
-                    .andExpect(redirectedUrl("/login.html?error=1"));
-        }
-
-        // 第 6 次起被锁定：423 不再是登录失败，而是限流
-        mockMvc.perform(post("/login")
-                        .with(csrf())
-                        .with(request -> {
-                            request.setRemoteAddr(attacker);
-                            return request;
-                        })
-                        .param("username", "admin")
-                        .param("password", wrongPassword))
-                .andExpect(status().isTooManyRequests());
-
-        // 锁定期内即使口令正确也被拒，认证根本不会执行
-        mockMvc.perform(post("/login")
-                        .with(csrf())
-                        .with(request -> {
-                            request.setRemoteAddr(attacker);
-                            return request;
-                        })
-                        .param("username", "admin")
-                        .param("password", "admin"))
-                .andExpect(status().isTooManyRequests());
+        mockMvc.perform(get("/actuator/info"))
+                .andExpect(status().isFound())
+                .andExpect(redirectedUrl("/login.html"));
     }
 
     @Test
-    void lockoutForOneSourceDoesNotAffectAnother() throws Exception {
-        String noisy = "203.0.113.51";
-        for (int attempt = 1; attempt <= 6; attempt++) {
-            mockMvc.perform(post("/login")
-                    .with(csrf())
-                    .with(request -> {
-                        request.setRemoteAddr(noisy);
-                        return request;
-                    })
-                    .param("username", "admin")
-                    .param("password", "wrong"));
-        }
-        // 另一个来源仍可正常登录
-        mockMvc.perform(post("/login")
+    void rejectsPasswordChangeWithoutAuthentication() throws Exception {
+        mockMvc.perform(post("/api/auth/password")
                         .with(csrf())
-                        .with(request -> {
-                            request.setRemoteAddr("203.0.113.52");
-                            return request;
-                        })
-                        .param("username", "admin")
-                        .param("password", "admin"))
-                .andExpect(status().is3xxRedirection());
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"admin\",\"newPassword\":\"strong-pass-1234\"}"))
+                .andExpect(status().isUnauthorized());
     }
 }

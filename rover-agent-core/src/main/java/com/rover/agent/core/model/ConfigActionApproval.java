@@ -7,6 +7,7 @@ public record ConfigActionApproval(String approver, String intentHash, String po
                 || intentHash == null || !intentHash.matches("[0-9a-f]{64}")
                 || policyVersion == null || policyVersion.isBlank() || policyVersion.length() > 128
                 || approvedAtMillis <= 0) { throw new IllegalArgumentException("配置动作审批记录无效"); }
-        approver = approver.trim(); policyVersion = policyVersion.trim();
+        approver = approver.trim();
+        policyVersion = policyVersion.trim();
     }
 }

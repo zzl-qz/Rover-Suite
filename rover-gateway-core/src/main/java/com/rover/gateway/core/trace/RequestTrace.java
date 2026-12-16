@@ -14,6 +14,8 @@ import java.util.List;
 public class RequestTrace {
 
     private final String traceId;
+    private final String spanId;
+    private final String parentSpanId;
     private final String method;
     private final String path;
     private final String routeId;
@@ -42,8 +44,27 @@ public class RequestTrace {
     public RequestTrace(String traceId, String method, String path, String routeId, String targetUrl,
                         int statusCode, long startMillis, long totalCostMs, boolean slow, List<Phase> phases,
                         ResponseObservation observation) {
-        this.observation = observation;
+        this(traceId, null, null, method, path, routeId, targetUrl,
+                statusCode, startMillis, totalCostMs, slow, phases, observation);
+    }
+
+    public RequestTrace(
+            String traceId,
+            String spanId,
+            String parentSpanId,
+            String method,
+            String path,
+            String routeId,
+            String targetUrl,
+            int statusCode,
+            long startMillis,
+            long totalCostMs,
+            boolean slow,
+            List<Phase> phases,
+            ResponseObservation observation) {
         this.traceId = traceId;
+        this.spanId = spanId;
+        this.parentSpanId = parentSpanId;
         this.method = method;
         this.path = path;
         this.routeId = routeId;
@@ -53,6 +74,7 @@ public class RequestTrace {
         this.totalCostMs = totalCostMs;
         this.slow = slow;
         this.phases = phases;
+        this.observation = observation;
     }
 
     /** 单阶段耗时（毫秒）。 */

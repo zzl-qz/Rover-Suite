@@ -60,6 +60,7 @@ public record KnowledgeDocumentVersion(String documentId, int version, ResourceS
 
     public KnowledgeDocumentVersion revoke(String actor, long at) {
         return new KnowledgeDocumentVersion(documentId, version, scope, title, content, keywords, sourceVersion,
-                createdBy, createdAtMillis, expiresAtMillis, Status.REVOKED, sourceIncidentId, reviewedBy, reviewedAtMillis, actor, at);
+                createdBy, createdAtMillis, expiresAtMillis, Status.REVOKED, sourceIncidentId,
+                reviewedBy, reviewedAtMillis, actor, at);
     }
 }

@@ -19,7 +19,7 @@ rover:
       # 请求没收齐、客户端半截不送就关。不写或 0=30
       # requestIdleTimeoutSeconds: 30
     proxy:
-      # 默认 netty 只转发 http 上游。上游必须 https 时改为 jdk（回滚路径，吞吐较低），改完需重启
+      # 默认 netty 原生支持 http/https/ws/wss 出站。jdk 为历史回滚路径（吞吐较低），改完需重启
       # outbound: netty
       # 超时/连接池不写或写 0 用默认。连接池是每条 EventLoop × 每个后端，不是整机一个数字
       connectTimeoutMillis: 3000
@@ -27,6 +27,43 @@ rover:
       # maxConnectionsPerEventLoop: 64
       # maxPendingAcquires: 256
       # idleTimeoutSeconds: 60
+    # 原生 TLS/SNI 证书与 HTTP/2 ALPN（默认关闭；开启后自动协商 h2 / http/1.1，支持热重载证书）
+    tls:
+      enabled: false
+      # certPath: /etc/rover/certs/default.crt
+      # keyPath: /etc/rover/certs/default.key
+      # keyPassword: ""
+      # http2Enabled: true
+      # protocols:
+      #   - TLSv1.3
+      #   - TLSv1.2
+      # sniCerts:
+      #   api.example.com:
+      #     certPath: /etc/rover/certs/api.crt
+      #     keyPath: /etc/rover/certs/api.key
+      # outboundInsecureSkipVerify: false
+      # outboundTrustCertPath: /etc/rover/certs/upstream-ca.crt
+    # 主动上游健康检查（默认关闭；未启用时零后台线程，同时支持 K8s /healthz 与 /readyz 探针）
+    healthCheck:
+      enabled: false
+      # type: tcp # tcp | http
+      # httpPath: /health
+      # intervalMillis: 5000
+      # timeoutMillis: 1500
+      # unhealthyThreshold: 3
+      # healthyThreshold: 2
+      # expectedStatuses: [200, 204]
+    # 轻量异步 OTLP/HTTP JSON 链路导出（配合 W3C traceparent 透传；默认关闭，零外部 OpenTelemetry SDK 依赖）
+    otlp:
+      enabled: false
+      # endpoint: http://127.0.0.1:4318/v1/traces
+      # serviceName: rover-gateway
+      # headers:
+      #   Authorization: "Bearer REPLACE_WITH_OTLP_TOKEN"
+      # batchSize: 128
+      # flushIntervalMillis: 2000
+      # queueCapacity: 4096
+      # timeoutMillis: 3000
     filters:
       enabled: true
       pluginDir: plugins
@@ -60,8 +97,65 @@ rover:
         address: 10.0.10.11:8888
         token: "REPLACE_WITH_LONG_PROTOCOL_TOKEN"
         reconcileIntervalMs: 30000
-    # 按业务改路由；下列仅为占位
+    # 持久化状态存储（路由变更回执 / 实例隔离 / 配置动作）：
+    # 默认内置 SQLite 单文件（零配置，单节点开箱即用）；多节点部署可切换为 MySQL 或 PostgreSQL。
+    storage:
+      # 可选：sqlite（默认） | mysql | postgresql（别名 pg） | h2（历史兼容）
+      type: sqlite
+      # 嵌入式后端文件路径（留空则自动落到 config/runtime-overlay 旁的 .db 文件）
+      # path: ./data/rover-gateway.db
+      # --- MySQL 示例（多节点共享存储）---
+      # type: mysql
+      # url: jdbc:mysql://10.0.10.20:3306/rover_gateway?useSSL=false&serverTimezone=UTC
+      # username: rover
+      # password: "REPLACE_WITH_DB_PASSWORD"
+      # maxPoolSize: 10
+      # --- PostgreSQL 示例（多节点共享存储）---
+      # type: postgresql
+      # url: jdbc:postgresql://10.0.10.20:5432/rover_gateway
+      # username: rover
+      # password: "REPLACE_WITH_DB_PASSWORD"
+      # maxPoolSize: 10
+    # 可复用命名插件组合（模板）：供多条路由通过 pluginConfigId 引用，路由内联 plugins 可覆盖或用 _disabled: true 关闭
+    pluginConfigs:
+      public-api-base:
+        # 路由级 CORS（预检直接 204 返回；若仅用此插件建议关闭上方全局 cors）
+        cors:
+          allowOrigins:
+            - "https://app.example.com"
+          allowMethods: "GET,POST,PUT,PATCH,DELETE,OPTIONS"
+          allowHeaders: "Authorization,Content-Type,X-API-Key"
+          exposeHeaders: "X-Request-Id"
+          allowCredentials: true
+          maxAgeSeconds: 3600
+        # 路由级本地限流（命中此插件的路由将自动跳过全局 rateLimit，避免重复扣减）
+        rate-limit:
+          algorithm: token_bucket
+          key: ip
+          permitsPerSecond: 200
+          burst: 400
+          status: 429
+          message: "Too Many Requests"
+        # 统一注入安全响应头并移除后端暴露头
+        response-rewrite:
+          set:
+            X-Content-Type-Options: "nosniff"
+            X-Frame-Options: "DENY"
+          remove:
+            - "X-Powered-By"
+      internal-ops-guard:
+        # 仅放行公司办公网与内网管理段
+        ip-restriction:
+          whitelist:
+            - "10.0.0.0/8"
+            - "192.168.100.0/24"
+          blacklist:
+            - "10.0.99.99/32"
+          status: 403
+          message: "Forbidden"
+    # 按业务改路由；下列仅为占位与路由级插件示范
     routes:
+      # 示例 1：公开业务 API —— 复用 public-api-base 模板，并叠加 JWT 鉴权、请求头改写与优先级覆盖
       - id: demo-api
         businessPrefix: /api
         targets:
@@ -69,3 +163,74 @@ rover:
             # 灰度时再加一条：group: v2, weight: 5，并把这条降到 95
             weight: 100
         stripPrefix: ""
+        pluginConfigId: public-api-base
+        plugins:
+          jwt-auth:
+            # _priority 越小越先执行（默认 210，此处提前到 180）
+            _priority: 180
+            algorithm: HS256
+            secret: "REPLACE_WITH_AT_LEAST_32_CHAR_JWT_SECRET"
+            header: Authorization
+            prefix: "Bearer "
+            issuer: "https://auth.example.com"
+            audience: "demo-api"
+            clockSkewSeconds: 30
+            subjectHeader: "X-User-Id"
+            hideCredentials: false
+          header-rewrite:
+            set:
+              X-Gateway-Route: "demo-api"
+            add:
+              X-Forwarded-Gateway: "rover"
+            remove:
+              - "X-Internal-Debug"
+            # 可选路径改写（二选一或按需使用）：
+            # uriPrefix: ["/api", "/v2/api"]
+            # regexUri: ["^/api/v1/(.*)$", "/v2/$1"]
+          # 若某条路由需临时下线模板中的限流做紧急止血，直接覆盖 _disabled: true（无需删配置）
+          # rate-limit:
+          #   _disabled: true
+
+      # 示例 2：第三方回调 / 开放平台 API —— 按需开启 key-auth + 滑动窗口按租户限流 + 关闭模板 CORS
+      # - id: partner-open-api
+      #   businessPrefix: /open
+      #   targets:
+      #     - serviceName: partner-service
+      #       weight: 100
+      #   stripPrefix: /open
+      #   pluginConfigId: public-api-base
+      #   plugins:
+      #     cors:
+      #       _disabled: true
+      #     key-auth:
+      #       header: X-API-Key
+      #       query: api_key
+      #       keys:
+      #         "REPLACE_PARTNER_A_KEY": "partner-a"
+      #         "REPLACE_PARTNER_B_KEY": "partner-b"
+      #       hideCredentials: true
+      #       consumerHeader: X-Consumer-Id
+      #     rate-limit:
+      #       algorithm: sliding_window
+      #       key: "header:X-Consumer-Id"
+      #       limit: 1000
+      #       windowSeconds: 60
+
+      # 示例 3：内网运维接口 —— 引用 internal-ops-guard IP 白名单模板
+      # - id: internal-ops-api
+      #   businessPrefix: /internal/ops
+      #   targetUrls:
+      #     - http://10.0.10.30:8080
+      #   pluginConfigId: internal-ops-guard
+
+      # 示例 4：临时维护 / Mock 挡板 —— mock-response 在最前短路（默认优先级 50），不穿透到上游
+      # - id: maintenance-mock
+      #   businessPrefix: /api/maintenance
+      #   targetUrl: http://127.0.0.1:8080
+      #   plugins:
+      #     mock-response:
+      #       status: 503
+      #       contentType: "application/json; charset=UTF-8"
+      #       headers:
+      #         Retry-After: "120"
+      #       body: '{"code":"MAINTENANCE","message":"系统维护中，请稍后重试"}'

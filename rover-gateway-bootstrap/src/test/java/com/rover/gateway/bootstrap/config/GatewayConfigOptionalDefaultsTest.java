@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.rover.gateway.core.config.GatewayDefaults;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewaySystemProperties;
 import org.junit.jupiter.api.Test;
 
@@ -64,24 +65,69 @@ class GatewayConfigOptionalDefaultsTest {
     }
 
     @Test
-    void exportWritesOnlyPositiveYaml() {
+    void toGatewayOptionsAppliesPositiveYamlWithoutMutatingSystemProperties() {
         String connKey = GatewaySystemProperties.MAX_CONNECTIONS_PER_EVENT_LOOP;
         String old = System.getProperty(connKey);
         try {
-            System.clearProperty(connKey);
+            System.setProperty(connKey, "12");
             GatewayConfig empty = new GatewayConfig();
-            empty.exportPositiveOverrides();
-            assertEquals(null, System.getProperty(connKey));
+            assertEquals(12, empty.toGatewayOptions().maxConnectionsPerEventLoop(),
+                    "YAML 未设置时应保留 -D 值");
 
             GatewayConfig filled = new GatewayConfig();
             filled.gatewayProperties().getProxy().setMaxConnectionsPerEventLoop(8);
-            filled.exportPositiveOverrides();
-            assertEquals("8", System.getProperty(connKey));
+            GatewayOptions options = filled.toGatewayOptions();
+            assertEquals(8, options.maxConnectionsPerEventLoop(), "YAML 正数应覆盖 -D");
+            assertEquals("12", System.getProperty(connKey), "不应污染全局系统属性");
         } finally {
             if (old == null) {
                 System.clearProperty(connKey);
             } else {
                 System.setProperty(connKey, old);
+            }
+        }
+    }
+
+    @Test
+    void workerThreadsSupportsAutoSystemPropertyYamlOverrideAndRangeValidation() {
+        String key = GatewaySystemProperties.WORKER_THREADS;
+        String old = System.getProperty(key);
+        try {
+            System.clearProperty(key);
+            GatewayConfig defaults = new GatewayConfig();
+            assertEquals(0, defaults.getWorkerThreadsOrDefault());
+            assertEquals(0, defaults.toGatewayOptions().workerThreads());
+            assertDoesNotThrow(defaults::validate);
+
+            System.setProperty(key, "12");
+            assertEquals(12, defaults.getWorkerThreadsOrDefault());
+            assertEquals(12, defaults.toGatewayOptions().workerThreads());
+
+            GatewayConfig yamlOverride = new GatewayConfig();
+            yamlOverride.gatewayProperties().getServer().setWorkerThreads(8);
+            assertDoesNotThrow(yamlOverride::validate);
+            assertEquals(8, yamlOverride.getWorkerThreadsOrDefault());
+            assertEquals(8, yamlOverride.toGatewayOptions().workerThreads());
+            assertEquals("12", System.getProperty(key), "不应污染全局系统属性");
+
+            GatewayConfig maxValid = new GatewayConfig();
+            maxValid.gatewayProperties().getServer().setWorkerThreads(256);
+            assertDoesNotThrow(maxValid::validate);
+
+            GatewayConfig negative = new GatewayConfig();
+            negative.gatewayProperties().getServer().setWorkerThreads(-1);
+            IllegalStateException negErr = assertThrows(IllegalStateException.class, negative::validate);
+            assertTrue(negErr.getMessage().contains("workerThreads"));
+
+            GatewayConfig tooLarge = new GatewayConfig();
+            tooLarge.gatewayProperties().getServer().setWorkerThreads(257);
+            IllegalStateException maxErr = assertThrows(IllegalStateException.class, tooLarge::validate);
+            assertTrue(maxErr.getMessage().contains("workerThreads"));
+        } finally {
+            if (old == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, old);
             }
         }
     }

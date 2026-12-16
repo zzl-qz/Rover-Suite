@@ -1,26 +1,33 @@
 package com.rover.gateway.core.server;
 
-import com.rover.gateway.core.config.GatewayRuntimeConfigManager;
-import com.rover.gateway.core.config.GatewayDefaults;
-import com.rover.gateway.core.config.GatewayRuntimeConfigKeys;
-import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.common.constants.ManageApiPaths;
 import com.rover.common.security.StrictSecurity;
 import com.rover.common.security.TokenAuth;
-import com.rover.gateway.core.discovery.DiscoverySettings;
-import com.rover.gateway.core.discovery.DiscoveryType;
-import com.rover.gateway.core.discovery.ServiceDiscoveryLoader;
 import com.rover.common.spi.discovery.ServiceDiscovery;
 import com.rover.common.spi.loadbalance.LoadBalancer;
+import com.rover.common.spi.plugin.RoutePlugin;
+import com.rover.common.spi.plugin.RoutePluginFactory;
+import com.rover.common.util.Checks;
+import com.rover.gateway.core.config.GatewayDefaults;
+import com.rover.gateway.core.config.GatewayOptions;
+import com.rover.gateway.core.config.GatewayRuntimeConfigManager;
+import com.rover.gateway.core.discovery.DiscoverySettings;
+import com.rover.gateway.core.discovery.ServiceDiscoveryLoader;
 import com.rover.gateway.core.filter.FilterSettings;
-import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
-import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
+import com.rover.gateway.core.health.HealthCheckSettings;
 import com.rover.gateway.core.proxy.HttpProxyClient;
 import com.rover.gateway.core.route.RouteConfig;
+import com.rover.gateway.core.route.RouteOverlayStore;
 import com.rover.gateway.core.runtime.GatewayRuntime;
+import com.rover.gateway.core.tls.GatewayAlpnHandler;
+import com.rover.gateway.core.tls.OutboundTlsSupport;
+import com.rover.gateway.core.tls.SniCertRegistry;
+import com.rover.gateway.core.tls.TlsSettings;
+import com.rover.gateway.core.trace.OtlpSettings;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.http.HttpServerCodec;
@@ -28,8 +35,12 @@ import io.netty.handler.codec.http.HttpServerKeepAliveHandler;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 
@@ -41,25 +52,15 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class GatewayHttpServer {
 
-    /** 业务线程池最小线程数。 */
     /**
      * 停机时排空 SSE / WebSocket 的总时限。各连接在前一半时间内随机错开结束（避免同一刻集体重连），
      * 后一半留给两端应答 Close。
      */
     private static final long STREAM_DRAIN_TIMEOUT_MILLIS = 3_000L;
-    private static final int MIN_BIZ_THREADS = 4;
 
-    /**
-     * 业务线程池默认大小：等于 CPU 核数（下限 4），可用 -Drover.gateway.bizThreads 覆盖。
-     * 异步转发模型下业务线程只做「收包 + 路由/发现/LB + 派发」，不阻塞等待上游，
-     * 所以无需按倍数放大，少量线程即可驱动极高并发，弱机器也不浪费线程栈内存。
-     */
-    private static final int DEFAULT_BIZ_THREADS =
-            Math.max(MIN_BIZ_THREADS, Runtime.getRuntime().availableProcessors());
-
-    /** 业务线程池实际大小（系统属性可覆盖）。 */
-    private static final int BIZ_THREADS =
-            Integer.getInteger(GatewaySystemProperties.BIZ_THREADS, DEFAULT_BIZ_THREADS);
+    /** 自动推断 Worker EventLoop 线程数的上下限：避免高核数机器按 Netty 默认 2*CPU 过度抢占。 */
+    static final int MIN_AUTO_WORKER_THREADS = 2;
+    static final int MAX_AUTO_WORKER_THREADS = 16;
 
     /** 监听端口。 */
     @Getter
@@ -83,12 +84,21 @@ public class GatewayHttpServer {
     /** true：业务 Handler 挂 EventLoop；false：挂 biz 池。有阻塞插件必须 false。 */
     private final boolean dispatchOnEventLoop;
 
+    /** 运行期传输、连接池与流控强类型配置。 */
+    private final GatewayOptions options;
+
     /** 服务发现客户端，STATIC 时为 NoopServiceDiscovery。 */
     private final ServiceDiscovery serviceDiscovery;
 
     /** 网关运行时可变状态，含路由、过滤器链、配置管理。 */
     @Getter
     private final GatewayRuntime runtime;
+
+    /** 入站多域名 SNI 证书注册表；未启用入站 TLS 时为 null（零开销明文管道）。 */
+    private final SniCertRegistry sniCertRegistry;
+
+    /** 出站 HTTPS/WSS 客户端 TLS 上下文句柄（支持随 reloadTls 原子热更新）。 */
+    private final OutboundTlsSupport.Holder outboundTlsHolder;
 
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -209,7 +219,7 @@ public class GatewayHttpServer {
                 GatewayDispatch.onEventLoop());
     }
 
-    /** 全参数构造（含 YAML 观测开关与 EventLoop 分发）。 */
+    /** 全参数构造（含 YAML 观测开关与 EventLoop 分发；新代码推荐使用 {@link #builder(int)}）。 */
     public GatewayHttpServer(
             int port,
             List<RouteConfig> routes,
@@ -229,65 +239,89 @@ public class GatewayHttpServer {
             long traceSlowThresholdMillis,
             double traceSampleRate,
             boolean dispatchOnEventLoop) {
-        this.port = port;
-        this.bindHost = bindHost == null || bindHost.isBlank() ? GatewayDefaults.BIND_HOST : bindHost.trim();
-        this.adminToken = adminToken;
-        this.adminEnabled = adminEnabled;
-        this.maxContentLengthBytes = maxContentLengthBytes;
-        this.corsSettings = corsSettings == null ? new CorsSettings() : corsSettings;
-        this.dispatchOnEventLoop = dispatchOnEventLoop;
-        DiscoverySettings settings = discoverySettings == null
-                ? DiscoverySettings.staticDefaults() : discoverySettings;
+        this(builder(port)
+                .routes(routes)
+                .maxContentLengthBytes(maxContentLengthBytes)
+                .connectTimeoutMillis(connectTimeoutMillis)
+                .requestTimeoutMillis(requestTimeoutMillis)
+                .filterSettings(filterSettings)
+                .discoverySettings(discoverySettings)
+                .loadBalanceStrategy(loadBalanceStrategy)
+                .corsSettings(corsSettings)
+                .bindHost(bindHost)
+                .adminToken(adminToken)
+                .adminEnabled(adminEnabled)
+                .metricsEnabled(metricsEnabled)
+                .metricsWindowSeconds(metricsWindowSeconds)
+                .traceEnabled(traceEnabled)
+                .traceSlowThresholdMillis(traceSlowThresholdMillis)
+                .traceSampleRate(traceSampleRate)
+                .dispatchOnEventLoop(dispatchOnEventLoop));
+    }
+
+    /** 推荐使用 Builder 组装 GatewayHttpServer，避免多参数构造器重载。 */
+    public static Builder builder(int port) {
+        return new Builder(port);
+    }
+
+    private GatewayHttpServer(Builder builder) {
+        this.port = builder.port;
+        this.bindHost = builder.bindHost == null || builder.bindHost.isBlank()
+                ? GatewayDefaults.BIND_HOST
+                : builder.bindHost.trim();
+        this.adminToken = builder.adminToken;
+        this.adminEnabled = builder.adminEnabled;
+        this.maxContentLengthBytes = builder.maxContentLengthBytes;
+        this.corsSettings = builder.corsSettings == null ? new CorsSettings() : builder.corsSettings;
+        GatewayOptions baseOptions = builder.options == null
+                ? GatewayOptions.fromSystemProperties()
+                : builder.options;
+        this.options = mergeBuilderPluginOptions(baseOptions, builder);
+        this.dispatchOnEventLoop = builder.dispatchOnEventLoop != null
+                ? builder.dispatchOnEventLoop
+                : this.options.dispatchOnEventLoop();
+        DiscoverySettings settings = builder.discoverySettings == null
+                ? DiscoverySettings.staticDefaults()
+                : builder.discoverySettings;
         this.serviceDiscovery = ServiceDiscoveryLoader.load(settings);
 
-        String lbStrategy = loadBalanceStrategy == null || loadBalanceStrategy.isBlank()
+        String lbStrategy = builder.loadBalanceStrategy == null || builder.loadBalanceStrategy.isBlank()
                 ? LoadBalancer.ROUND_ROBIN
-                : loadBalanceStrategy.trim();
-        GatewayRuntimeConfigManager configManager = new GatewayRuntimeConfigManager();
-        configManager.seed(GatewayRuntimeConfigKeys.FILTER_ENABLED, String.valueOf(
-                filterSettings == null || filterSettings.isEnabled()));
-        configManager.seed(GatewayRuntimeConfigKeys.REQUEST_TIMEOUT_MILLIS, String.valueOf(requestTimeoutMillis));
-        configManager.seed(GatewayRuntimeConfigKeys.LOAD_BALANCE_STRATEGY, lbStrategy);
-        RateLimitSettings rateLimit = filterSettings == null ? new RateLimitSettings() : filterSettings.getRateLimit();
-        configManager.seed(GatewayRuntimeConfigKeys.RATE_LIMIT_ENABLED, String.valueOf(rateLimit.isEnabled()));
-        configManager.seed(GatewayRuntimeConfigKeys.RATE_LIMIT_ALGORITHM, rateLimit.getAlgorithm());
-        configManager.seed(GatewayRuntimeConfigKeys.RATE_LIMIT_KEY, rateLimit.getKey());
-        configManager.seed(GatewayRuntimeConfigKeys.RATE_LIMIT_PERMITS_PER_SECOND,
-                String.valueOf(rateLimit.getPermitsPerSecond()));
-        configManager.seed(GatewayRuntimeConfigKeys.RATE_LIMIT_BURST, String.valueOf(rateLimit.getBurst()));
-        configManager.seed(GatewayRuntimeConfigKeys.RATE_LIMIT_LIMIT, String.valueOf(rateLimit.getLimit()));
-        configManager.seed(GatewayRuntimeConfigKeys.RATE_LIMIT_WINDOW_SECONDS,
-                String.valueOf(rateLimit.getWindowSeconds()));
-        CircuitBreakerSettings circuitBreaker = filterSettings == null
-                ? new CircuitBreakerSettings()
-                : filterSettings.getCircuitBreaker();
-        configManager.seed(GatewayRuntimeConfigKeys.CIRCUIT_BREAKER_ENABLED,
-                String.valueOf(circuitBreaker.isEnabled()));
-        configManager.seed(GatewayRuntimeConfigKeys.CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-                String.valueOf(circuitBreaker.getFailureThreshold()));
-        configManager.seed(GatewayRuntimeConfigKeys.CIRCUIT_BREAKER_OPEN_SECONDS,
-                String.valueOf(circuitBreaker.getOpenSeconds()));
-        configManager.seed(GatewayRuntimeConfigKeys.CIRCUIT_BREAKER_RECOVERY, circuitBreaker.getRecovery());
-        configManager.seed(GatewayRuntimeConfigKeys.RETRY_ENABLED,
-                String.valueOf(filterSettings != null && filterSettings.getRetry().isEnabled()));
-        configManager.seed(GatewayRuntimeConfigKeys.METRICS_ENABLED, String.valueOf(metricsEnabled));
-        configManager.seed(GatewayRuntimeConfigKeys.METRICS_WINDOW_SECONDS, String.valueOf(metricsWindowSeconds));
-        configManager.seed(GatewayRuntimeConfigKeys.TRACE_ENABLED, String.valueOf(traceEnabled));
-        configManager.seed(GatewayRuntimeConfigKeys.TRACE_SLOW_THRESHOLD_MILLIS,
-                String.valueOf(traceSlowThresholdMillis));
-        configManager.seed(GatewayRuntimeConfigKeys.TRACE_SAMPLE_RATE, String.valueOf(traceSampleRate));
-        this.runtime = new GatewayRuntime(
-                port,
-                routes,
-                connectTimeoutMillis,
-                requestTimeoutMillis,
-                filterSettings,
+                : builder.loadBalanceStrategy.trim();
+        GatewayRuntimeConfigManager configManager = GatewayRuntimeConfigSeeder.seed(
+                builder.filterSettings,
+                builder.requestTimeoutMillis,
+                lbStrategy,
+                builder.metricsEnabled,
+                builder.metricsWindowSeconds,
+                builder.traceEnabled,
+                builder.traceSlowThresholdMillis,
+                builder.traceSampleRate);
+        TlsSettings effectiveTls = builder.tlsSettings == null
+                ? TlsSettings.outboundFromSystemProperties()
+                : builder.tlsSettings;
+        this.sniCertRegistry = effectiveTls.enabled() ? new SniCertRegistry(effectiveTls) : null;
+        this.outboundTlsHolder = OutboundTlsSupport.createHolder(effectiveTls);
+
+        Path overlayPath = builder.routeOverlayPath == null
+                ? RouteOverlayStore.DEFAULT_PATH
+                : builder.routeOverlayPath;
+        this.runtime = OutboundTlsSupport.withHolder(this.outboundTlsHolder, () -> new GatewayRuntime(
+                this.port,
+                builder.routes,
+                builder.connectTimeoutMillis,
+                builder.requestTimeoutMillis,
+                builder.filterSettings,
                 settings,
                 serviceDiscovery,
                 configManager,
-                adminToken);
+                this.adminToken,
+                new RouteOverlayStore(overlayPath, this.options.storage()),
+                this.options,
+                builder.healthCheckSettings,
+                builder.otlpSettings));
         // 插件在 Runtime 构造期间注册自己的配置，随后再读取 overlay 才能恢复插件已保存的值。
-        if (adminEnabled) {
+        if (this.adminEnabled) {
             configManager.loadOverlayIfPresent();
         } else {
             log.info("Admin 管理面已关闭，跳过 Gateway 运行时配置覆盖文件");
@@ -307,26 +341,61 @@ public class GatewayHttpServer {
         runtime.restoreRoutesRevision(revision, operationId);
     }
 
-    public void initializeManagedState() { runtime.initializeManagedState(); }
+    public void initializeManagedState() {
+        runtime.initializeManagedState();
+    }
+
+    /** 是否已启用入站 TLS（HTTPS / HTTP/2 ALPN）。 */
+    public boolean isTlsEnabled() {
+        return sniCertRegistry != null;
+    }
+
+    /** 当前生效的入站 TLS 配置；未启用入站 TLS 时返回 null。 */
+    public TlsSettings getTlsSettings() {
+        return sniCertRegistry == null ? null : sniCertRegistry.currentSettings();
+    }
 
     /**
-     * 启动服务发现、Netty 服务端并开始监听。
+     * 零停机热重载 TLS/SNI 证书与出站信任配置：
+     * 新配置中任一证书编译失败都会直接抛异常，已生效的旧证书映射不受影响。
      */
+    public void reloadTls(TlsSettings newSettings) {
+        Checks.isNotNull(newSettings, () -> new IllegalArgumentException("TlsSettings 不能为空"));
+        if (sniCertRegistry != null) {
+            sniCertRegistry.reload(newSettings);
+            outboundTlsHolder.reload(newSettings);
+            return;
+        }
+        Checks.isTrue(!newSettings.enabled(),
+                () -> new IllegalStateException("当前 Gateway 未启用入站 TLS，无法热开启入站监听"));
+        outboundTlsHolder.reload(newSettings);
+    }
+
+    /** 按配置解析 Worker EventLoop 线程数：>0 使用显式值，==0 自动收敛至 [2, 16]。 */
+    static int resolveWorkerThreads(int configured) {
+        return resolveWorkerThreads(configured, Runtime.getRuntime().availableProcessors());
+    }
+
+    static int resolveWorkerThreads(int configured, int availableProcessors) {
+        if (configured > 0) {
+            return configured;
+        }
+        return Math.min(Math.max(MIN_AUTO_WORKER_THREADS, availableProcessors), MAX_AUTO_WORKER_THREADS);
+    }
+
+    /** 启动服务发现、Netty 服务端并开始监听。 */
     public void start() {
         serviceDiscovery.start();
 
-        IoTransport io = IoTransport.current();
+        IoTransport io = IoTransport.resolve(options.ioTransport());
+        int workerThreads = resolveWorkerThreads(options.workerThreads());
         bossGroup = io.newGroup(1);
-        workerGroup = io.newGroup(0);
+        workerGroup = io.newGroup(workerThreads);
         if (!dispatchOnEventLoop) {
-            bizGroup = new DefaultEventExecutorGroup(BIZ_THREADS);
+            bizGroup = new DefaultEventExecutorGroup(options.bizThreads());
         }
-        int inboundIdleSeconds = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.INBOUND_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.INBOUND_IDLE_TIMEOUT_SECONDS);
-        int requestIdleSeconds = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.REQUEST_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.REQUEST_IDLE_TIMEOUT_SECONDS);
+        int inboundIdleSeconds = options.inboundIdleTimeoutSeconds();
+        int requestIdleSeconds = options.requestIdleTimeoutSeconds();
 
         try {
             ServerBootstrap bootstrap = new ServerBootstrap();
@@ -335,30 +404,19 @@ public class GatewayHttpServer {
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel ch) {
-                            var pipeline = ch.pipeline()
-                                    .addLast(new HttpServerCodec())
-                                    .addLast(new IdleStateHandler(inboundIdleSeconds, 0, 0, TimeUnit.SECONDS))
-                                    .addLast("inboundIdleCloser", new InboundIdleCloser())
-                                    .addLast(new HttpServerKeepAliveHandler())
-                                    .addLast(new CorsHandler(corsSettings));
-                            GatewayHttpServerHandler handler = new GatewayHttpServerHandler(
-                                    runtime, adminEnabled, maxContentLengthBytes);
-                            if (dispatchOnEventLoop) {
-                                // 轻路径：别再 hop 到 biz 池。插件禁止阻塞 EventLoop。
-                                pipeline.addLast(handler);
-                            } else {
-                                pipeline.addLast(bizGroup, handler);
-                            }
+                            initChildPipeline(ch, inboundIdleSeconds);
                         }
                     });
 
             serverChannel = bootstrap.bind(bindHost, port).sync().channel();
             warnIfAdminTokenBlank();
-            log.info("Rover Gateway HTTP server listening on {}:{}, ioTransport={}, discovery={}, adminEnabled={}, dispatchOnEventLoop={}, inboundIdleTimeoutSeconds={}, requestIdleTimeoutSeconds={}, managePrefix={}",
-                    bindHost, port, io.name().toLowerCase(), runtime.getDiscoveryType(), adminEnabled,
-                    dispatchOnEventLoop,
-                    inboundIdleSeconds,
-                    requestIdleSeconds,
+            log.info("Rover Gateway {} server listening on {}:{}, ioTransport={}, workerThreads={}, discovery={}, "
+                            + "tlsEnabled={}, http2Enabled={}, adminEnabled={}, dispatchOnEventLoop={}, "
+                            + "inboundIdleTimeoutSeconds={}, requestIdleTimeoutSeconds={}, managePrefix={}",
+                    isTlsEnabled() ? "HTTPS" : "HTTP", bindHost, port, io.name().toLowerCase(),
+                    workerThreads, runtime.getDiscoveryType(), isTlsEnabled(),
+                    isTlsEnabled() && sniCertRegistry.currentSettings().http2Enabled(),
+                    adminEnabled, dispatchOnEventLoop, inboundIdleSeconds, requestIdleSeconds,
                     adminEnabled ? ManageApiPaths.PREFIX : "disabled");
         } catch (InterruptedException err) {
             Thread.currentThread().interrupt();
@@ -368,23 +426,6 @@ public class GatewayHttpServer {
             shutdown();
             throw err;
         }
-    }
-
-    /**
-     * 管理面开启且 token 为空：默认 WARN；严格安全模式直接启动失败。
-     * 开启：环境变量 ROVER_STRICT_SECURITY=true 或 -Drover.strictSecurity=true
-     */
-    private void warnIfAdminTokenBlank() {
-        if (!adminEnabled || !TokenAuth.isBlank(adminToken)) {
-            return;
-        }
-        String message = "管理口 adminToken 为空，/_manage/** 不鉴权；当前 bindHost=" + bindHost
-                + "。若对公网或局域网暴露，等同可改路由/配置。生产请设置 adminToken，或收紧 bindHost。"
-                + "正式环境可设 ROVER_STRICT_SECURITY=true 强制拒绝空 token 启动。";
-        if (StrictSecurity.enabled()) {
-            throw new IllegalStateException(message);
-        }
-        log.warn(message);
     }
 
     /** 关闭 Netty 通道、线程池和服务发现客户端。 */
@@ -413,5 +454,248 @@ public class GatewayHttpServer {
             log.warn("关闭服务发现失败", ex);
         }
         runtime.close();
+    }
+
+    private void initChildPipeline(SocketChannel ch, int inboundIdleSeconds) {
+        if (sniCertRegistry == null) {
+            ch.pipeline().addLast("h2cDetector", new Http2CleartextDetector(
+                    pipeline -> configureHttp1Pipeline(pipeline, inboundIdleSeconds),
+                    this::configureHttp2StreamPipeline));
+            return;
+        }
+        ch.pipeline()
+                .addLast("sni", sniCertRegistry.newSniHandler())
+                .addLast("alpn", new GatewayAlpnHandler(
+                        pipeline -> configureHttp1Pipeline(pipeline, inboundIdleSeconds),
+                        this::configureHttp2StreamPipeline));
+    }
+
+    private void configureHttp1Pipeline(ChannelPipeline pipeline, int inboundIdleSeconds) {
+        pipeline.addLast(new HttpServerCodec())
+                .addLast(new IdleStateHandler(inboundIdleSeconds, 0, 0, TimeUnit.SECONDS))
+                .addLast("inboundIdleCloser", new InboundIdleCloser())
+                .addLast(new HttpServerKeepAliveHandler())
+                .addLast(new CorsHandler(corsSettings));
+        addBusinessHandler(pipeline);
+    }
+
+    private void configureHttp2StreamPipeline(Channel streamChannel) {
+        ChannelPipeline pipeline = streamChannel.pipeline();
+        pipeline.addLast(new CorsHandler(corsSettings));
+        addBusinessHandler(pipeline);
+    }
+
+    private void addBusinessHandler(ChannelPipeline pipeline) {
+        GatewayHttpServerHandler handler = new GatewayHttpServerHandler(
+                runtime, adminEnabled, maxContentLengthBytes);
+        if (dispatchOnEventLoop) {
+            // 轻路径：别再 hop 到 biz 池。插件禁止阻塞 EventLoop。
+            pipeline.addLast(handler);
+        } else {
+            pipeline.addLast(bizGroup, handler);
+        }
+    }
+
+    /**
+     * 管理面开启且 token 为空：默认 WARN；严格安全模式直接启动失败。
+     * 开启：环境变量 ROVER_STRICT_SECURITY=true 或 -Drover.strictSecurity=true
+     */
+    private void warnIfAdminTokenBlank() {
+        if (!adminEnabled || !TokenAuth.isBlank(adminToken)) {
+            return;
+        }
+        String message = "管理口 adminToken 为空，/_manage/** 不鉴权；当前 bindHost=" + bindHost
+                + "。若对公网或局域网暴露，等同可改路由/配置。生产请设置 adminToken，或收紧 bindHost。"
+                + "正式环境可设 ROVER_STRICT_SECURITY=true 强制拒绝空 token 启动。";
+        if (StrictSecurity.enabled()) {
+            throw new IllegalStateException(message);
+        }
+        log.warn(message);
+    }
+
+    private static GatewayOptions mergeBuilderPluginOptions(GatewayOptions base, Builder builder) {
+        if (builder.customPlugins.isEmpty() && builder.pluginConfigs == null) {
+            return base;
+        }
+        GatewayOptions.Builder merged = base.toBuilder();
+        if (builder.pluginConfigs != null) {
+            merged.pluginConfigs(builder.pluginConfigs);
+        }
+        for (RoutePluginFactory factory : builder.customPlugins) {
+            merged.registerPlugin(factory);
+        }
+        return merged.build();
+    }
+
+    /** 具名建造器：替代多参数构造器重载，让启动装配一眼读懂。 */
+    public static final class Builder {
+        private final int port;
+        private List<RouteConfig> routes = List.of();
+        private int maxContentLengthBytes = GatewayDefaults.MAX_REQUEST_BODY_BYTES;
+        private int connectTimeoutMillis = HttpProxyClient.DEFAULT_CONNECT_TIMEOUT_MILLIS;
+        private int requestTimeoutMillis = HttpProxyClient.DEFAULT_REQUEST_TIMEOUT_MILLIS;
+        private FilterSettings filterSettings = new FilterSettings();
+        private DiscoverySettings discoverySettings = DiscoverySettings.staticDefaults();
+        private String loadBalanceStrategy = LoadBalancer.ROUND_ROBIN;
+        private CorsSettings corsSettings = new CorsSettings();
+        private String bindHost = GatewayDefaults.BIND_HOST;
+        private String adminToken;
+        private boolean adminEnabled = true;
+        private boolean metricsEnabled = true;
+        private int metricsWindowSeconds = GatewayDefaults.METRICS_WINDOW_SECONDS;
+        private boolean traceEnabled = true;
+        private long traceSlowThresholdMillis = GatewayDefaults.TRACE_SLOW_THRESHOLD_MILLIS;
+        private double traceSampleRate = GatewayDefaults.TRACE_SAMPLE_RATE;
+        private Boolean dispatchOnEventLoop;
+        private GatewayOptions options;
+        private TlsSettings tlsSettings;
+        private HealthCheckSettings healthCheckSettings;
+        private OtlpSettings otlpSettings;
+        private Path routeOverlayPath;
+        private final List<RoutePluginFactory> customPlugins = new ArrayList<>();
+        private Map<String, Map<String, Map<String, Object>>> pluginConfigs;
+
+        private Builder(int port) {
+            this.port = port;
+        }
+
+        public Builder routes(List<RouteConfig> value) {
+            this.routes = value == null ? List.of() : value;
+            return this;
+        }
+
+        public Builder maxContentLengthBytes(int value) {
+            this.maxContentLengthBytes = value;
+            return this;
+        }
+
+        public Builder connectTimeoutMillis(int value) {
+            this.connectTimeoutMillis = value;
+            return this;
+        }
+
+        public Builder requestTimeoutMillis(int value) {
+            this.requestTimeoutMillis = value;
+            return this;
+        }
+
+        public Builder filterSettings(FilterSettings value) {
+            this.filterSettings = value;
+            return this;
+        }
+
+        public Builder discoverySettings(DiscoverySettings value) {
+            this.discoverySettings = value;
+            return this;
+        }
+
+        public Builder loadBalanceStrategy(String value) {
+            this.loadBalanceStrategy = value;
+            return this;
+        }
+
+        public Builder corsSettings(CorsSettings value) {
+            this.corsSettings = value;
+            return this;
+        }
+
+        public Builder bindHost(String value) {
+            this.bindHost = value;
+            return this;
+        }
+
+        public Builder adminToken(String value) {
+            this.adminToken = value;
+            return this;
+        }
+
+        public Builder adminEnabled(boolean value) {
+            this.adminEnabled = value;
+            return this;
+        }
+
+        public Builder metricsEnabled(boolean value) {
+            this.metricsEnabled = value;
+            return this;
+        }
+
+        public Builder metricsWindowSeconds(int value) {
+            this.metricsWindowSeconds = value;
+            return this;
+        }
+
+        public Builder traceEnabled(boolean value) {
+            this.traceEnabled = value;
+            return this;
+        }
+
+        public Builder traceSlowThresholdMillis(long value) {
+            this.traceSlowThresholdMillis = value;
+            return this;
+        }
+
+        public Builder traceSampleRate(double value) {
+            this.traceSampleRate = value;
+            return this;
+        }
+
+        public Builder dispatchOnEventLoop(boolean value) {
+            this.dispatchOnEventLoop = value;
+            return this;
+        }
+
+        public Builder options(GatewayOptions value) {
+            this.options = value;
+            return this;
+        }
+
+        /** 配置入站 TLS/SNI/HTTP2 与出站 HTTPS/WSS 信任策略（未设置或未启用时保持零开销明文 HTTP）。 */
+        public Builder tls(TlsSettings value) {
+            this.tlsSettings = value;
+            return this;
+        }
+
+        /** 配置主动上游健康检查（TCP/HTTP 周期探活，默认关闭）。 */
+        public Builder healthCheck(HealthCheckSettings value) {
+            this.healthCheckSettings = value;
+            return this;
+        }
+
+        /** 配置轻量异步 OTLP/HTTP JSON Trace 导出器（默认关闭）。 */
+        public Builder otlp(OtlpSettings value) {
+            this.otlpSettings = value;
+            return this;
+        }
+
+        /** 自定义路由 overlay 与本地嵌入式状态库基础路径（嵌入式运行或集成测试用于隔离磁盘状态）。 */
+        public Builder routeOverlayPath(Path value) {
+            this.routeOverlayPath = value;
+            return this;
+        }
+
+        /** 编程式注册自定义路由插件工厂（同名覆盖内置或 SPI 插件）。 */
+        public Builder registerPlugin(RoutePluginFactory factory) {
+            Checks.isNotNull(factory, () -> new IllegalArgumentException("插件工厂不能为空"));
+            this.customPlugins.add(factory);
+            return this;
+        }
+
+        /** 一行式注册自定义路由插件。 */
+        public Builder registerPlugin(
+                String name,
+                int priority,
+                Function<Map<String, Object>, RoutePlugin> creator) {
+            return registerPlugin(RoutePluginFactory.of(name, priority, creator));
+        }
+
+        /** 设置可复用命名插件组合模板（供路由通过 pluginConfigId 引用）。 */
+        public Builder pluginConfigs(Map<String, Map<String, Map<String, Object>>> value) {
+            this.pluginConfigs = value == null ? Map.of() : value;
+            return this;
+        }
+
+        public GatewayHttpServer build() {
+            return new GatewayHttpServer(this);
+        }
     }
 }

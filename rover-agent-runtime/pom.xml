@@ -59,6 +59,15 @@
             <groupId>com.rover</groupId>
             <artifactId>rover-agent-core</artifactId>
         </dependency>
+        <!-- 复用统一多后端数据库抽象层（SQLite 默认 + MySQL / PostgreSQL / H2）；排除 Netty/Protostuff 避免与 Boot 4.1 冲突 -->
+        <dependency>
+            <groupId>com.rover</groupId>
+            <artifactId>rover-common</artifactId>
+            <exclusions>
+                <exclusion><groupId>io.netty</groupId><artifactId>*</artifactId></exclusion>
+                <exclusion><groupId>io.protostuff</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
         <!-- 只需要 IoC 容器，不引 spring-boot：运行层不负责进程启动与配置绑定。 -->
         <dependency>
             <groupId>org.springframework</groupId>
@@ -92,13 +101,6 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
-        </dependency>
-        <!-- 记忆库与记录库使用同一 H2 版本。编译只依赖 JDK 的 JDBC，驱动在运行时加载。 -->
-        <dependency>
-            <groupId>com.h2database</groupId>
-            <artifactId>h2</artifactId>
-            <version>2.2.224</version>
-            <scope>runtime</scope>
         </dependency>
     </dependencies>
 </project>

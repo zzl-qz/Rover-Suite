@@ -125,3 +125,146 @@ test('model status refresh preserves dirty form values and ignores older respons
     assert.equal(state.modelForm.customModel, 'edited-model');
     assert.equal(state.modelConfig.baseUrl, 'http://server.test/v1');
 });
+
+test('instances page generates exact multi-language SDK snippets and filters instances', () => {
+    const state = page('instances', () => Promise.resolve([]));
+    state.nameserverData = { managePort: 9889, clientApiEnabled: true, tokenConfigured: true };
+    state.instances = [
+        { serviceName: 'billing-service', instanceId: 'b-1', host: '10.0.1.1', port: 9001, group: 'v1', healthy: true },
+        { serviceName: 'order-service', instanceId: 'o-2', host: '10.0.1.2', port: 9002, group: 'v2', healthy: false },
+    ];
+    assert.equal(state.sdkBaseUrl, 'http://127.0.0.1:9889');
+    assert.equal(state.nameserverClientApiEnabled, true);
+    assert.equal(state.nameserverTokenConfigured, true);
+
+    for (const [lang, expected] of [
+        ['curl', 'Authorization: Bearer <ROVER_TOKEN>'],
+        ['python', 'client.register("billing-service", "127.0.0.1", 9001, group="v1", auto_heartbeat=True)'],
+        ['node', "new RoverNameserverClient('http://127.0.0.1:9889', { token: '<ROVER_TOKEN>' })"],
+        ['go', 'client.StartHeartbeat(ctx, "billing-service"'],
+    ]) {
+        state.sdkLang = lang;
+        assert.ok(state.sdkSnippet.includes(expected), `${lang} snippet should contain ${expected}`);
+    }
+
+    state.instanceUnhealthyOnly = true;
+    assert.equal(state.filteredInstances.length, 1);
+    assert.equal(state.filteredInstances[0].instanceId, 'o-2');
+    state.instanceUnhealthyOnly = false;
+    state.instanceSearch = '10.0.1.1';
+    assert.equal(state.filteredInstances.length, 1);
+    assert.equal(state.filteredInstances[0].instanceId, 'b-1');
+});
+
+test('routes page preserves and edits Radix Tree hosts, methods, priority, and conditions', () => {
+    const file = join(__dirname, '../../main/resources/static/js/pages/routes.js');
+    const context = { window: {}, RoverAdminApi: { api: () => Promise.resolve({}) }, URLSearchParams };
+    vm.runInNewContext(readFileSync(file, 'utf8'), context);
+    const def = context.window.RoverAdminPages.routes;
+    const state = { ...def.data(), dynamicDiscovery: true, toast: () => {} };
+    for (const [k, m] of Object.entries(def.methods)) state[k] = m.bind(state);
+    for (const [k, g] of Object.entries(def.computed || {})) Object.defineProperty(state, k, { get: g.bind(state) });
+
+    const original = {
+        id: 'orders-api',
+        businessPrefix: '/api/orders',
+        hosts: ['api.rover.local', '*.internal'],
+        methods: ['GET', 'POST'],
+        priority: 150,
+        conditions: [{ source: 'header', name: 'X-Tenant', operator: 'eq', value: 'vip' }],
+        targets: [{ serviceName: 'order-service', group: 'v1', weight: 100 }],
+    };
+    state.routes = [original];
+    state.openRouteDrawer(original);
+    state.toggleRouteMethod('PUT');
+    const payload = state.buildRoutePayload();
+    assert.deepEqual(Array.from(payload.hosts), ['api.rover.local', '*.internal']);
+    assert.deepEqual(Array.from(payload.methods), ['GET', 'POST', 'PUT']);
+    assert.equal(payload.priority, 150);
+    assert.equal(payload.conditions.length, 1);
+    assert.equal(payload.conditions[0].name, 'X-Tenant');
+
+    state.routeSearch = 'api.rover.local';
+    assert.equal(state.filteredRoutes.length, 1);
+    state.routeSearch = 'no-such-route';
+    assert.equal(state.filteredRoutes.length, 0);
+});
+
+test('shared page groups navigation, computes security warnings, and toggles live pause', () => {
+    const file = join(__dirname, '../../main/resources/static/js/pages/shared.js');
+    const context = {
+        window: {},
+        RoverAdminIcons: { ICONS: new Proxy({}, { get: () => '<svg/>' }) },
+        RoverAdminFormatters: {},
+        RoverAdminApi: { api: () => Promise.resolve({}) },
+    };
+    vm.runInNewContext(readFileSync(file, 'utf8'), context);
+    const definition = context.window.RoverAdminPages.shared;
+    const state = definition.data();
+    state.refreshAll = () => Promise.resolve();
+    state.disposeCharts = () => {};
+    state.$nextTick = fn => fn();
+    state.initCharts = () => {};
+    state.fetchLive = () => {};
+    state.instances = [];
+    for (const [key, method] of Object.entries(definition.methods)) {
+        if (key !== 'refreshAll') state[key] = method.bind(state);
+    }
+    for (const [key, get] of Object.entries(definition.computed || {})) {
+        Object.defineProperty(state, key, { get: get.bind(state) });
+    }
+
+    assert.deepEqual(Array.from(state.navGroups, g => g.name), ['观测与诊断', '流量与治理', '智能与系统']);
+    assert.equal(state.navGroups.reduce((n, g) => n + g.items.length, 0), state.nav.length);
+    state.toggleMobileNav();
+    assert.equal(state.mobileNavOpen, true);
+    state.switchPage('routes');
+    assert.equal(state.page, 'routes');
+    assert.equal(state.mobileNavOpen, false);
+
+    state.toggleLivePause();
+    assert.equal(state.livePaused, true);
+    state.auth = { authenticated: true, usingDefaultPassword: true, writesStopped: false };
+    state.status = {
+        gateway: { reachable: true, data: { adminTokenConfigured: false } },
+        nameserver: { reachable: true, data: { adminTokenConfigured: true, clientApiEnabled: true, tokenConfigured: false } },
+    };
+    const warnIds = Array.from(state.securityWarnings, w => w.id);
+    assert.ok(warnIds.includes('default-password'));
+    assert.ok(warnIds.includes('gw-admin-token'));
+    assert.ok(warnIds.includes('ns-client-token'));
+});
+
+test('formatters fmtCompactTime formats today as HH:mm and older dates as MM-DD HH:mm', () => {
+    const file = join(__dirname, '../../main/resources/static/js/formatters.js');
+    const context = { window: {} };
+    vm.runInNewContext(readFileSync(file, 'utf8'), context);
+    const { fmtCompactTime } = context.window.RoverAdminFormatters;
+    assert.equal(fmtCompactTime(0), '-');
+    const now = new Date();
+    const todaySample = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 5, 12).getTime();
+    assert.equal(fmtCompactTime(todaySample), '09:05');
+    const olderSample = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2, 14, 30, 0);
+    const pad = n => String(n).padStart(2, '0');
+    const expectedOlder = `${pad(olderSample.getMonth() + 1)}-${pad(olderSample.getDate())} 14:30`;
+    assert.equal(fmtCompactTime(olderSample.getTime()), expectedOlder);
+});
+
+test('events sorts newest-first defensively and configs filters by keyword', async () => {
+    const eventsState = page('events', async () => [
+        { timestampMillis: 1000, type: 'REGISTER', serviceName: 'old-svc' },
+        { timestampMillis: 3000, type: 'PUSH', serviceName: 'new-svc' },
+        { timestampMillis: 2000, type: 'UNREGISTER', serviceName: 'mid-svc' },
+    ]);
+    await eventsState.fetchEvents();
+    assert.deepEqual(Array.from(eventsState.events, e => e.serviceName), ['new-svc', 'mid-svc', 'old-svc']);
+
+    const cfgState = page('configs', async () => []);
+    cfgState.configs = [
+        { component: 'gateway', key: 'gateway.trace.sampleRate', description: '采样率', value: '0', _saved: '0' },
+        { component: 'nameserver', key: 'ns.heartbeat.timeout', description: '心跳超时', value: '5000', _saved: '5000' },
+    ];
+    cfgState.configSearch = 'samplerate';
+    assert.equal(cfgState.configGroups[0].items.length, 1);
+    assert.equal(cfgState.configGroups[1].items.length, 0);
+});

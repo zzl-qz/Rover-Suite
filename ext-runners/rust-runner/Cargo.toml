@@ -1,0 +1,7 @@
+[package]
+name = "rover-rust-runner"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust external plugin runner for Rover Gateway (RVRP v1)"
+
+[dependencies]

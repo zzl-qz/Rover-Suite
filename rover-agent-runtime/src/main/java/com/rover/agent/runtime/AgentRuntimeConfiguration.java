@@ -78,16 +78,30 @@ public class AgentRuntimeConfiguration {
     private static final int TASK_CAPACITY = 200;
     private static final int ACTION_CAPACITY = 200;
 
-    /** Agent 存储：没配记录库路径时用内存，单测不用落盘。 */
+    /** Agent 存储：优先读取 rover.admin.storage.*，未配置时回退 rover.admin.log-store-path；都为空时用内存，单测不用落盘。 */
     @Bean(destroyMethod = "close")
-    public AgentStore agentStore(@Value("${rover.admin.log-store-path:}") String logStorePath,
-                                 @Value("${rover.agent.production-mode:false}") boolean productionMode) {
-        if (logStorePath == null || logStorePath.isBlank()) {
-            if (productionMode) { throw new IllegalStateException("生产模式必须配置持久 H2，禁止回退内存"); }
+    public AgentStore agentStore(
+            @Value("${rover.admin.storage.type:}") String storageType,
+            @Value("${rover.admin.storage.path:}") String storagePath,
+            @Value("${rover.admin.storage.url:}") String storageUrl,
+            @Value("${rover.admin.storage.username:}") String storageUsername,
+            @Value("${rover.admin.storage.password:}") String storagePassword,
+            @Value("${rover.admin.storage.max-pool-size:0}") int maxPoolSize,
+            @Value("${rover.admin.log-store-path:}") String logStorePath,
+            @Value("${rover.agent.production-mode:false}") boolean productionMode) {
+        String effectivePath = (storagePath != null && !storagePath.isBlank()) ? storagePath : logStorePath;
+        boolean hasPath = effectivePath != null && !effectivePath.isBlank();
+        boolean hasUrl = storageUrl != null && !storageUrl.isBlank();
+        if (!hasPath && !hasUrl) {
+            if (productionMode) {
+                throw new IllegalStateException("生产模式必须配置持久化存储（SQLite / MySQL / PostgreSQL / H2），禁止回退内存");
+            }
             return AgentStore.memory(SESSION_CAPACITY, INCIDENT_CAPACITY, MESSAGE_CAPACITY, TASK_CAPACITY,
                     ACTION_CAPACITY);
         }
-        return AgentStore.file(logStorePath);
+        com.rover.common.db.DatabaseConfig dbConfig = com.rover.common.db.DatabaseConfig.resolve(
+                storageType, effectivePath, storageUrl, storageUsername, storagePassword, maxPoolSize);
+        return AgentStore.open(dbConfig);
     }
 
     @Bean
@@ -137,7 +151,8 @@ public class AgentRuntimeConfiguration {
     }
 
     @Bean
-    public com.rover.agent.core.repository.ActionCertificationRepository agentActionCertificationRepository(AgentStore agentStore) {
+    public com.rover.agent.core.repository.ActionCertificationRepository agentActionCertificationRepository(
+            AgentStore agentStore) {
         return agentStore.actionCertifications();
     }
 
@@ -219,7 +234,9 @@ public class AgentRuntimeConfiguration {
                                                        int queueCapacity,
                                                        @Value("${rover.agent.execution.task-capacity:200}")
                                                        int taskCapacity,
-                                                       AgentMetrics agentMetrics, AgentRunLimits agentRunLimits, AgentStore store) {
+                                                       AgentMetrics agentMetrics,
+                                                       AgentRunLimits agentRunLimits,
+                                                       AgentStore store) {
         // 参数越界时在装配阶段直接失败：配置错误必须早暴露，而不是运行期以「任务莫名被拒」出现。
         AgentExecutionSettings settings = new AgentExecutionSettings(workerThreads, queueCapacity, taskCapacity);
         var registry = new InvestigationTaskRegistry(agentTaskRepository, settings, new TaskEventBus(), agentMetrics,
@@ -242,9 +259,10 @@ public class AgentRuntimeConfiguration {
      * 收紧等待上限，避免一次网络卡顿让用户等满模型配置里的超时。
      */
     @Bean
-    public TargetInterpreter agentTargetInterpreter(ObjectProvider<ChatModelGateway> chatModelGateways,
-                                                    @Value("${rover.agent.llm.target-timeout-seconds:${rover.agent.llm.quick-timeout-seconds:10}}")
-                                                    int quickTimeoutSeconds) {
+    public TargetInterpreter agentTargetInterpreter(
+            ObjectProvider<ChatModelGateway> chatModelGateways,
+            @Value("${rover.agent.llm.target-timeout-seconds:${rover.agent.llm.quick-timeout-seconds:10}}")
+            int quickTimeoutSeconds) {
         return new ModelTargetInterpreter(chatModelGateways.getIfAvailable(NoopChatModelGateway::new),
                 quickTimeoutSeconds);
     }
@@ -257,8 +275,10 @@ public class AgentRuntimeConfiguration {
 
     /** 能力注册表：能力清单、规划可选集合与执行映射共用同一份，避免口径分叉。 */
     @Bean
-    public CapabilityRegistry agentCapabilityRegistry(ObjectProvider<com.rover.agent.core.port.TelemetryReadPort> telemetry) {
-        return CapabilityRegistry.withTelemetry(telemetry.getIfAvailable(com.rover.agent.core.port.TelemetryReadPort::disconnected).capabilities());
+    public CapabilityRegistry agentCapabilityRegistry(
+            ObjectProvider<com.rover.agent.core.port.TelemetryReadPort> telemetry) {
+        var port = telemetry.getIfAvailable(com.rover.agent.core.port.TelemetryReadPort::disconnected);
+        return CapabilityRegistry.withTelemetry(port.capabilities());
     }
 
     /** 运维知识库：内存 FAQ 种子，回答「怎么配置 / 怎么接入 / 怎么排查」；换落盘或向量检索时替换此实现。 */
@@ -315,7 +335,8 @@ public class AgentRuntimeConfiguration {
     }
 
     @Bean
-    public com.rover.agent.runtime.timeline.ChangeTimelineService changeTimelineService(AgentStore store, RouteControlPort control,
+    public com.rover.agent.runtime.timeline.ChangeTimelineService changeTimelineService(
+            AgentStore store, RouteControlPort control,
             @Value("${rover.admin.log-collect-interval-seconds:30}") long collectSeconds) {
         return new com.rover.agent.runtime.timeline.ChangeTimelineService(store, control, Math.max(5, collectSeconds) * 1000);
     }
@@ -396,19 +417,20 @@ public class AgentRuntimeConfiguration {
 
     /** 装配受控变更服务；模型仅可调用 propose，人工接口负责审批和后续操作。 */
     @Bean
-    public AgentActionService agentActionService(AgentActionRepository agentActionRepository,
-                                                 AgentSessionRepository agentSessionRepository,
-                                                 RouteControlPort routeControlPort,
-                                                 ActionExecutorRegistry agentActionExecutorRegistry,
-                                                 ObjectProvider<AgentAccess> access,
-                                                 RiskBasedApprovalPolicy approvalPolicy,
-                                                 ActionCommandRepository actionCommandRepository,
-                                                 AgentStore store,
-                                                 IncidentRepository incidentRepository,
-                                                 com.rover.agent.runtime.verification.ActionEffectVerificationService effectVerification,
-                                                 com.rover.agent.runtime.verification.BusinessEffectPolicy businessEffectPolicy,
-                                                 com.rover.agent.core.repository.ActionCertificationRepository certifications,
-                                                 @Value("${rover.agent.actions.async-execution:true}") boolean asyncExecution) {
+    public AgentActionService agentActionService(
+            AgentActionRepository agentActionRepository,
+            AgentSessionRepository agentSessionRepository,
+            RouteControlPort routeControlPort,
+            ActionExecutorRegistry agentActionExecutorRegistry,
+            ObjectProvider<AgentAccess> access,
+            RiskBasedApprovalPolicy approvalPolicy,
+            ActionCommandRepository actionCommandRepository,
+            AgentStore store,
+            IncidentRepository incidentRepository,
+            com.rover.agent.runtime.verification.ActionEffectVerificationService effectVerification,
+            com.rover.agent.runtime.verification.BusinessEffectPolicy businessEffectPolicy,
+            com.rover.agent.core.repository.ActionCertificationRepository certifications,
+            @Value("${rover.agent.actions.async-execution:true}") boolean asyncExecution) {
         return new AgentActionService(agentActionRepository, agentSessionRepository, routeControlPort,
                 agentActionExecutorRegistry, access.getIfAvailable(AgentAccess::local), approvalPolicy,
                 actionCommandRepository, asyncExecution, effectVerification, businessEffectPolicy,

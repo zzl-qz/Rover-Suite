@@ -108,13 +108,19 @@ public final class RouteDiff {
         return indexed;
     }
 
-    /** 路由标识：id 优先，没有 id 就用业务前缀；校验保证前缀唯一。 */
+    /** 路由标识：id 优先；无 id 时，纯路径路由用业务前缀，多维路由用规范签名。 */
     private static String keyOf(RouteConfig route) {
         String id = route.getId();
         if (id != null && !id.isBlank()) {
             return "id:" + id;
         }
-        return "prefix:" + nullToEmpty(route.getBusinessPrefix());
+        boolean hasMultiDim = (route.getHosts() != null && !route.getHosts().isEmpty())
+                || (route.getMethods() != null && !route.getMethods().isEmpty())
+                || (route.getConditions() != null && !route.getConditions().isEmpty());
+        if (!hasMultiDim) {
+            return "prefix:" + nullToEmpty(route.getBusinessPrefix());
+        }
+        return "sig:" + RouteValidator.routeSignature(route);
     }
 
     private static String display(Object value) {

@@ -38,10 +38,13 @@ public final class AgentBudgetAdvisor implements CallAdvisor, StreamAdvisor {
     private final String scene;
     private final String promptVersion;
 
-    private AgentBudgetAdvisor(AgentRunBudget budget, Function<ChatResponse, String> reasoning,ModelClient model,String scene,String promptVersion) {
+    private AgentBudgetAdvisor(AgentRunBudget budget, Function<ChatResponse, String> reasoning,
+                               ModelClient model, String scene, String promptVersion) {
         this.budget = budget;
         this.reasoning = reasoning;
-        this.model=model;this.scene=scene;this.promptVersion=promptVersion;
+        this.model = model;
+        this.scene = scene;
+        this.promptVersion = promptVersion;
     }
 
     public static ChatClient client(ChatClient client, AgentRunBudget budget,
@@ -49,14 +52,21 @@ public final class AgentBudgetAdvisor implements CallAdvisor, StreamAdvisor {
         if (budget == null) {
             return client;
         }
-        return client(new ModelClient(client,com.rover.agent.core.model.ModelIdentity.unknown(),null,null),budget,reasoning,"LEGACY","legacy-v1");
+        ModelClient modelClient = new ModelClient(
+                client, com.rover.agent.core.model.ModelIdentity.unknown(), null, null);
+        return client(modelClient, budget, reasoning, "LEGACY", "legacy-v1");
     }
 
-    public static ChatClient client(ModelClient model,AgentRunBudget budget,Function<ChatResponse,String> reasoning,
-                                    String scene,String promptVersion) {
-        if (model==null || model.client()==null) { throw new IllegalStateException("模型客户端不可用"); }
-        if (budget==null) { return model.client(); }
-        AgentBudgetAdvisor advisor = new AgentBudgetAdvisor(budget, reasoning,model,scene,promptVersion);
+    public static ChatClient client(ModelClient model, AgentRunBudget budget,
+                                    Function<ChatResponse, String> reasoning,
+                                    String scene, String promptVersion) {
+        if (model == null || model.client() == null) {
+            throw new IllegalStateException("模型客户端不可用");
+        }
+        if (budget == null) {
+            return model.client();
+        }
+        AgentBudgetAdvisor advisor = new AgentBudgetAdvisor(budget, reasoning, model, scene, promptVersion);
         return model.client().mutate().defaultAdvisors(advisor.new ToolGuardAdvisor(), advisor).build();
     }
 
@@ -74,13 +84,14 @@ public final class AgentBudgetAdvisor implements CallAdvisor, StreamAdvisor {
     public ChatClientResponse adviseCall(ChatClientRequest request, CallAdvisorChain chain) {
         Round round = prepare(request);
         try {
-            ChatClientResponse completedResponse=Mono.fromCallable(() -> chain.nextCall(round.request))
+            ChatClientResponse completedResponse = Mono.fromCallable(() -> chain.nextCall(round.request))
                     .subscribeOn(Schedulers.boundedElastic())
                     .doOnNext(response -> round.collect(response.chatResponse()))
                     .takeUntilOther(budget.stopSignal())
                     .doOnSuccess(result -> budget.check())
                     .block(budget.remaining());
-            round.finish(null); return completedResponse;
+            round.finish(null);
+            return completedResponse;
         } catch (RuntimeException failure) {
             round.finish(failure);
             // 阻塞等待可能比任务定时器先到截止点；先结算预算，不能留下未标记的超时任务。
@@ -96,7 +107,10 @@ public final class AgentBudgetAdvisor implements CallAdvisor, StreamAdvisor {
             return chain.nextStream(round.request)
                     .doOnNext(response -> round.collect(response.chatResponse()))
                     .takeUntilOther(budget.stopSignal())
-                    .doOnComplete(() -> { budget.check(); round.finish(null); })
+                    .doOnComplete(() -> {
+                        budget.check();
+                        round.finish(null);
+                    })
                     .doOnError(round::finish)
                     .doOnCancel(() -> round.finish(new java.util.concurrent.CancellationException()));
         });
@@ -134,21 +148,33 @@ public final class AgentBudgetAdvisor implements CallAdvisor, StreamAdvisor {
                     + estimate(definition.inputSchema()) + 4L;
             toolAudit.append(ModelContracts.digest(definition.name(),definition.description(),definition.inputSchema()));
         }
-        String promptDigest=ModelContracts.digest(promptAudit.toString());
-        String toolDigest=ModelContracts.digest(toolAudit.toString());
-        ProviderIsolation.Lease lease=null;
+        String promptDigest = ModelContracts.digest(promptAudit.toString());
+        String toolDigest = ModelContracts.digest(toolAudit.toString());
+        ProviderIsolation.Lease lease = null;
         try {
-            if (model.isolation()!=null) { lease=model.isolation().acquire(model.isolationKey()); }
+            if (model.isolation() != null) {
+                lease = model.isolation().acquire(model.isolationKey());
+            }
         } catch (ProviderIsolation.Rejected rejected) {
-            String id=budget.invocationStarted(scene,model.identity(),promptVersion,promptDigest,toolDigest,0,0);
-            budget.invocationFinished(id,rejected.kind(),0,0,null,null); throw rejected;
+            String id = budget.invocationStarted(
+                    scene, model.identity(), promptVersion, promptDigest, toolDigest, 0, 0);
+            budget.invocationFinished(id, rejected.kind(), 0, 0, null, null);
+            throw rejected;
         }
         int outputLimit;
         String invocationId;
         try {
-            var reservation=budget.beginModelInvocation(scene,model.identity(),promptVersion,promptDigest,toolDigest,input,options==null ? null : options.getMaxTokens());
-            outputLimit=reservation.outputLimit();invocationId=reservation.id();
-        } catch (RuntimeException failure) { if (lease!=null) { lease.close(); } throw failure; }
+            Integer requestedMaxTokens = options == null ? null : options.getMaxTokens();
+            AgentRunBudget.Reservation reservation = budget.beginModelInvocation(
+                    scene, model.identity(), promptVersion, promptDigest, toolDigest, input, requestedMaxTokens);
+            outputLimit = reservation.outputLimit();
+            invocationId = reservation.id();
+        } catch (RuntimeException failure) {
+            if (lease != null) {
+                lease.close();
+            }
+            throw failure;
+        }
         ChatOptions bounded;
         if (options instanceof ToolCallingChatOptions tools) {
             bounded = tools.mutate().maxTokens(outputLimit).build();
@@ -156,7 +182,7 @@ public final class AgentBudgetAdvisor implements CallAdvisor, StreamAdvisor {
             bounded = (options == null ? ChatOptions.builder() : options.mutate()).maxTokens(outputLimit).build();
         }
         return new Round(request.mutate().prompt(new Prompt(prompt.getInstructions(), bounded)).build(),
-                input, outputLimit,invocationId,lease);
+                input, outputLimit, invocationId, lease);
     }
 
     private static int estimate(String text) {
@@ -206,17 +232,30 @@ public final class AgentBudgetAdvisor implements CallAdvisor, StreamAdvisor {
         private String fingerprint;
         private boolean finished;
 
-        private Round(ChatClientRequest request, long input, int outputLimit,String invocationId,ProviderIsolation.Lease lease) {
+        private Round(ChatClientRequest request, long input, int outputLimit,
+                      String invocationId, ProviderIsolation.Lease lease) {
             this.request = request;
             this.chargedInput = input;
             this.outputLimit = outputLimit;
-            this.invocationId=invocationId;this.lease=lease;
+            this.invocationId = invocationId;
+            this.lease = lease;
         }
 
         private synchronized void finish(Throwable failure) {
-            if (finished) { return; } finished=true;
-            if (lease!=null) { if (failure==null) { lease.success(); } else { lease.failure(failure); } }
-            budget.modelInvocationCompleted(invocationId,failure==null ? "SUCCEEDED" : ModelFailures.kind(failure),chargedInput,chargedOutput,returnedModel,fingerprint);
+            if (finished) {
+                return;
+            }
+            finished = true;
+            if (lease != null) {
+                if (failure == null) {
+                    lease.success();
+                } else {
+                    lease.failure(failure);
+                }
+            }
+            String status = failure == null ? "SUCCEEDED" : ModelFailures.kind(failure);
+            budget.modelInvocationCompleted(
+                    invocationId, status, chargedInput, chargedOutput, returnedModel, fingerprint);
         }
 
         private void collect(ChatResponse response) {
@@ -224,11 +263,18 @@ public final class AgentBudgetAdvisor implements CallAdvisor, StreamAdvisor {
             if (response == null) {
                 return;
             }
-            if (response.getMetadata()!=null) {
-                if (response.getMetadata().getModel()!=null && !response.getMetadata().getModel().isBlank()) { returnedModel=response.getMetadata().getModel(); }
-                Object value=response.getMetadata().get("systemFingerprint");
-                if (value==null) { value=response.getMetadata().get("system_fingerprint"); }
-                if (value instanceof String text) { fingerprint=text; }
+            if (response.getMetadata() != null) {
+                String modelName = response.getMetadata().getModel();
+                if (modelName != null && !modelName.isBlank()) {
+                    returnedModel = modelName;
+                }
+                Object value = response.getMetadata().get("systemFingerprint");
+                if (value == null) {
+                    value = response.getMetadata().get("system_fingerprint");
+                }
+                if (value instanceof String text) {
+                    fingerprint = text;
+                }
             }
             if (response.getResult() != null) {
                 AssistantMessage message = response.getResult().getOutput();

@@ -2,20 +2,27 @@
 window.RoverAdminPages = window.RoverAdminPages || {};
 /** 与网关 ServiceInstance.DEFAULT_WEIGHT 一致：静态地址不写 |权重 时按这个值分流。 */
 const DEFAULT_STATIC_WEIGHT = 100;
+const ROUTE_HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
 const EMPTY_ROUTE_FORM = {
     id: '', businessPrefix: '',
+    hostsText: '',
+    methods: [],
+    priority: '',
+    conditions: null,
     // 静态地址一行一台机器；weight 为空串表示不指定，网关按默认权重算
     staticTargets: [],
     // 原路由只写了单个 targetUrl 时，保存仍写回 targetUrl，避免预览里冒出无意义的差异
     keepSingleTargetUrl: false,
     targets: [], stickyHeader: '', stripPrefix: '',
     requestTimeoutMillis: null, streamIdleTimeoutSeconds: null,
+    pluginConfigId: '', plugins: null,
     upstreamKind: 'discovery',
 };
 window.RoverAdminPages.routes = {
     data() {
         return {
             routes: [],
+            routeSearch: '',
             routesLoading: false,
             routesRequest: 0,
             instanceIsolations: [],
@@ -34,10 +41,40 @@ window.RoverAdminPages.routes = {
             routeForm: { ...EMPTY_ROUTE_FORM },
             // 回滚目标版本号：网关只保留最近 5 次已应用快照，越界的版本号会被明确拒绝
             rollbackRevision: '',
+            // 路由插件编排抽屉状态
+            routePluginDrawerOpen: false,
+            routePluginTarget: null,
+            routePluginConfigId: '',
+            routePluginEntries: [],
+            routePluginAddSelect: '',
+            routePluginCustomName: '',
+            routePluginSaving: false,
+            routePluginError: null,
         };
     },
 
     computed: {
+        routeHttpMethodOptions() {
+            return ROUTE_HTTP_METHODS;
+        },
+        filteredRoutes() {
+            const kw = String(this.routeSearch || '').trim().toLowerCase();
+            if (!kw) return this.routes || [];
+            return (this.routes || []).filter(r => {
+                const haystack = [
+                    r.id,
+                    r.businessPrefix,
+                    r.pluginConfigId,
+                    ...(r.hosts || []),
+                    ...(r.methods || []),
+                    ...(r.targets || []).map(t => `${t.serviceName || ''}/${t.group || ''}`),
+                    ...(r.targetUrls || []),
+                    r.targetUrl,
+                    ...Object.keys(r.plugins || {}),
+                ].filter(Boolean).join(' ').toLowerCase();
+                return haystack.includes(kw);
+            });
+        },
         canManageInstanceIsolation() {
             return Boolean(this.auth && this.auth.authenticated && this.auth.permissions
                 && this.auth.permissions.includes('MANAGE_SYSTEM') && !this.auth.writesStopped);
@@ -63,6 +100,28 @@ window.RoverAdminPages.routes = {
                 .filter(t => String(t.url || '').trim())
                 .reduce((sum, t) => sum + staticWeightOf(t), 0);
         },
+        routePluginTemplateOptions() {
+            const ids = Object.keys(this.pluginConfigs || {}).sort();
+            const current = String(this.routePluginConfigId || '').trim();
+            if (current && !ids.includes(current)) {
+                ids.unshift(current);
+            }
+            return ids;
+        },
+        routePluginTemplatePreview() {
+            const id = String(this.routePluginConfigId || '').trim();
+            if (!id || !this.pluginConfigs || !this.pluginConfigs[id]) return [];
+            const bundle = this.pluginConfigs[id] || {};
+            const inlineNames = new Set((this.routePluginEntries || []).map(e => e.name));
+            return Object.keys(bundle).sort().map(name => {
+                const cfg = bundle[name] || {};
+                return {
+                    name,
+                    disabled: Boolean(cfg._disabled),
+                    overridden: inlineNames.has(name),
+                };
+            });
+        },
     },
 
     methods: {
@@ -83,7 +142,11 @@ window.RoverAdminPages.routes = {
             }
         },
         async loadRoutesPage() {
-            await Promise.all([this.fetchRoutes(), this.fetchInstanceIsolations(), this.fetchInstanceIsolationPermissions()]);
+            const tasks = [this.fetchRoutes(), this.fetchInstanceIsolations(), this.fetchInstanceIsolationPermissions()];
+            if (typeof this.fetchPlugins === 'function') {
+                tasks.push(this.fetchPlugins());
+            }
+            await Promise.all(tasks);
         },
         async fetchInstanceIsolationPermissions() {
             try {
@@ -214,6 +277,12 @@ window.RoverAdminPages.routes = {
                 this.routeForm = {
                     id: route.id || '',
                     businessPrefix: route.businessPrefix || '',
+                    hostsText: Array.isArray(route.hosts) ? route.hosts.join(', ') : '',
+                    methods: Array.isArray(route.methods) ? route.methods.map(m => String(m).toUpperCase()) : [],
+                    priority: route.priority !== undefined && route.priority !== null ? String(route.priority) : '',
+                    conditions: Array.isArray(route.conditions) && route.conditions.length
+                        ? JSON.parse(JSON.stringify(route.conditions))
+                        : null,
                     staticTargets: staticTargets.length ? staticTargets : [{ url: '', weight: '' }],
                     keepSingleTargetUrl: Boolean(route.targetUrl) && !route.targetUrls,
                     targets: targets.length ? targets : [{ serviceName: '', group: '', weight: 100 }],
@@ -221,6 +290,8 @@ window.RoverAdminPages.routes = {
                     stripPrefix: route.stripPrefix || '',
                     requestTimeoutMillis: route.requestTimeoutMillis ?? null,
                     streamIdleTimeoutSeconds: route.streamIdleTimeoutSeconds ?? null,
+                    pluginConfigId: route.pluginConfigId || '',
+                    plugins: route.plugins ? JSON.parse(JSON.stringify(route.plugins)) : null,
                     upstreamKind: hasStatic ? 'static' : (this.dynamicDiscovery ? 'discovery' : 'static'),
                 };
             } else {
@@ -235,6 +306,18 @@ window.RoverAdminPages.routes = {
         closeRouteDrawer() {
             this.routeDrawerOpen = false;
             this.resetRouteForm();
+        },
+        toggleRouteMethod(method) {
+            const m = String(method || '').toUpperCase();
+            if (!m) return;
+            const list = Array.isArray(this.routeForm.methods) ? this.routeForm.methods : [];
+            const idx = list.indexOf(m);
+            if (idx >= 0) {
+                list.splice(idx, 1);
+            } else {
+                list.push(m);
+            }
+            this.routeForm.methods = list;
         },
         addTarget() {
             this.routeForm.targets.push({ serviceName: '', group: '', weight: 0 });
@@ -323,11 +406,42 @@ window.RoverAdminPages.routes = {
                 targets: [],
                 stickyHeader: '',
             };
+            const hosts = String(form.hostsText || '')
+                .split(/[\s,，]+/)
+                .map(s => s.trim())
+                .filter(Boolean);
+            if (hosts.length) {
+                payload.hosts = hosts;
+            }
+            const methods = Array.isArray(form.methods)
+                ? form.methods.map(m => String(m || '').trim().toUpperCase()).filter(Boolean)
+                : [];
+            if (methods.length) {
+                payload.methods = methods;
+            }
+            const rawPriority = String(form.priority ?? '').trim();
+            if (rawPriority !== '') {
+                const parsedPriority = Number(rawPriority);
+                if (!Number.isInteger(parsedPriority)) {
+                    this.toast('error', '路由 priority 必须是整数');
+                    return null;
+                }
+                payload.priority = parsedPriority;
+            }
+            if (Array.isArray(form.conditions) && form.conditions.length) {
+                payload.conditions = form.conditions;
+            }
             if (Number.isInteger(form.requestTimeoutMillis)) {
                 payload.requestTimeoutMillis = form.requestTimeoutMillis;
             }
             if (Number.isInteger(form.streamIdleTimeoutSeconds)) {
                 payload.streamIdleTimeoutSeconds = form.streamIdleTimeoutSeconds;
+            }
+            if (form.pluginConfigId && String(form.pluginConfigId).trim()) {
+                payload.pluginConfigId = String(form.pluginConfigId).trim();
+            }
+            if (form.plugins && typeof form.plugins === 'object' && Object.keys(form.plugins).length) {
+                payload.plugins = form.plugins;
             }
             if (this.showDiscoveryFields) {
                 const targets = form.targets
@@ -539,15 +653,204 @@ window.RoverAdminPages.routes = {
                 });
                 this.toast('success', result.message || `已回滚到版本 ${toRevision}`);
                 this.rollbackRevision = '';
-                await this.fetchRoutes();
+                await this.fetchRoutes(true);
+                if (typeof this.fetchPlugins === 'function') {
+                    await this.fetchPlugins(true);
+                }
+                return true;
             } catch (e) {
                 this.toast('error', e.message);
                 if (await this.recoverWriteOutcome(operationId, e)
                         || String(e.message || '').includes('版本冲突')) {
-                    await this.fetchRoutes();
+                    await this.fetchRoutes(true);
                 }
+                return false;
             } finally {
                 this.savingRoute = false;
+            }
+        },
+        /** 路由表格里展示当前生效的插件摘要（优先使用 Gateway /api/plugins 的编译态快照）。 */
+        routeActivePlugins(route) {
+            if (!route) return [];
+            const summaries = this.pluginRouteSummaries || [];
+            const matched = summaries.find(item => {
+                if (!item) return false;
+                if (route.id) {
+                    return item.routeId === route.id;
+                }
+                return !item.routeId && Boolean(route.businessPrefix) && item.businessPrefix === route.businessPrefix;
+            });
+            if (matched && Array.isArray(matched.plugins)) {
+                return matched.plugins;
+            }
+            const merged = {};
+            const templateId = route.pluginConfigId;
+            if (templateId && this.pluginConfigs && this.pluginConfigs[templateId]) {
+                Object.assign(merged, this.pluginConfigs[templateId]);
+            }
+            if (route.plugins && typeof route.plugins === 'object') {
+                Object.assign(merged, route.plugins);
+            }
+            const helpers = window.RoverAdminPluginHelpers;
+            return Object.keys(merged)
+                .filter(name => !(merged[name] && merged[name]._disabled))
+                .map(name => {
+                    const cfg = merged[name] || {};
+                    const priority = cfg._priority !== undefined && cfg._priority !== null
+                        ? Number(cfg._priority)
+                        : (helpers && helpers.PLUGIN_PRESETS[name] ? helpers.PLUGIN_PRESETS[name].defaultPriority : 1000);
+                    return { name, priority };
+                })
+                .sort((a, b) => (a.priority - b.priority) || a.name.localeCompare(b.name));
+        },
+        /** 路由内联配置中被显式标记 _disabled: true 的插件名，便于行内识别已止血插件。 */
+        routeDisabledPlugins(route) {
+            if (!route || !route.plugins || typeof route.plugins !== 'object') return [];
+            return Object.keys(route.plugins)
+                .filter(name => Boolean(route.plugins[name] && route.plugins[name]._disabled))
+                .sort();
+        },
+        async openRoutePluginDrawer(route) {
+            if (!route) return;
+            const helpers = window.RoverAdminPluginHelpers;
+            this.routePluginTarget = route;
+            this.routePluginConfigId = route.pluginConfigId || '';
+            this.routePluginEntries = helpers
+                ? helpers.entriesFromPluginsMap(route.plugins || {}, this.pluginCatalog || [])
+                : [];
+            this.routePluginAddSelect = '';
+            this.routePluginCustomName = '';
+            this.routePluginError = null;
+            this.rollbackRevision = '';
+            this.routePluginDrawerOpen = true;
+            if (typeof this.fetchPlugins === 'function' && (!this.pluginCatalog || !this.pluginCatalog.length)) {
+                await this.fetchPlugins(true);
+            }
+        },
+        closeRoutePluginDrawer() {
+            this.routePluginDrawerOpen = false;
+            this.routePluginTarget = null;
+            this.routePluginConfigId = '';
+            this.routePluginEntries = [];
+            this.routePluginAddSelect = '';
+            this.routePluginCustomName = '';
+            this.routePluginError = null;
+        },
+        addPluginToRoute(pluginName) {
+            const helpers = window.RoverAdminPluginHelpers;
+            const name = String(pluginName || '').trim();
+            if (!name) {
+                this.toast('error', '请选择或输入插件名称');
+                return;
+            }
+            if (this.routePluginEntries.some(e => e.name === name)) {
+                this.toast('error', `当前路由已配置插件 "${name}"`);
+                return;
+            }
+            const preset = helpers ? helpers.presetConfigFor(name) : {};
+            const entry = helpers
+                ? helpers.createPluginEntry(name, preset, this.pluginCatalog || [])
+                : { key: 'plg-' + Date.now(), name, disabled: false, priority: '', defaultPriority: null,
+                    configText: JSON.stringify(preset, null, 2), jsonError: '' };
+            this.routePluginEntries.push(entry);
+        },
+        addSelectedPluginToRoute() {
+            if (!this.routePluginAddSelect) return;
+            this.addPluginToRoute(this.routePluginAddSelect);
+            this.routePluginAddSelect = '';
+        },
+        addCustomPluginToRoute() {
+            const name = String(this.routePluginCustomName || '').trim();
+            if (!name) {
+                this.toast('error', '请输入自定义插件名');
+                return;
+            }
+            this.addPluginToRoute(name);
+            this.routePluginCustomName = '';
+        },
+        removePluginFromRoute(index) {
+            this.routePluginEntries.splice(index, 1);
+        },
+        validateRoutePluginEntry(entry) {
+            const helpers = window.RoverAdminPluginHelpers;
+            if (helpers) helpers.parseEntryJson(entry);
+        },
+        formatRoutePluginJson(entry) {
+            const helpers = window.RoverAdminPluginHelpers;
+            if (!helpers) return;
+            const parsed = helpers.parseEntryJson(entry);
+            if (parsed) {
+                entry.configText = helpers.formatConfigJson(parsed);
+            }
+        },
+        resetRoutePluginPreset(entry) {
+            const helpers = window.RoverAdminPluginHelpers;
+            if (!helpers) return;
+            entry.configText = helpers.formatConfigJson(helpers.presetConfigFor(entry.name));
+            entry.jsonError = '';
+        },
+        async saveRoutePlugins() {
+            const target = this.routePluginTarget;
+            if (!target) return;
+            const helpers = window.RoverAdminPluginHelpers;
+            const built = helpers
+                ? helpers.buildPluginsMapFromEntries(this.routePluginEntries)
+                : { ok: true, plugins: {} };
+            if (!built.ok) {
+                this.routePluginError = built.error;
+                this.toast('error', built.error);
+                return;
+            }
+            const operationId = newOperationId();
+            const payload = {
+                routeId: target.id || target.businessPrefix,
+                businessPrefix: target.businessPrefix || '',
+                revision: this.routesRevision,
+                operationId,
+                pluginConfigId: String(this.routePluginConfigId || '').trim(),
+                plugins: built.plugins,
+            };
+            this.routePluginSaving = true;
+            this.routePluginError = null;
+            try {
+                const result = typeof RoverAdminApi.updateRoutePlugins === 'function'
+                    ? await RoverAdminApi.updateRoutePlugins(payload)
+                    : await RoverAdminApi.api('/api/routes/plugins', {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload),
+                    });
+                if (result && Array.isArray(result.routes)) {
+                    this.routes = result.routes;
+                }
+                if (result && Number.isFinite(Number(result.revision))) {
+                    this.routesRevision = Number(result.revision);
+                }
+                this.toast('success', (result && result.message) || '路由插件编排已热生效');
+                this.closeRoutePluginDrawer();
+                const refreshTasks = [this.fetchRoutes(true)];
+                if (typeof this.fetchPlugins === 'function') {
+                    refreshTasks.push(this.fetchPlugins(true));
+                }
+                await Promise.all(refreshTasks);
+            } catch (e) {
+                this.routePluginError = e.message;
+                this.toast('error', e.message);
+                const isConflict = e.status === 409 || String(e.message || '').includes('版本冲突');
+                if (isConflict || await this.recoverWriteOutcome(operationId, e)) {
+                    await this.fetchRoutes(true);
+                    if (typeof this.fetchPlugins === 'function') {
+                        await this.fetchPlugins(true);
+                    }
+                }
+            } finally {
+                this.routePluginSaving = false;
+            }
+        },
+        async rollbackFromPluginDrawer() {
+            const ok = await this.rollbackRoutes();
+            if (ok) {
+                this.closeRoutePluginDrawer();
             }
         },
         /**

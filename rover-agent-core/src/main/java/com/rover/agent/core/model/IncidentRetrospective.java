@@ -19,7 +19,9 @@ public record IncidentRetrospective(String documentId, String incidentId, Resour
             throw new IllegalArgumentException("案例复盘字段无效");
         }
         failureModes = failureModes == null ? List.of() : List.copyOf(failureModes);
-        if (failureModes.size() > 50 || failureModes.stream().anyMatch(mode -> mode == null || mode.isBlank() || mode.length() > 100)) {
+        boolean invalidMode = failureModes.stream()
+                .anyMatch(mode -> mode == null || mode.isBlank() || mode.length() > 100);
+        if (failureModes.size() > 50 || invalidMode) {
             throw new IllegalArgumentException("失败经验条目无效");
         }
     }

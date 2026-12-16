@@ -8,6 +8,8 @@ public final class GatewaySystemProperties {
     private GatewaySystemProperties() {
     }
 
+    /** Netty Worker EventLoop 线程数；0 表示按 CPU 核数自动收敛（范围 2~16）。 */
+    public static final String WORKER_THREADS = "rover.gateway.workerThreads";
     public static final String BIZ_THREADS = "rover.gateway.bizThreads";
     public static final String MAX_INFLIGHT = "rover.gateway.maxInflight";
     public static final String MAX_CONNECTIONS_PER_EVENT_LOOP =
@@ -40,17 +42,46 @@ public final class GatewaySystemProperties {
     public static final String PROXY_OUTBOUND = "rover.gateway.proxy.outbound";
     /** auto / nio / epoll / kqueue。auto=有原生库就用，没有退 NIO。 */
     public static final String IO_TRANSPORT = "rover.gateway.ioTransport";
+    /** 出站 HTTPS/WSS 是否跳过证书与主机名校验（仅用于本地自签测试环境）。 */
+    public static final String TLS_OUTBOUND_INSECURE_SKIP_VERIFY = "rover.gateway.tls.outboundInsecureSkipVerify";
+    /** 出站 HTTPS/WSS 自定义受信任 CA PEM 证书路径。 */
+    public static final String TLS_OUTBOUND_TRUST_CERT_PATH = "rover.gateway.tls.outboundTrustCertPath";
 
-    /** netty 出站没有 TLS；https 上游只能走 jdk。 */
+    /** netty 与 jdk 出站均已支持 https 上游。 */
     public static boolean allowsHttpsUpstream(String outbound) {
-        return outbound != null && "jdk".equalsIgnoreCase(outbound.trim());
+        return outbound == null
+                || outbound.isBlank()
+                || "netty".equalsIgnoreCase(outbound.trim())
+                || "jdk".equalsIgnoreCase(outbound.trim());
+    }
+
+    /** 仅 netty 出站支持 HTTP/2（h2/h2c）与 gRPC（grpc/grpcs）上游多路复用透传。 */
+    public static boolean allowsHttp2Upstream(String outbound) {
+        return outbound == null
+                || outbound.isBlank()
+                || "netty".equalsIgnoreCase(outbound.trim());
+    }
+
+    /** 是否为显式 HTTP/2 或 gRPC 上游协议。 */
+    public static boolean isHttp2Scheme(String scheme) {
+        return HttpConstants.SCHEME_H2.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_H2C.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_GRPC.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_GRPCS.equalsIgnoreCase(scheme);
+    }
+
+    /** 是否需要出站 TLS 握手（https / h2 / grpcs）。 */
+    public static boolean isTlsScheme(String scheme) {
+        return HttpConstants.SCHEME_HTTPS.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_H2.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_GRPCS.equalsIgnoreCase(scheme);
     }
 
     public static boolean currentAllowsHttpsUpstream() {
         return allowsHttpsUpstream(System.getProperty(PROXY_OUTBOUND, "netty"));
     }
 
-    /** scheme 不合法或当前出站扛不住时抛 IllegalArgumentException。 */
+    /** scheme 不合法或当前出站不支持时抛 IllegalArgumentException。 */
     public static void requireUpstreamScheme(String scheme, String targetUrl, String outbound) {
         if (HttpConstants.SCHEME_HTTP.equalsIgnoreCase(scheme)) {
             return;
@@ -59,10 +90,16 @@ public final class GatewaySystemProperties {
             if (allowsHttpsUpstream(outbound)) {
                 return;
             }
-            throw new IllegalArgumentException(
-                    "netty 出站只支持 http 上游；https 请设 rover.gateway.proxy.outbound=jdk: " + targetUrl);
+            throw new IllegalArgumentException("当前出站不支持 https 上游 (" + outbound + "): " + targetUrl);
         }
-        throw new IllegalArgumentException("targetUrl 只支持 http/https: " + targetUrl);
+        if (isHttp2Scheme(scheme)) {
+            if (allowsHttp2Upstream(outbound)) {
+                return;
+            }
+            throw new IllegalArgumentException(
+                    "HTTP/2 与 gRPC 上游仅支持 netty 出站 (" + outbound + "): " + targetUrl);
+        }
+        throw new IllegalArgumentException("targetUrl 只支持 http/https/h2/h2c/grpc/grpcs: " + targetUrl);
     }
 
     public static void requireUpstreamScheme(String scheme, String targetUrl) {

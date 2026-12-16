@@ -99,5 +99,24 @@ window.RoverAdminPages.traces = {
             if (code >= 400) return 'warn';
             return 'ok';
         },
+        async copyTraceId(traceId) {
+            if (!traceId) return;
+            try {
+                if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(traceId);
+                }
+                if (typeof this.toast === 'function') this.toast('success', '已复制 traceId');
+            } catch (e) {
+                if (typeof this.toast === 'function') this.toast('error', '复制失败');
+            }
+        },
+        clearTraceFilter() {
+            this.traceFilter = { traceId: '', path: '', slow: false };
+            this.fetchTraces(true);
+        },
+        openSamplingConfig() {
+            this.configSearch = 'sampleRate';
+            if (typeof this.switchPage === 'function') this.switchPage('configs');
+        },
     },
 };

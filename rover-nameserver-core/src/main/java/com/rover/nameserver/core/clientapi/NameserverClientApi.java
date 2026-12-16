@@ -4,8 +4,9 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.rover.common.constants.HttpConstants;
 import com.rover.common.constants.NameserverConstants;
 import com.rover.common.json.JsonCodec;
-import com.rover.common.security.TokenAuth;
+import com.rover.common.model.ServiceInstance;
 import com.rover.common.protocol.RegisterRequest;
+import com.rover.common.security.TokenAuth;
 import com.rover.nameserver.core.registration.RegistrationOwner;
 import com.rover.nameserver.core.registration.RegistrationResult;
 import com.rover.nameserver.core.registration.RegistrationService;
@@ -18,9 +19,12 @@ import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.QueryStringDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.LongSupplier;
@@ -30,12 +34,13 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Author: Daylight
  * Created: 2026-08-17 00:00:00
- * Description: 面向非 Java 服务提供方的轻量 HTTP+JSON 注册 API，仅负责注册、心跳和注销
+ * Description: 面向多语言服务提供方与消费方的轻量 HTTP+JSON 注册与服务发现 API（注册/心跳/注销/发现）
  */
 @Slf4j
 public final class NameserverClientApi {
 
     public static final String PREFIX = "/v1/client";
+    public static final String INSTANCES_PATH = PREFIX + "/instances";
     public static final String REGISTER_PATH = PREFIX + "/instances/register";
     public static final String HEARTBEAT_PATH = PREFIX + "/instances/heartbeat";
     public static final String UNREGISTER_PATH = PREFIX + "/instances/unregister";
@@ -78,6 +83,9 @@ public final class NameserverClientApi {
         if (!options.isClientApiEnabled()) {
             return error(HttpResponseStatus.NOT_FOUND, "NOT_FOUND", "HTTP Client API 未启用");
         }
+        if (INSTANCES_PATH.equals(path)) {
+            return handleDiscover(request);
+        }
         if (!HttpMethod.POST.equals(request.method())) {
             FullHttpResponse response = error(
                     HttpResponseStatus.METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED", "仅支持 POST");
@@ -113,6 +121,89 @@ public final class NameserverClientApi {
             log.warn("Nameserver Client API error, path={}", path, ex);
             return error(HttpResponseStatus.INTERNAL_SERVER_ERROR, "SERVER_ERROR", "client api error");
         }
+    }
+
+    private FullHttpResponse handleDiscover(FullHttpRequest request) {
+        if (!HttpMethod.GET.equals(request.method())) {
+            FullHttpResponse response = error(
+                    HttpResponseStatus.METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED", "仅支持 GET");
+            response.headers().set(HttpHeaderNames.ALLOW, HttpMethod.GET.name());
+            return response;
+        }
+        if (!authorized(request)) {
+            return error(HttpResponseStatus.UNAUTHORIZED, "UNAUTHORIZED", "鉴权失败");
+        }
+        try {
+            QueryStringDecoder decoder = new QueryStringDecoder(request.uri());
+            String serviceName = required(
+                    firstQuery(decoder, "serviceName"), "serviceName", MAX_SERVICE_NAME_LENGTH);
+            String group = optional(firstQuery(decoder, "group"), "group", MAX_GROUP_LENGTH);
+            boolean healthyOnly = parseHealthyOnly(firstQuery(decoder, "healthyOnly"));
+            long revision = registrationService.registry().revisionOf(serviceName);
+            String epoch = safeEpoch();
+            String etag = discoverEtag(epoch, revision, group, healthyOnly);
+            if (matchesIfNoneMatch(request.headers().get(HttpHeaderNames.IF_NONE_MATCH), etag)) {
+                return notModifiedResponse(etag);
+            }
+            List<ServiceInstance> matched = registrationService.registry()
+                    .query(serviceName, group, healthyOnly);
+            List<Map<String, Object>> rows = new ArrayList<>(matched.size());
+            for (ServiceInstance instance : matched) {
+                rows.add(instanceRow(instance));
+            }
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("code", "OK");
+            payload.put("message", "OK");
+            payload.put("epoch", epoch);
+            payload.put("serviceName", serviceName);
+            payload.put("group", group == null ? "" : group);
+            payload.put("healthyOnly", healthyOnly);
+            payload.put("revision", revision);
+            payload.put("serverTimeMillis", System.currentTimeMillis());
+            payload.put("instances", rows);
+            FullHttpResponse response = jsonResponse(HttpResponseStatus.OK, payload);
+            response.headers().set(HttpHeaderNames.ETAG, etag);
+            return response;
+        } catch (IllegalArgumentException ex) {
+            return error(HttpResponseStatus.BAD_REQUEST, "INVALID_ARGUMENT", safeMessage(ex, "请求参数错误"));
+        } catch (Exception ex) {
+            log.warn("Nameserver Client discover error", ex);
+            return error(HttpResponseStatus.INTERNAL_SERVER_ERROR, "SERVER_ERROR", "client api error");
+        }
+    }
+
+    private static Map<String, Object> instanceRow(ServiceInstance instance) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("serviceName", instance.getServiceName() == null ? "" : instance.getServiceName());
+        row.put("instanceId", instance.getInstanceId() == null ? "" : instance.getInstanceId());
+        row.put("host", instance.getHost() == null ? "" : instance.getHost());
+        row.put("port", instance.getPort());
+        row.put("weight", instance.getWeight());
+        row.put("group", instance.getGroup() == null ? "" : instance.getGroup());
+        row.put("zone", instance.getZone() == null ? "" : instance.getZone());
+        row.put("healthy", instance.isHealthy());
+        row.put("ephemeral", instance.isEphemeral());
+        row.put("metadata", instance.getMetadata() == null ? Map.of() : instance.getMetadata());
+        return row;
+    }
+
+    private static String firstQuery(QueryStringDecoder decoder, String key) {
+        List<String> values = decoder.parameters().get(key);
+        return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
+    private static boolean parseHealthyOnly(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return true;
+        }
+        String normalized = raw.trim();
+        if ("true".equalsIgnoreCase(normalized)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(normalized)) {
+            return false;
+        }
+        throw new IllegalArgumentException("healthyOnly 必须为 true 或 false");
     }
 
     private FullHttpResponse register(ClientRegisterRequest body) {
@@ -193,13 +284,48 @@ public final class NameserverClientApi {
         payload.put("serverTimeMillis", System.currentTimeMillis());
         payload.put("heartbeatIntervalMs", NameserverConstants.DEFAULT_CLIENT_REPORT_INTERVAL_MILLIS);
         payload.put("expireMillis", expireMillisSupplier.getAsLong());
+        return jsonResponse(status, payload);
+    }
 
+    private static FullHttpResponse jsonResponse(HttpResponseStatus status, Map<String, Object> payload) {
         byte[] bytes = JsonCodec.toJson(payload).getBytes(StandardCharsets.UTF_8);
         FullHttpResponse response = new DefaultFullHttpResponse(
                 HttpVersion.HTTP_1_1, status, Unpooled.wrappedBuffer(bytes));
         response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_JSON_UTF8);
         response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, bytes.length);
+        applySecurityHeaders(response);
         return response;
+    }
+
+    private static FullHttpResponse notModifiedResponse(String etag) {
+        FullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, HttpResponseStatus.NOT_MODIFIED, Unpooled.EMPTY_BUFFER);
+        response.headers().set(HttpHeaderNames.ETAG, etag);
+        response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0);
+        applySecurityHeaders(response);
+        return response;
+    }
+
+    private static void applySecurityHeaders(FullHttpResponse response) {
+        response.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-store");
+        response.headers().set("X-Content-Type-Options", "nosniff");
+    }
+
+    private static String discoverEtag(String epoch, long revision, String group, boolean healthyOnly) {
+        return "\"" + epoch + ":" + revision + ":" + (group == null ? "" : group) + ":" + healthyOnly + "\"";
+    }
+
+    private static boolean matchesIfNoneMatch(String header, String etag) {
+        if (header == null || header.isBlank()) {
+            return false;
+        }
+        for (String part : header.split(",")) {
+            String candidate = part.trim();
+            if ("*".equals(candidate) || etag.equals(candidate) || ("W/" + etag).equals(candidate)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean authorized(FullHttpRequest request) {

@@ -4,7 +4,6 @@ import com.rover.common.constants.RoverComponent;
 import com.rover.common.jvm.JvmMetricsCollector;
 import com.rover.common.json.JsonCodec;
 import com.rover.gateway.core.metrics.MetricsRegistry.RouteMetrics;
-import com.rover.gateway.core.metrics.MetricsRegistry.TimeRing;
 import com.rover.gateway.core.metrics.MetricsRegistry.UpstreamMetrics;
 import com.rover.gateway.core.route.RouteTarget;
 
@@ -57,7 +56,7 @@ final class MetricsExporter {
 
         Map<String, Object> total = new LinkedHashMap<>();
         long totalCount = r.totalRequests.sum();
-        TimeRing.WindowView view = r.globalRing.view(nowSecond, window);
+        MetricsTimeRing.WindowView view = r.globalRing.view(nowSecond, window);
         total.put("requests", totalCount);
         total.put("windowRequests", view.requestCount);
         // 过期量为派生值，保证 windowRequests + expiredRequests == requests 恒成立
@@ -67,7 +66,7 @@ final class MetricsExporter {
         total.put("qps5s", qpsOver(nowSecond, 5));
         total.put("qps60s", qpsOver(nowSecond, 60));
         total.put("avgMillis", view.requestCount == 0 ? 0 : round2(view.sumMillis / (double) view.requestCount));
-        TimeRing.WindowView lastSecond = r.globalRing.view(nowSecond - 1, 1);
+        MetricsTimeRing.WindowView lastSecond = r.globalRing.view(nowSecond - 1, 1);
         total.put("instantAvgMillis", lastSecond.requestCount == 0
                 ? 0 : round2(lastSecond.sumMillis / (double) lastSecond.requestCount));
         total.put("p95Millis", MetricsRegistry.percentile(view.samples, 0.95));
@@ -118,8 +117,8 @@ final class MetricsExporter {
     String liveJson(int rangeSeconds) {
         long nowSecond = System.currentTimeMillis() / 1000;
         int range = MetricsRegistry.clampRange(rangeSeconds);
-        TimeRing.WindowView window = r.globalRing.view(nowSecond, range);
-        TimeRing.WindowView lastSecond = r.globalRing.view(nowSecond - 1, 1);
+        MetricsTimeRing.WindowView window = r.globalRing.view(nowSecond, range);
+        MetricsTimeRing.WindowView lastSecond = r.globalRing.view(nowSecond - 1, 1);
 
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("component", RoverComponent.GATEWAY.id());
@@ -250,11 +249,11 @@ final class MetricsExporter {
 
     /** 近 N 秒的平均 QPS，分母固定为窗口长度，空闲就是 0。 */
     private double qpsOver(long nowSecond, int seconds) {
-        TimeRing.WindowView view = r.globalRing.view(nowSecond, seconds);
+        MetricsTimeRing.WindowView view = r.globalRing.view(nowSecond, seconds);
         return round2(view.requestCount / (double) Math.max(1, seconds));
     }
 
-    private static Map<String, Object> statusMap(TimeRing.WindowView view) {
+    private static Map<String, Object> statusMap(MetricsTimeRing.WindowView view) {
         Map<String, Object> status = new LinkedHashMap<>();
         status.put("2xx", view.status2xx);
         status.put("3xx", view.status3xx);
@@ -319,7 +318,7 @@ final class MetricsExporter {
         checks.add(check("status_sum_equals_total", statusOk,
                 "2xx+3xx+4xx+5xx=" + (s2 + s3 + s4 + s5) + ", total=" + total));
 
-        TimeRing.WindowView view = r.globalRing.view(nowSecond, window);
+        MetricsTimeRing.WindowView view = r.globalRing.view(nowSecond, window);
         long expired = Math.max(0, total - view.requestCount);
         boolean windowOk = view.requestCount + expired == total && view.requestCount <= total;
         allOk &= windowOk;
@@ -402,7 +401,7 @@ final class MetricsExporter {
     String prometheusText() {
         long nowSecond = System.currentTimeMillis() / 1000;
         int window = effectiveWindowSeconds();
-        TimeRing.WindowView view = r.globalRing.view(nowSecond, window);
+        MetricsTimeRing.WindowView view = r.globalRing.view(nowSecond, window);
 
         StringBuilder sb = new StringBuilder(2048);
 
@@ -486,8 +485,10 @@ final class MetricsExporter {
         sb.append("# TYPE rover_gateway_request_duration_ms gauge\n");
         sb.append("rover_gateway_request_duration_ms{stat=\"avg\"} ")
                 .append(view.requestCount == 0 ? 0 : round2(view.sumMillis / (double) view.requestCount)).append('\n');
-        sb.append("rover_gateway_request_duration_ms{stat=\"p95\"} ").append(MetricsRegistry.percentile(view.samples, 0.95)).append('\n');
-        sb.append("rover_gateway_request_duration_ms{stat=\"p99\"} ").append(MetricsRegistry.percentile(view.samples, 0.99)).append('\n');
+        sb.append("rover_gateway_request_duration_ms{stat=\"p95\"} ")
+                .append(MetricsRegistry.percentile(view.samples, 0.95)).append('\n');
+        sb.append("rover_gateway_request_duration_ms{stat=\"p99\"} ")
+                .append(MetricsRegistry.percentile(view.samples, 0.99)).append('\n');
         sb.append("rover_gateway_request_duration_ms{stat=\"max\"} ").append(view.maxMillis).append('\n');
 
         // 路由维度
@@ -495,7 +496,7 @@ final class MetricsExporter {
         entries.sort(Comparator.comparingLong(e -> -e.getValue().windowRequestCount(nowSecond, window)));
         for (Map.Entry<String, RouteMetrics> entry : entries) {
             String route = prometheusLabel(entry.getKey());
-            TimeRing.WindowView routeView = entry.getValue().ring.view(nowSecond, window);
+            MetricsTimeRing.WindowView routeView = entry.getValue().ring.view(nowSecond, window);
             sb.append("rover_gateway_route_requests_total{route=\"").append(route).append("\"} ")
                     .append(entry.getValue().total.sum()).append('\n');
             sb.append("rover_gateway_route_window_requests{route=\"").append(route).append("\"} ")
@@ -506,7 +507,9 @@ final class MetricsExporter {
                     .append(routeView.requestCount == 0
                             ? 0 : round2(routeView.errorCount / (double) routeView.requestCount)).append('\n');
             sb.append("rover_gateway_route_duration_ms{route=\"").append(route).append("\",stat=\"avg\"} ")
-                    .append(routeView.requestCount == 0 ? 0 : round2(routeView.sumMillis / (double) routeView.requestCount)).append('\n');
+                    .append(routeView.requestCount == 0
+                            ? 0 : round2(routeView.sumMillis / (double) routeView.requestCount))
+                    .append('\n');
             sb.append("rover_gateway_route_duration_ms{route=\"").append(route).append("\",stat=\"p95\"} ")
                     .append(MetricsRegistry.percentile(routeView.samples, 0.95)).append('\n');
         }

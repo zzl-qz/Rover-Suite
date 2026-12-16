@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.rover.common.config.RuntimeConfigOverlayStore;
 import com.rover.common.constants.ManageApiPaths;
+import com.rover.common.db.RoverDataSource;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
@@ -70,9 +71,7 @@ class GatewayConfigActionStoreTest {
         Path routePath = directory.resolve("crash-routes.json");
         var config = configs(directory.resolve("crash-config.json"));
         var store = new GatewayConfigActionStore(routePath, config);
-        Path db = routePath.resolveSibling(routePath.getFileName() + ".config-actions");
-        String url = "jdbc:h2:file:" + db.toAbsolutePath().toString().replace('\\', '/') + ";DB_CLOSE_ON_EXIT=FALSE;LOCK_TIMEOUT=5000";
-        try (var c = DriverManager.getConnection(url, "sa", ""); var p = c.prepareStatement(
+        try (var c = RoverDataSource.openDirectConnection(store.databaseConfig()); var p = c.prepareStatement(
                 "INSERT INTO gateway_config_action(operation_id,request_hash,config_key,expected_value,desired_value,actor,status,created_at,updated_at) VALUES(?,?,?,?,?,?, 'PREPARED',?,?)")) {
             p.setString(1, "crash-1"); p.setString(2, requestHash(GatewayConfigActionStore.TRACE_SAMPLE_RATE, "1", "0", "operator")); p.setString(3, GatewayConfigActionStore.TRACE_SAMPLE_RATE);
             p.setString(4, "1"); p.setString(5, "0"); p.setString(6, "operator"); p.setLong(7, 1); p.setLong(8, 1); p.executeUpdate();
@@ -97,9 +96,7 @@ class GatewayConfigActionStoreTest {
         Path routePath = directory.resolve("ambiguous-routes.json");
         var config = configs(directory.resolve("ambiguous-config.json"));
         var store = new GatewayConfigActionStore(routePath, config);
-        Path db = routePath.resolveSibling(routePath.getFileName() + ".config-actions");
-        String url = "jdbc:h2:file:" + db.toAbsolutePath().toString().replace('\\', '/') + ";DB_CLOSE_ON_EXIT=FALSE;LOCK_TIMEOUT=5000";
-        try (var c = DriverManager.getConnection(url, "sa", ""); var p = c.prepareStatement(
+        try (var c = RoverDataSource.openDirectConnection(store.databaseConfig()); var p = c.prepareStatement(
                 "INSERT INTO gateway_config_action(operation_id,request_hash,config_key,expected_value,desired_value,actor,status,created_at,updated_at) VALUES(?,?,?,?,?,?, 'PREPARED',?,?)")) {
             p.setString(1, "ambiguous-1");
             p.setString(2, requestHash(GatewayConfigActionStore.TRACE_SAMPLE_RATE, "1", "0", "operator"));

@@ -5,6 +5,9 @@ const assert = require('node:assert/strict');
 const sandbox = { window: {}, console };
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync('rover-admin/src/main/resources/static/vendor/vue.global.prod.js', 'utf8'), sandbox);
+for (const part of ['helpers.js', 'stream.js', 'sessions.js', 'timeline.js', 'approvals.js', 'operations.js']) {
+    vm.runInContext(fs.readFileSync('rover-admin/src/main/resources/static/js/pages/workbench/' + part, 'utf8'), sandbox);
+}
 vm.runInContext(fs.readFileSync('rover-admin/src/main/resources/static/js/pages/workbench.js', 'utf8'), sandbox);
 const methods = sandbox.window.RoverAdminPages.workbench.methods;
 const candidate = { id: 'H7', statement: '<script>untrusted</script>', status: 'UNKNOWN', detail: '仅为关联',

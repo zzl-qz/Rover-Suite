@@ -47,7 +47,10 @@ window.RoverAdminPages.events = {
             try {
                 const rows = await RoverAdminApi.api('/api/events');
                 const nextKeys = new Set();
-                this.events = (rows || []).map(e => {
+                const sorted = [...(rows || [])].sort(
+                    (a, b) => (Number(b && b.timestampMillis) || 0) - (Number(a && a.timestampMillis) || 0)
+                );
+                this.events = sorted.map(e => {
                     const key = this.eventKey(e);
                     nextKeys.add(key);
                     e._fresh = this.knownEventKeys.size > 0 && !this.knownEventKeys.has(key);
@@ -64,6 +67,10 @@ window.RoverAdminPages.events = {
             }
         },
         resetEventPage() {
+            this.eventPage = 1;
+        },
+        clearEventFilter() {
+            this.eventFilter = { type: '', service: '' };
             this.eventPage = 1;
         },
         eventKey(e) {

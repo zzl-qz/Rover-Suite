@@ -149,21 +149,24 @@ class ChangeTimelineServiceTest {
     @Test void storageFailureRollsBackReleaseAuditAndObservationBaselineTogether() throws Exception {
         String path = directory.resolve("atomic").toString();
         try (AgentStore store = AgentStore.file(path);
-             var connection = java.sql.DriverManager.getConnection("jdbc:h2:file:" + path + ";DB_CLOSE_DELAY=0;AUTO_SERVER=TRUE;WRITE_DELAY=0", "sa", "");
+             var connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                     com.rover.common.db.DatabaseConfig.sqlite(path));
              var statement = connection.createStatement()) {
             var timeline = service(store);
-            statement.execute("ALTER TABLE agent_audit ADD CONSTRAINT reject_release CHECK(event_kind <> 'RELEASE_INGESTED')");
+            statement.execute("CREATE TRIGGER reject_release BEFORE INSERT ON agent_audit "
+                    + "WHEN NEW.event_kind = 'RELEASE_INGESTED' BEGIN SELECT RAISE(ABORT, 'reject_release'); END");
             var request = release("retry", "orders", NOW, "build");
             assertThrows(IllegalStateException.class, () -> timeline.ingestRelease("connector:ci", request));
             try (var rows = statement.executeQuery("SELECT COUNT(*) FROM agent_change_event")) { assertTrue(rows.next()); assertEquals(0, rows.getInt(1)); }
-            statement.execute("ALTER TABLE agent_audit DROP CONSTRAINT reject_release");
+            statement.execute("DROP TRIGGER reject_release");
             assertFalse(timeline.ingestRelease("connector:ci", request).duplicate());
             timeline.observe("rover.routes", Map.of("r", route("/orders", "orders", "uid", 10)));
             clock.at += 1000;
-            statement.execute("ALTER TABLE agent_change_event ADD CONSTRAINT reject_change CHECK(event_kind <> 'ROUTE_CHANGED')");
+            statement.execute("CREATE TRIGGER reject_change BEFORE INSERT ON agent_change_event "
+                    + "WHEN NEW.event_kind = 'ROUTE_CHANGED' BEGIN SELECT RAISE(ABORT, 'reject_change'); END");
             assertThrows(IllegalStateException.class, () -> timeline.observe("rover.routes", Map.of("r", route("/orders", "orders", "uid", 50))));
             assertEquals(NOW, store.durable().timeline().baseline(control.resourceNamespace(), "rover.routes").observedAt());
-            statement.execute("ALTER TABLE agent_change_event DROP CONSTRAINT reject_change");
+            statement.execute("DROP TRIGGER reject_change");
             timeline.observe("rover.routes", Map.of("r", route("/orders", "orders", "uid", 50)));
             assertEquals(1, timeline.query(query(ResourceTarget.route("/orders"), NOW, clock.at, 100)).events().stream().filter(e -> e.kind().equals("ROUTE_CHANGED")).count());
         }

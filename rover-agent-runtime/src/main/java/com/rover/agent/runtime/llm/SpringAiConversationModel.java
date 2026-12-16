@@ -45,8 +45,9 @@ public final class SpringAiConversationModel implements ConversationModel {
         long startedAt = System.nanoTime();
         ModelCallOutcome outcome = ModelCallOutcome.OK;
         try {
-            AgentBudgetAdvisor.client(gateway.select(ChatModelGateway.Purpose.CONVERSATION,0,true), tools.budget(), gateway::reasoningDelta,
-                            SCENE,ModelContracts.CONVERSATION).prompt()
+            ModelClient selected = gateway.select(ChatModelGateway.Purpose.CONVERSATION, 0, true);
+            AgentBudgetAdvisor.client(selected, tools.budget(), gateway::reasoningDelta,
+                            SCENE, ModelContracts.CONVERSATION).prompt()
                     .system(systemPrompt)
                     .user(userMessage)
                     .tools(tools)

@@ -1,30 +1,38 @@
 package com.rover.admin.security;
 
 import com.rover.admin.web.AdminApiPaths;
+import com.rover.common.json.JsonCodec;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
+import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
-import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
-import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
-import org.springframework.security.web.csrf.CsrfFilter;
 import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
+import org.springframework.security.web.csrf.CsrfFilter;
+import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
+import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
- * 控制台必须先登录。账号在 H2 的 {@code admin_user} 表里，由 {@link AdminUserStore} 提供。
+ * 控制台必须先登录。账号在持久化记录库的 {@code admin_user} 表里，由 {@link AdminUserStore} 提供。
  *
- * 页面没登录就跳到登录页，接口没登录回 401。CSRF 仍然开着，避免别的网页借浏览器改路由。
+ * 页面没登录就跳到登录页，接口没登录回 401；同时启用 CSRF、安全响应头与登录防爆破限流。
  */
 @Configuration(proxyBeanMethods = false)
 @EnableWebSecurity
@@ -35,6 +43,10 @@ public class AdminSecurityConfiguration {
     private static final String LOGIN_PAGE = "/login.html";
     private static final String LOGIN_PROCESSING_URL = "/login";
     private static final String LOGOUT_URL = "/api/logout";
+    private static final String CSP_POLICY =
+            "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+                    + "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+                    + "frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
     /** 登录页、登录提交、登录态查询和静态资源不要求已登录。 */
     private static final String[] PUBLIC_PATHS = {
@@ -48,10 +60,26 @@ public class AdminSecurityConfiguration {
     }
 
     @Bean
-    public SecurityFilterChain adminSecurityFilterChain(HttpSecurity http, AgentSecurityService agentSecurity) throws Exception {
+    public LoginRateLimiter loginRateLimiter() {
+        return new LoginRateLimiter();
+    }
+
+    @Bean
+    public SecurityFilterChain adminSecurityFilterChain(
+            HttpSecurity http,
+            AgentSecurityService agentSecurity,
+            LoginRateLimiter loginRateLimiter) throws Exception {
         http.addFilterBefore(new AgentSecurityFilters.Machine(agentSecurity), CsrfFilter.class);
+        http.addFilterBefore(loginRateLimitFilter(loginRateLimiter), UsernamePasswordAuthenticationFilter.class);
         http.addFilterAfter(new AgentSecurityFilters.Permissions(agentSecurity), AnonymousAuthenticationFilter.class);
         http.addFilterAfter(new AgentSecurityFilters.ReleasePayload(), AgentSecurityFilters.Permissions.class);
+
+        http.headers(headers -> headers
+                .frameOptions(frame -> frame.deny())
+                .contentTypeOptions(Customizer.withDefaults())
+                .referrerPolicy(ref -> ref.policy(ReferrerPolicyHeaderWriter.ReferrerPolicy.NO_REFERRER))
+                .contentSecurityPolicy(csp -> csp.policyDirectives(CSP_POLICY)));
+
         http.csrf(csrf -> csrf
                 .ignoringRequestMatchers(request -> (AgentSecurityFilters.INGEST.equals(AgentSecurityFilters.path(request))
                         || AgentSecurityFilters.RELEASE_INGEST.equals(AgentSecurityFilters.path(request)))
@@ -61,8 +89,8 @@ public class AdminSecurityConfiguration {
 
         http.authorizeHttpRequests(auth -> auth
                 .requestMatchers(PUBLIC_PATHS).permitAll()
-                // Production exposes Actuator only on a separately bound loopback management listener.
-                .requestMatchers("/actuator/**").permitAll()
+                // 仅探活端点与默认关闭的 prometheus 路由不拦登录，其它 Actuator 端点（含 info）必须登录
+                .requestMatchers("/actuator/health", "/actuator/health/**", "/actuator/prometheus").permitAll()
                 .anyRequest().authenticated());
 
         http.formLogin(form -> form
@@ -71,11 +99,16 @@ public class AdminSecurityConfiguration {
                 .usernameParameter("username")
                 .passwordParameter("password")
                 .successHandler((request, response, authentication) -> {
+                    loginRateLimiter.recordSuccess(
+                            LoginRateLimiter.keyOf(request.getRemoteAddr(), authentication.getName()));
                     log.info("控制台登录成功：用户={}", authentication.getName());
                     response.sendRedirect(safeRedirect(request.getParameter("redirect")));
                 })
-                .failureHandler((request, response, exception) ->
-                        response.sendRedirect(LOGIN_PAGE + "?error=1"))
+                .failureHandler((request, response, exception) -> {
+                    boolean locked = loginRateLimiter.recordFailure(
+                            LoginRateLimiter.keyOf(request.getRemoteAddr(), request.getParameter("username")));
+                    response.sendRedirect(LOGIN_PAGE + (locked ? "?locked=1" : "?error=1"));
+                })
                 .permitAll());
 
         http.logout(logout -> logout
@@ -85,15 +118,28 @@ public class AdminSecurityConfiguration {
                 .deleteCookies("ROVERADMIN_SESSION", "XSRF-TOKEN"));
 
         http.sessionManagement(session -> session.sessionFixation(fixation -> fixation.changeSessionId()));
-        // 登录失败限流：按来源计数并临时锁定，挡住无限速在线爆破。
-        // 必须排在用户名口令认证之前，锁定期内连口令校验都不做。
-        http.addFilterBefore(
-                new LoginAttemptGuardFilter(
-                        PathPatternRequestMatcher.pathPattern(HttpMethod.POST, LOGIN_PROCESSING_URL)),
-                UsernamePasswordAuthenticationFilter.class);
         http.exceptionHandling(handling -> handling.authenticationEntryPoint(apiAwareEntryPoint()));
         log.info("控制台登录已启用，未登录不能进入页面和接口");
         return http.build();
+    }
+
+    private static OncePerRequestFilter loginRateLimitFilter(LoginRateLimiter rateLimiter) {
+        return new OncePerRequestFilter() {
+            @Override
+            protected void doFilterInternal(
+                    HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+                    throws ServletException, IOException {
+                if ("POST".equalsIgnoreCase(request.getMethod())
+                        && LOGIN_PROCESSING_URL.equals(request.getServletPath())) {
+                    String key = LoginRateLimiter.keyOf(request.getRemoteAddr(), request.getParameter("username"));
+                    if (rateLimiter.isLocked(key)) {
+                        response.sendRedirect(LOGIN_PAGE + "?locked=1");
+                        return;
+                    }
+                }
+                filterChain.doFilter(request, response);
+            }
+        };
     }
 
     /** 接口回 401，页面跳到登录页。 */
@@ -133,7 +179,7 @@ public class AdminSecurityConfiguration {
     private static void writeJson(HttpServletResponse response, int status, String message) throws IOException {
         response.setStatus(status);
         response.setContentType("application/json;charset=UTF-8");
-        response.getWriter().write("{\"code\":" + status + ",\"message\":\"" + message + "\"}");
+        response.getWriter().write(JsonCodec.toJson(Map.of("code", status, "message", message)));
         response.getWriter().flush();
     }
 }

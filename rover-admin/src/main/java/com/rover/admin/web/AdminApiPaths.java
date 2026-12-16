@@ -22,6 +22,12 @@ public final class AdminApiPaths {
     public static final String ROUTE_OPERATION = "/routes/operations/{operationId}";
     public static final String ROUTE_INSTANCE_ISOLATIONS = "/routes/instances/isolations";
     public static final String AGENT_ROUTE_INSTANCE_ISOLATIONS = "/agent/routes/instances/isolations";
+    /** 已注册路由插件目录与挂载摘要。 */
+    public static final String PLUGINS = "/plugins";
+    /** 单条路由插件编排热更新入口。 */
+    public static final String ROUTES_PLUGINS = "/routes/plugins";
+    /** 可复用命名插件组合模板（pluginConfigs）管理入口。 */
+    public static final String PLUGIN_CONFIGS = "/plugin-configs";
     public static final String INSTANCES = "/instances";
     public static final String NAMESERVER_METRICS = "/nameserver/metrics";
     public static final String EVENTS = "/events";
@@ -32,6 +38,8 @@ public final class AdminApiPaths {
 
     /** 当前登录态与 CSRF 令牌下发。 */
     public static final String AUTH_STATUS = "/auth/status";
+    /** 当前登录账号自助修改口令。 */
+    public static final String AUTH_PASSWORD = "/auth/password";
     /** 登出。 */
     public static final String LOGOUT = "/logout";
 

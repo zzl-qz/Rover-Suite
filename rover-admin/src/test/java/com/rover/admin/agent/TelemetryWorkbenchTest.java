@@ -29,7 +29,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-/** 工作台 → 真实会话/权限/任务/H2 → 三类回环 HTTP 源 → 可读证据；模型选择使用确定性脚本。 */
+/** 工作台 → 真实会话/权限/任务/SQLite → 三类回环 HTTP 源 → 可读证据；模型选择使用确定性脚本。 */
 @SpringBootTest(properties = {"rover.admin.log-store-path=./target/test-data/TelemetryWorkbenchTest/rover", "rover.admin.gateway-control-target-id=telemetry-fixture"})
 @AutoConfigureMockMvc
 @DirtiesContext

@@ -53,9 +53,11 @@ class DurableFoundationTest {
         String path = root.resolve("atomic/agent").toString();
         try (var store = new JdbcAgentStore(path)) {
             store.sessions().save(session());
-            try (var connection = DriverManager.getConnection("jdbc:h2:file:" + path + ";AUTO_SERVER=TRUE", "sa", "");
+            try (var connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                    com.rover.common.db.DatabaseConfig.sqlite(path));
                  var statement = connection.createStatement()) {
-                statement.execute("ALTER TABLE agent_audit ADD CONSTRAINT fail_audit CHECK(event_kind='impossible')");
+                statement.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON agent_audit "
+                        + "WHEN NEW.event_kind <> 'impossible' BEGIN SELECT RAISE(ABORT, 'fail_audit'); END");
                 assertThrows(IllegalStateException.class, () -> store.actions().save(action()));
                 assertTrue(store.actions().find("a1").isEmpty(), "审计失败时不能单独提交业务状态");
             }
@@ -107,16 +109,14 @@ class DurableFoundationTest {
     }
 
     @Test void onlineBackupRestoresConsistentSessionsIdentityAuditAndEventCursor() throws Exception {
-        Path backup = root.resolve("backup.zip");
+        Path backup = root.resolve("backup.db");
         try (var source = new JdbcAgentStore(root.resolve("source/agent").toString())) {
             source.sessions().save(session()); source.actions().save(action());
             source.tasks().saveEvent(task(TaskStatus.COMPLETED), new TaskEvent(1, "t1", TaskEventType.TASK_COMPLETED, 1, Map.of()));
             source.backup(backup);
             assertThrows(IllegalArgumentException.class, () -> source.backup(backup));
         }
-        Path destination = root.resolve("restored");
-        org.h2.tools.Restore.execute(backup.toString(), destination.toString(), "agent");
-        try (var restored = new JdbcAgentStore(destination.resolve("agent").toString())) {
+        try (var restored = new JdbcAgentStore(backup.toString())) {
             assertEquals(session(), restored.sessions().find("s1").orElseThrow());
             assertEquals(action().resourceRef(), restored.actions().find("a1").orElseThrow().resourceRef());
             assertEquals(1, restored.audit("namespace", 0, 10).size());
@@ -187,7 +187,8 @@ class DurableFoundationTest {
             store.saveNote(new com.rover.agent.core.journal.ResourceNote("prod:uid-2", "timeout",
                     "old cause", "metrics", "", "s1", "t1", 1L));
         }
-        try (var connection = DriverManager.getConnection("jdbc:h2:file:" + path + ";AUTO_SERVER=TRUE", "sa", "");
+        try (var connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                com.rover.common.db.DatabaseConfig.sqlite(path));
              var statement = connection.createStatement()) {
             statement.execute("ALTER TABLE resource_note DROP COLUMN review_status");
             statement.execute("ALTER TABLE resource_note DROP COLUMN correction");
@@ -201,9 +202,11 @@ class DurableFoundationTest {
             assertEquals(26, upgraded.schemaVersion());
             assertEquals(com.rover.agent.core.journal.ResourceNote.ReviewStatus.AUTOMATIC, note.reviewStatus());
             assertEquals(1, note.version());
-            try (var connection = DriverManager.getConnection("jdbc:h2:file:" + path + ";AUTO_SERVER=TRUE", "sa", "");
+            try (var connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                    com.rover.common.db.DatabaseConfig.sqlite(path));
                  var statement = connection.createStatement()) {
-                statement.execute("ALTER TABLE agent_audit ADD CONSTRAINT reject_note_correction CHECK(event_kind<>'RESOURCE_NOTE_CORRECTED')");
+                statement.execute("CREATE TRIGGER reject_note_correction BEFORE INSERT ON agent_audit "
+                        + "WHEN NEW.event_kind = 'RESOURCE_NOTE_CORRECTED' BEGIN SELECT RAISE(ABORT, 'reject'); END");
                 assertThrows(IllegalStateException.class, () -> upgraded.reviewNote("prod:uid-2", "prod", 1L,
                         "reviewer", com.rover.agent.core.journal.ResourceNote.ReviewStatus.CORRECTED, "correction", 2L));
             }
@@ -220,7 +223,8 @@ class DurableFoundationTest {
             store.saveNote(new com.rover.agent.core.journal.ResourceNote("prod:uid-legacy", "timeout",
                     "legacy confirmed cause", "metrics", "", "s1", "t1", 1L));
         }
-        try (var connection = DriverManager.getConnection("jdbc:h2:file:" + path + ";AUTO_SERVER=TRUE", "sa", "");
+        try (var connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                com.rover.common.db.DatabaseConfig.sqlite(path));
              var statement = connection.createStatement()) {
             statement.execute("ALTER TABLE resource_note DROP COLUMN review_status");
             statement.execute("ALTER TABLE resource_note DROP COLUMN correction");
@@ -230,14 +234,12 @@ class DurableFoundationTest {
             statement.executeUpdate("DELETE FROM agent_schema_migrations WHERE version>=22");
         }
 
-        Path backup = root.resolve("legacy-upgraded.zip");
+        Path backup = root.resolve("legacy-upgraded.db");
         try (var upgraded = new JdbcAgentStore(path)) {
             assertEquals(26, upgraded.schemaVersion());
             upgraded.backup(backup);
         }
-        Path destination = root.resolve("legacy-restored");
-        org.h2.tools.Restore.execute(backup.toString(), destination.toString(), "agent");
-        try (var restored = new JdbcAgentStore(destination.resolve("agent").toString())) {
+        try (var restored = new JdbcAgentStore(backup.toString())) {
             var note = restored.findNote("prod:uid-legacy").orElseThrow();
             assertEquals(26, restored.schemaVersion());
             assertEquals("legacy confirmed cause", note.rootCause());
@@ -248,7 +250,7 @@ class DurableFoundationTest {
 
     @Test void restoredApprovalIsAuditOnlyAndDoesNotQueueThePendingAction() throws Exception {
         String path = root.resolve("approved-backup/agent").toString();
-        Path backup = root.resolve("approved.zip");
+        Path backup = root.resolve("approved.db");
         var approval = new ActionApproval("a1", ActionApproval.Stage.APPLY,
                 ActionApproval.LEGACY_PLAN_VERSION, ActionApproval.LEGACY_PLAN_HASH,
                 "legacy-policy", "reviewer", 1_000L);
@@ -259,9 +261,7 @@ class DurableFoundationTest {
             source.backup(backup);
         }
 
-        Path destination = root.resolve("approved-restored");
-        org.h2.tools.Restore.execute(backup.toString(), destination.toString(), "agent");
-        try (var restored = new JdbcAgentStore(destination.resolve("agent").toString())) {
+        try (var restored = new JdbcAgentStore(backup.toString())) {
             assertEquals(ActionStatus.PENDING_APPROVAL, restored.actions().find("a1").orElseThrow().status());
             assertEquals(List.of(approval), restored.actions().approvals("a1", ActionApproval.Stage.APPLY,
                     ActionApproval.LEGACY_PLAN_VERSION, ActionApproval.LEGACY_PLAN_HASH, "legacy-policy"));
@@ -272,7 +272,7 @@ class DurableFoundationTest {
 
     @Test void backupRestorePreservesUnknownExternalOperationForReconciliation() throws Exception {
         String path = root.resolve("unknown-backup/agent").toString();
-        Path backup = root.resolve("unknown-action.zip");
+        Path backup = root.resolve("unknown-action.db");
         long now = System.currentTimeMillis();
         var intent = new ConfigActionIntent(ConfigActionIntent.ALLOWED_KEY, "0.0", "1",
                 session().scope(), "gateway-a", "namespace");
@@ -286,9 +286,7 @@ class DurableFoundationTest {
             source.backup(backup);
         }
 
-        Path destination = root.resolve("unknown-restored");
-        org.h2.tools.Restore.execute(backup.toString(), destination.toString(), "agent");
-        try (var restored = new JdbcAgentStore(destination.resolve("agent").toString())) {
+        try (var restored = new JdbcAgentStore(backup.toString())) {
             var actionAfterRestore = restored.gatewayConfigActions().find("cfg-unknown").orElseThrow();
             assertEquals(ConfigActionStatus.UNKNOWN, actionAfterRestore.status());
             assertEquals("operation-original-123", actionAfterRestore.operationId());

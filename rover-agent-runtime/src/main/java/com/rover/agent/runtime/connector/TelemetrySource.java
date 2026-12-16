@@ -29,8 +29,14 @@ public record TelemetrySource(String id, Kind kind, URI endpoint, Set<String> al
             }
         }
         boolean matches(ResourceTarget resource) {
-            return resource != null && resource.type() == targetType && (target.equals(resource.value())
-                    || targetType == TargetType.ROUTE && resource.value().startsWith(target.endsWith("/") ? target : target + "/"));
+            if (resource == null || resource.type() != targetType) {
+                return false;
+            }
+            if (target.equals(resource.value())) {
+                return true;
+            }
+            String prefix = target.endsWith("/") ? target : target + "/";
+            return targetType == TargetType.ROUTE && resource.value().startsWith(prefix);
         }
     }
 
@@ -51,19 +57,26 @@ public record TelemetrySource(String id, Kind kind, URI endpoint, Set<String> al
         }
         allowedAddresses.forEach(SafeTelemetryHttp::literalAddress);
         // 元数据、链路本地、组播和未指定地址无论是否列入白名单都不可达。
-        var permittedAddresses = allowedAddresses;
-        allowedAddresses.forEach(address -> SafeTelemetryHttp.validateAddress(SafeTelemetryHttp.literalAddress(address), permittedAddresses));
+        Set<String> permittedAddresses = allowedAddresses;
+        allowedAddresses.forEach(address ->
+                SafeTelemetryHttp.validateAddress(SafeTelemetryHttp.literalAddress(address), permittedAddresses));
         tenantId = tenantId == null ? "" : tenantId;
         bearerToken = bearerToken == null ? "" : bearerToken;
         if (!tenantId.isEmpty() && !tenantId.matches("[a-zA-Z0-9_.-]{1,128}") || bearerToken.contains("\r")
                 || bearerToken.contains("\n") || bearerToken.length() > 4096) {
             throw new IllegalArgumentException("遥测凭证或单租户标识格式无效");
         }
-        Map<String, String> defaults = Map.of("organization", "organization_id", "team", "team_id",
-                "environment", "environment", "namespace", "namespace", "service", kind == Kind.TEMPO ? "service.name" : "service_name");
+        Map<String, String> defaults = Map.of(
+                "organization", "organization_id",
+                "team", "team_id",
+                "environment", "environment",
+                "namespace", "namespace",
+                "service", kind == Kind.TEMPO ? "service.name" : "service_name");
         labels = labels == null || labels.isEmpty() ? defaults : Map.copyOf(labels);
-        if (!labels.keySet().equals(defaults.keySet()) || labels.values().stream().distinct().count() != 5
-                || labels.values().stream().anyMatch(v -> !v.matches(kind == Kind.TEMPO ? "[a-zA-Z_][a-zA-Z0-9_.]*" : "[a-zA-Z_][a-zA-Z0-9_]*"))) {
+        String labelPattern = kind == Kind.TEMPO ? "[a-zA-Z_][a-zA-Z0-9_.]*" : "[a-zA-Z_][a-zA-Z0-9_]*";
+        if (!labels.keySet().equals(defaults.keySet())
+                || labels.values().stream().distinct().count() != 5
+                || labels.values().stream().anyMatch(value -> !value.matches(labelPattern))) {
             throw new IllegalArgumentException("遥测范围标签须完整且不可重名");
         }
         metrics = metrics == null ? List.of() : List.copyOf(metrics);
@@ -72,7 +85,11 @@ public record TelemetrySource(String id, Kind kind, URI endpoint, Set<String> al
             throw new IllegalArgumentException("Prometheus 必须配置 1～8 个明确允许的指标名");
         }
         bindings = bindings == null ? List.of() : List.copyOf(bindings);
-        if (bindings.isEmpty() || bindings.size() > 256 || bindings.stream().map(b -> b.targetType() + ":" + b.target()).distinct().count() != bindings.size()) {
+        long uniqueBindings = bindings.stream()
+                .map(binding -> binding.targetType() + ":" + binding.target())
+                .distinct()
+                .count();
+        if (bindings.isEmpty() || bindings.size() > 256 || uniqueBindings != bindings.size()) {
             throw new IllegalArgumentException("遥测源必须配置无冲突的资源映射");
         }
     }

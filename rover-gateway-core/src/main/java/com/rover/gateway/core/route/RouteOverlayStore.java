@@ -1,6 +1,7 @@
 package com.rover.gateway.core.route;
 
 import com.rover.common.config.ConfigFiles;
+import com.rover.common.db.DatabaseConfig;
 import com.rover.common.json.JsonCodec;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -53,15 +54,25 @@ public class RouteOverlayStore {
      * @param path overlay 文件路径
      */
     public RouteOverlayStore(Path path) {
-        this(path, java.time.Clock.systemUTC());
+        this(path, null, java.time.Clock.systemUTC());
     }
 
     public RouteOverlayStore(Path path, java.time.Clock clock) {
-        this.path = path;
-        this.operations = new RouteOperationStore(path, clock);
+        this(path, null, clock);
     }
 
-    public RouteOperationStore operations() { return operations; }
+    public RouteOverlayStore(Path path, DatabaseConfig storageConfig) {
+        this(path, storageConfig, java.time.Clock.systemUTC());
+    }
+
+    public RouteOverlayStore(Path path, DatabaseConfig storageConfig, java.time.Clock clock) {
+        this.path = path;
+        this.operations = new RouteOperationStore(path, storageConfig, clock);
+    }
+
+    public RouteOperationStore operations() {
+        return operations;
+    }
 
     /** @return overlay 文件路径 */
     public Path getPath() {
@@ -199,6 +210,24 @@ public class RouteOverlayStore {
         if (route.getStreamIdleTimeoutSeconds() != null) {
             row.put(RouteField.STREAM_IDLE_TIMEOUT_SECONDS.jsonName(), route.getStreamIdleTimeoutSeconds());
         }
+        if (route.getPluginConfigId() != null && !route.getPluginConfigId().isBlank()) {
+            row.put(RouteField.PLUGIN_CONFIG_ID.jsonName(), route.getPluginConfigId());
+        }
+        if (route.getPlugins() != null && !route.getPlugins().isEmpty()) {
+            row.put(RouteField.PLUGINS.jsonName(), copyPluginsForRow(route.getPlugins()));
+        }
+        if (route.getHosts() != null && !route.getHosts().isEmpty()) {
+            row.put(RouteField.HOSTS.jsonName(), new ArrayList<>(route.getHosts()));
+        }
+        if (route.getMethods() != null && !route.getMethods().isEmpty()) {
+            row.put(RouteField.METHODS.jsonName(), new ArrayList<>(route.getMethods()));
+        }
+        if (route.getPriority() != null) {
+            row.put(RouteField.PRIORITY.jsonName(), route.getPriority());
+        }
+        if (route.getConditions() != null && !route.getConditions().isEmpty()) {
+            row.put(RouteField.CONDITIONS.jsonName(), conditionRows(route.getConditions()));
+        }
         return row;
     }
 
@@ -231,6 +260,12 @@ public class RouteOverlayStore {
             route.setStripPrefix(blankToNull(text(row.get(RouteField.STRIP_PREFIX.jsonName()))));
             route.setRequestTimeoutMillis(optionalInt(row, RouteField.REQUEST_TIMEOUT_MILLIS));
             route.setStreamIdleTimeoutSeconds(optionalInt(row, RouteField.STREAM_IDLE_TIMEOUT_SECONDS));
+            route.setPluginConfigId(blankToNull(text(row.get(RouteField.PLUGIN_CONFIG_ID.jsonName()))));
+            route.setPlugins(toPlugins(row.get(RouteField.PLUGINS.jsonName())));
+            route.setHosts(toStringList(row.get(RouteField.HOSTS.jsonName()), RouteField.HOSTS, true));
+            route.setMethods(toStringList(row.get(RouteField.METHODS.jsonName()), RouteField.METHODS, true));
+            route.setPriority(optionalInt(row, RouteField.PRIORITY));
+            route.setConditions(toConditions(row.get(RouteField.CONDITIONS.jsonName())));
             routes.add(route);
         }
         return routes;
@@ -355,5 +390,137 @@ public class RouteOverlayStore {
             }
         }
         return urls;
+    }
+
+    private static Map<String, Map<String, Object>> copyPluginsForRow(Map<String, Map<String, Object>> plugins) {
+        Map<String, Map<String, Object>> result = new LinkedHashMap<>(plugins.size());
+        for (Map.Entry<String, Map<String, Object>> entry : plugins.entrySet()) {
+            String key = text(entry.getKey());
+            if (key.isEmpty()) {
+                continue;
+            }
+            result.put(key, copyPluginConfigMap(entry.getValue()));
+        }
+        return result;
+    }
+
+    private static Map<String, Map<String, Object>> toPlugins(Object raw) {
+        Map<String, Map<String, Object>> result = new LinkedHashMap<>();
+        if (raw == null) {
+            return result;
+        }
+        if (!(raw instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException(RouteField.PLUGINS.jsonName() + " 必须是对象（以插件名为键）");
+        }
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            String pluginName = text(entry.getKey());
+            if (pluginName.isEmpty()) {
+                throw new IllegalArgumentException(RouteField.PLUGINS.jsonName() + " 的插件名不能为空");
+            }
+            Object value = entry.getValue();
+            if (value == null) {
+                result.put(pluginName, new LinkedHashMap<>());
+            } else if (value instanceof Map<?, ?> configMap) {
+                result.put(pluginName, copyPluginConfigMap(configMap));
+            } else {
+                throw new IllegalArgumentException("插件 '" + pluginName + "' 的配置必须是对象");
+            }
+        }
+        return result;
+    }
+
+    private static Map<String, Object> copyPluginConfigMap(Map<?, ?> source) {
+        Map<String, Object> copy = new LinkedHashMap<>();
+        if (source == null || source.isEmpty()) {
+            return copy;
+        }
+        for (Map.Entry<?, ?> entry : source.entrySet()) {
+            copy.put(String.valueOf(entry.getKey()), deepCopyPluginValue(entry.getValue()));
+        }
+        return copy;
+    }
+
+    private static List<Map<String, Object>> conditionRows(List<RouteCondition> conditions) {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (RouteCondition cond : conditions) {
+            if (cond == null) {
+                continue;
+            }
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put(RouteField.CONDITION_SOURCE.jsonName(), nullToEmpty(cond.source()));
+            row.put(RouteField.CONDITION_NAME.jsonName(), nullToEmpty(cond.name()));
+            row.put(RouteField.CONDITION_OPERATOR.jsonName(), nullToEmpty(cond.operator()));
+            if (cond.value() != null) {
+                row.put(RouteField.CONDITION_VALUE.jsonName(), cond.value());
+            }
+            if (cond.values() != null && !cond.values().isEmpty()) {
+                row.put(RouteField.CONDITION_VALUES.jsonName(), new ArrayList<>(cond.values()));
+            }
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private static List<String> toStringList(Object raw, RouteField field, boolean trim) {
+        List<String> result = new ArrayList<>();
+        if (raw == null) {
+            return result;
+        }
+        if (!(raw instanceof List<?> list)) {
+            throw new IllegalArgumentException(field.jsonName() + " 必须是字符串数组");
+        }
+        for (Object item : list) {
+            if (item == null) {
+                result.add(null);
+            } else {
+                String str = String.valueOf(item);
+                result.add(trim ? str.trim() : str);
+            }
+        }
+        return result;
+    }
+
+    private static List<RouteCondition> toConditions(Object raw) {
+        List<RouteCondition> result = new ArrayList<>();
+        if (raw == null) {
+            return result;
+        }
+        if (!(raw instanceof List<?> list)) {
+            throw new IllegalArgumentException(RouteField.CONDITIONS.jsonName() + " 必须是条件对象数组");
+        }
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> map)) {
+                throw new IllegalArgumentException(RouteField.CONDITIONS.jsonName() + " 的每个元素必须是对象");
+            }
+            Object rawValue = map.get(RouteField.CONDITION_VALUE.jsonName());
+            String value = rawValue == null ? null : String.valueOf(rawValue);
+            List<String> values = toStringList(
+                    map.get(RouteField.CONDITION_VALUES.jsonName()), RouteField.CONDITION_VALUES, false);
+            result.add(new RouteCondition(
+                    blankToNull(text(map.get(RouteField.CONDITION_SOURCE.jsonName()))),
+                    blankToNull(text(map.get(RouteField.CONDITION_NAME.jsonName()))),
+                    blankToNull(text(map.get(RouteField.CONDITION_OPERATOR.jsonName()))),
+                    value,
+                    values));
+        }
+        return result;
+    }
+
+    private static Object deepCopyPluginValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> copy = new LinkedHashMap<>(map.size());
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                copy.put(String.valueOf(entry.getKey()), deepCopyPluginValue(entry.getValue()));
+            }
+            return copy;
+        }
+        if (value instanceof List<?> list) {
+            List<Object> copy = new ArrayList<>(list.size());
+            for (Object item : list) {
+                copy.add(deepCopyPluginValue(item));
+            }
+            return copy;
+        }
+        return value;
     }
 }

@@ -11,16 +11,23 @@
 <body class="login-body">
 <main class="login-shell">
     <section class="login-brand">
-        <div class="brand-mark">R</div>
+        <div class="brand-mark brand-mark-lg" aria-hidden="true">
+            <svg viewBox="0 0 28 28" fill="none">
+                <path d="M6 14h7l7-5.5M13 14l7 5.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+                <circle cx="6" cy="14" r="2.2" fill="currentColor"/>
+                <circle cx="20" cy="8.5" r="2.2" fill="currentColor"/>
+                <circle cx="20" cy="19.5" r="2.2" fill="currentColor"/>
+            </svg>
+        </div>
         <div>
-            <div class="login-brand-name">Rover</div>
-            <div class="login-brand-sub">Admin Console</div>
+            <div class="login-brand-name">Rover Suite</div>
+            <div class="login-brand-sub">Gateway · Nameserver · Ops Agent</div>
         </div>
     </section>
 
     <section class="login-panel">
         <h1 class="login-title">登录控制台</h1>
-        <p class="login-hint">多人共用一个账号。默认用户名和口令都是 admin。</p>
+        <p class="login-hint">输入管理员凭据进入流量治理与可观测控制台。</p>
 
         <div class="banner danger" id="errorBanner" hidden>
             <strong>用户名或口令不正确</strong>
@@ -30,16 +37,17 @@
             <div class="field">
                 <label for="username">用户名</label>
                 <input id="username" name="username" type="text" autocomplete="username"
-                       autocapitalize="off" spellcheck="false" required autofocus>
+                       autocapitalize="off" spellcheck="false" placeholder="admin" required autofocus>
             </div>
             <div class="field">
                 <label for="password">口令</label>
-                <input id="password" name="password" type="password" autocomplete="current-password" required>
+                <input id="password" name="password" type="password" autocomplete="current-password"
+                       placeholder="请输入登录口令" required>
             </div>
-            <button class="btn primary login-submit" id="submitBtn" type="submit">登录</button>
+            <button class="btn primary login-submit" id="submitBtn" type="submit">进入控制台</button>
         </form>
 
-        <p class="login-foot">账号保存在本机记录库的 admin_user 表里，首次启动会写入默认账号。</p>
+        <p class="login-foot">首次建库默认写入 <code>admin</code> 初始账号，可在受控环境通过 <code>ROVER_ADMIN_BOOTSTRAP_PASSWORD</code> 指定初始口令。</p>
     </section>
 </main>
 <script src="/js/login.js"></script>

@@ -98,8 +98,11 @@ public final class ModelExplainer {
                     .doOnNext(response -> {
                         collect(response, answer, tokens);
                         Generation generation = response == null ? null : response.getResult();
-                        if (generation != null && generation.getMetadata() != null
-                                && "length".equalsIgnoreCase(generation.getMetadata().getFinishReason())) { incomplete[0] = true; }
+                        if (generation != null
+                                && generation.getMetadata() != null
+                                && "length".equalsIgnoreCase(generation.getMetadata().getFinishReason())) {
+                            incomplete[0] = true;
+                        }
                     })
                     .blockLast();
             if (answer.isEmpty()) {
@@ -118,17 +121,28 @@ public final class ModelExplainer {
             }
             List<String> ids = new java.util.ArrayList<>();
             for (var id : selected.get().path("factIds")) {
-                if (!id.isTextual()) { outcome = ModelCallOutcome.REJECTED; throw new IllegalArgumentException("无效事实编号"); }
+                if (!id.isTextual()) {
+                    outcome = ModelCallOutcome.REJECTED;
+                    throw new IllegalArgumentException("无效事实编号");
+                }
                 ids.add(id.asText());
             }
             String rendered;
-            try { rendered = report.render(ids); }
-            catch (IllegalArgumentException invalid) { outcome = ModelCallOutcome.REJECTED; throw invalid; }
+            try {
+                rendered = report.render(ids);
+            } catch (IllegalArgumentException invalid) {
+                outcome = ModelCallOutcome.REJECTED;
+                throw invalid;
+            }
             onDelta.accept(rendered);
-            if (AgentRunBudget.current()!=null) { AgentRunBudget.current().validation(SCENE,true); }
+            if (AgentRunBudget.current() != null) {
+                AgentRunBudget.current().validation(SCENE, true);
+            }
             return new Explanation(rendered, List.of("结构化证据目录"), List.of());
         } catch (RuntimeException ex) {
-            if (AgentRunBudget.current()!=null && outcome==ModelCallOutcome.REJECTED) { AgentRunBudget.current().validation(SCENE,false); }
+            if (AgentRunBudget.current() != null && outcome == ModelCallOutcome.REJECTED) {
+                AgentRunBudget.current().validation(SCENE, false);
+            }
             if (outcome == ModelCallOutcome.OK) {
                 outcome = QuickModelCall.classify(ex);
             }

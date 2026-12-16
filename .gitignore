@@ -14,7 +14,8 @@ dependency-reduced-pom.xml
 # 注意：只锚定仓库根与各模块根下的运行时 config/（如 config/、rover-admin/config/），
 # 不能写无锚定的 config/ —— 那会连 src 里的 Java 源码包 com/rover/admin/config/ 一起忽略，
 # 新增的配置类会静默不进版本库（IDEA 里文件名变橄榄黄）。
-/config/
+/config/*
+!/config/checkstyle/
 /*/config/
 
 # ===== 日志文件 =====
@@ -25,10 +26,12 @@ logs/
 *.out.log
 nohup.out
 
-# ===== H2 落盘记录库（本地数据，绝不入库）=====
-# 默认路径 ./rover-logs/rover（由 rover.admin.log-store-path 配置），会生成 rover.mv.db / rover.trace.db
-# 这些是本机运行数据，含历史日志/证据，不应进入版本库
+# ===== 本地嵌入式记录库（SQLite / H2 本地数据，绝不入库）=====
+# 默认路径 ./rover-logs/rover，会生成 rover.db（SQLite WAL）或 rover.mv.db（H2）
 rover-logs/
+*.db
+*.db-wal
+*.db-shm
 *.mv.db
 *.admin-agent.lock
 *.trace.db
@@ -119,6 +122,7 @@ rover-gateway-test/plugin-demo/demo-config/plugins/*.jar
 
 # Eval / 测试产物（含 H2 库、录制日志与脱敏快照，不入库）
 artifacts/
+eval-*.txt
 __pycache__/
 *.pyc
 

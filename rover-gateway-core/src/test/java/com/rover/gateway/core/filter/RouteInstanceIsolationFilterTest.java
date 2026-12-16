@@ -30,11 +30,11 @@ class RouteInstanceIsolationFilterTest {
         store.isolate(new RouteInstanceIsolationStore.Key("uid-a", 4, "orders-api", "orders", "blue",
                         "orders-1", "10.0.0.1", 8080), RouteInstanceIsolationStore.Source.MANUAL,
                 "oncall", "failed health check", "one healthy peer remains", 1, 20_000, 0, "iso-1", 10_000);
-        RouteAndProxyFilter filter = new RouteAndProxyFilter(null, null, null, null, null, null, null, null, store);
+        UpstreamSelector selector = new UpstreamSelector(null, null, null, null, store);
 
-        assertEquals(List.of(healthy), filter.applyIsolation(route, route.getTargets().get(0), List.of(isolated, healthy)));
+        assertEquals(List.of(healthy), selector.applyIsolation(route, route.getTargets().get(0), List.of(isolated, healthy)));
         route.setGeneration(5);
-        assertEquals(List.of(isolated, healthy), filter.applyIsolation(route, route.getTargets().get(0), List.of(isolated, healthy)),
+        assertEquals(List.of(isolated, healthy), selector.applyIsolation(route, route.getTargets().get(0), List.of(isolated, healthy)),
                 "新代次不继承旧路由的隔离");
     }
 
@@ -48,9 +48,9 @@ class RouteInstanceIsolationFilterTest {
         store.isolate(new RouteInstanceIsolationStore.Key("uid-a", 4, "orders-api", "orders", "blue",
                         "orders-1", "10.0.0.1", 8080), RouteInstanceIsolationStore.Source.MANUAL,
                 "oncall", "old endpoint failed", "checked capacity", 1, 20_000, 0, "old-instance", 10_000);
-        RouteAndProxyFilter filter = new RouteAndProxyFilter(null, null, null, null, null, null, null, null, store);
+        UpstreamSelector selector = new UpstreamSelector(null, null, null, null, store);
 
-        assertEquals(List.of(moved), filter.applyIsolation(route, route.getTargets().get(0), List.of(moved)));
+        assertEquals(List.of(moved), selector.applyIsolation(route, route.getTargets().get(0), List.of(moved)));
     }
 
     @Test
@@ -62,9 +62,9 @@ class RouteInstanceIsolationFilterTest {
         RouteInstanceIsolationStore store = new RouteInstanceIsolationStore(tempDir.resolve("unreadable.json"));
         Field readable = RouteInstanceIsolationStore.class.getDeclaredField("readable");
         readable.setAccessible(true); readable.setBoolean(store, false);
-        RouteAndProxyFilter filter = new RouteAndProxyFilter(null, null, null, null, null, null, null, null, store);
+        UpstreamSelector selector = new UpstreamSelector(null, null, null, null, store);
 
-        assertTrue(filter.applyIsolation(route, route.getTargets().get(0), List.of(healthy)).isEmpty(),
+        assertTrue(selector.applyIsolation(route, route.getTargets().get(0), List.of(healthy)).isEmpty(),
                 "无法确认持久隔离状态时不得将发现实例放回流量");
     }
 

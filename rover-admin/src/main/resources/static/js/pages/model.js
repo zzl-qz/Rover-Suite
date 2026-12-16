@@ -224,5 +224,17 @@ window.RoverAdminPages.model = {
             const millis = Date.parse(appliedAt);
             return Number.isNaN(millis) ? appliedAt : this.fmtTime(millis);
         },
+        async copyModelConfigFile() {
+            const path = this.modelConfig && this.modelConfig.configFile;
+            if (!path) return;
+            try {
+                if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(path);
+                }
+                if (typeof this.toast === 'function') this.toast('success', '已复制配置文件路径');
+            } catch (e) {
+                if (typeof this.toast === 'function') this.toast('error', '复制失败');
+            }
+        },
     },
 };

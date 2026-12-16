@@ -108,9 +108,9 @@ class GatewayRuntimeChangeTest {
     @Test
     void overlayWriteFailureKeepsOldRoutesInMemory() throws IOException {
         // 用无效文件占住路由事务 DB 路径；旁边的实例隔离 DB 仍可正常启动。
-        Path blocked = tempDir.resolve("blocked.json.state.mv.db");
-        Files.writeString(blocked, "not a directory");
         RouteOverlayStore brokenStore = new RouteOverlayStore(tempDir.resolve("blocked.json"));
+        Path blocked = brokenStore.operations().databaseFile();
+        Files.writeString(blocked, "not a directory");
 
         GatewayRuntime runtime = runtime(brokenStore, List.of(versionedRoute("r1", "/api/a", 100)));
         assertEquals(0, runtime.getRevision(), "初始版本应为 0");
@@ -203,9 +203,10 @@ class GatewayRuntimeChangeTest {
     @Test
     void failedStorageWithoutDurableReceiptRemainsUnknownAndCanBeRetriedAfterRecovery() throws IOException {
         // 用无效文件占住路由事务 DB 路径；隔离库仍可工作，便于单独测试路由存储故障。
-        Path blocked = tempDir.resolve("blocked-retry.json.state.mv.db");
+        RouteOverlayStore brokenStore = new RouteOverlayStore(tempDir.resolve("blocked-retry.json"));
+        Path blocked = brokenStore.operations().databaseFile();
         Files.writeString(blocked, "not a directory");
-        GatewayRuntime runtime = runtime(new RouteOverlayStore(tempDir.resolve("blocked-retry.json")),
+        GatewayRuntime runtime = runtime(brokenStore,
                 List.of(versionedRoute("r1", "/api/a", 100)));
 
         assertThrows(IllegalStateException.class,
@@ -225,6 +226,27 @@ class GatewayRuntimeChangeTest {
                 "重试成功后路由应真的生效");
         assertEquals(GatewayRuntime.OperationStatus.APPLIED, runtime.operationOf("op-retry").status(),
                 "重试成功后记录应翻成 APPLIED，不再停留在 FAILED");
+    }
+
+    @Test
+    void unsortedApplyRoutesAllowsSubsequentWriteAndRollback() {
+        GatewayRuntime runtime = runtime(
+                new RouteOverlayStore(tempDir.resolve("unsorted-apply.json")),
+                List.of(versionedRoute("short-route", "/api/a", 100)));
+
+        // 追加前缀更长的路由到列表末尾（与 RouteMatcher 内部降序顺序相反）
+        RouteChangeResult applied = runtime.applyRoutes(0, "op-append-longer", List.of(
+                versionedRoute("short-route", "/api/a", 100),
+                versionedRoute("longer-route", "/api/longer-prefix", 100)));
+        assertEquals("APPLIED", applied.status());
+        assertEquals(1, applied.revision());
+
+        // 后续紧接回滚与再次修改必须通过持久化一致性校验，不能报“持久路由与运行态不一致”
+        RouteChangeResult rolled = runtime.rollback(1, "op-rb-0", 0);
+        assertEquals("APPLIED", rolled.status());
+        assertEquals(2, rolled.revision());
+        assertEquals(1, runtime.getRouteMatcher().listRoutes().size());
+        assertEquals("short-route", runtime.getRouteMatcher().listRoutes().get(0).getId());
     }
 
     /** 构造一个绑定指定 overlay 路径的 GatewayRuntime（NAMESERVER，无真实发现客户端）。 */

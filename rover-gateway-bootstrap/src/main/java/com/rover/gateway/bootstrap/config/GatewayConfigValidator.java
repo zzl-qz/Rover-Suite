@@ -1,34 +1,49 @@
 package com.rover.gateway.bootstrap.config;
 
+import com.rover.common.spi.plugin.RoutePluginConstants;
+import com.rover.common.util.Checks;
 import com.rover.common.util.HostPort;
 import com.rover.gateway.bootstrap.config.GatewayConfig.FilterProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.GatewayProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NameserverProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NacosProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.CircuitBreakerProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.HealthCheckProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.OtlpProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RateLimitProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.RouteConditionProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteTargetProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.TlsProperties;
 import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
+import com.rover.gateway.core.route.RouteCondition;
+import com.rover.gateway.core.route.RoutePathPattern;
+import com.rover.gateway.core.route.RouteValidator;
 
+import java.math.BigInteger;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Gateway YAML 校验：端口、超时、过滤/限流、发现地址、路由前缀与上游。
+ * Gateway YAML 校验：端口、超时、过滤/限流、插件组合、发现地址、路由前缀与上游。
  * GatewayConfig 仍暴露 validate()，逻辑集中在这里。
  */
 final class GatewayConfigValidator {
 
     private static final String NAMESERVER_ADDRESS_CONFIG = "discovery.nameserver.address";
+    private static final int MAX_WORKER_THREADS = 256;
+    private static final BigInteger MIN_INT_VALUE = BigInteger.valueOf(Integer.MIN_VALUE);
+    private static final BigInteger MAX_INT_VALUE = BigInteger.valueOf(Integer.MAX_VALUE);
 
     private GatewayConfigValidator() {
     }
@@ -41,6 +56,7 @@ final class GatewayConfigValidator {
         validateNotNegative("proxy.requestTimeoutMillis", gateway.getProxy().getRequestTimeoutMillis());
         validateNotNegative("proxy.maxConnectionsPerEventLoop", gateway.getProxy().getMaxConnectionsPerEventLoop());
         validateNotNegative("proxy.maxPendingAcquires", gateway.getProxy().getMaxPendingAcquires());
+        validateWorkerThreads(gateway.getServer().getWorkerThreads());
         validateNotNegative("server.maxInflight", gateway.getServer().getMaxInflight());
         validateNotNegative("server.idleTimeoutSeconds", gateway.getServer().getIdleTimeoutSeconds());
         validateNotNegative("server.maxWebSocketConnections", gateway.getServer().getMaxWebSocketConnections());
@@ -68,6 +84,11 @@ final class GatewayConfigValidator {
         validateRateLimit(gateway.getRateLimit());
         validateCircuitBreaker(gateway.getCircuitBreaker());
         validateObservability(config);
+        validateTls(config, gateway.getTls());
+        validateHealthCheck(gateway.getHealthCheck());
+        validateOtlp(gateway.getOtlp());
+        validateStorage(config);
+        Set<String> validPluginConfigIds = validatePluginConfigs(gateway.getPluginConfigs());
 
         DiscoveryType discoveryType = config.getDiscoveryType();
         if (discoveryType == DiscoveryType.NAMESERVER) {
@@ -83,13 +104,33 @@ final class GatewayConfigValidator {
 
         Set<String> businessPrefixes = new HashSet<>();
         for (RouteProperties route : routes) {
-            validateRoute(config, route, businessPrefixes, discoveryType);
+            validateRoute(config, route, businessPrefixes, validPluginConfigIds, discoveryType);
         }
     }
 
     private static void validatePort(int port) {
         if (port <= 0 || port > 65535) {
             throw new IllegalStateException("Gateway 端口配置非法：" + port);
+        }
+    }
+
+    private static void validateWorkerThreads(int workerThreads) {
+        Checks.isTrue(workerThreads >= 0 && workerThreads <= MAX_WORKER_THREADS,
+                () -> new IllegalStateException(
+                        "Gateway 配置 server.workerThreads 必须在 0~" + MAX_WORKER_THREADS
+                                + " 之间：" + workerThreads));
+    }
+
+    private static void validateStorage(GatewayConfig config) {
+        GatewayConfig.StorageProperties storage = config.gatewayProperties().getStorage();
+        if (storage == null) {
+            return;
+        }
+        validateNotNegative("storage.maxPoolSize", storage.getMaxPoolSize());
+        try {
+            config.toStorageConfig();
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalStateException("storage 配置非法：" + ex.getMessage(), ex);
         }
     }
 
@@ -187,6 +228,67 @@ final class GatewayConfigValidator {
         }
     }
 
+    private static void validateTls(GatewayConfig config, TlsProperties tls) {
+        if (tls == null || !tls.isEnabled()) {
+            return;
+        }
+        GatewayConfigMapper.toTlsSettings(config).validateForInbound();
+    }
+
+    private static void validateHealthCheck(HealthCheckProperties hc) {
+        if (hc == null) {
+            return;
+        }
+        GatewayConfigMapper.parseHealthCheckType(hc.getType());
+        Checks.isTrue(hc.getIntervalMillis() >= 0L,
+                () -> new IllegalArgumentException("healthCheck.intervalMillis 不能为负数：" + hc.getIntervalMillis()));
+        Checks.isTrue(hc.getTimeoutMillis() >= 0,
+                () -> new IllegalArgumentException("healthCheck.timeoutMillis 不能为负数：" + hc.getTimeoutMillis()));
+        Checks.isTrue(hc.getUnhealthyThreshold() >= 0,
+                () -> new IllegalArgumentException(
+                        "healthCheck.unhealthyThreshold 不能为负数：" + hc.getUnhealthyThreshold()));
+        Checks.isTrue(hc.getHealthyThreshold() >= 0,
+                () -> new IllegalArgumentException(
+                        "healthCheck.healthyThreshold 不能为负数：" + hc.getHealthyThreshold()));
+        if (hc.getExpectedStatuses() != null) {
+            for (Integer status : hc.getExpectedStatuses()) {
+                Checks.isTrue(status != null && status >= 100 && status <= 599,
+                        () -> new IllegalArgumentException("healthCheck.expectedStatuses 必须位于 100~599：" + status));
+            }
+        }
+    }
+
+    private static void validateOtlp(OtlpProperties otlp) {
+        if (otlp == null) {
+            return;
+        }
+        Checks.isTrue(otlp.getBatchSize() >= 0,
+                () -> new IllegalArgumentException("otlp.batchSize 不能为负数：" + otlp.getBatchSize()));
+        Checks.isTrue(otlp.getFlushIntervalMillis() >= 0L,
+                () -> new IllegalArgumentException(
+                        "otlp.flushIntervalMillis 不能为负数：" + otlp.getFlushIntervalMillis()));
+        Checks.isTrue(otlp.getQueueCapacity() >= 0,
+                () -> new IllegalArgumentException("otlp.queueCapacity 不能为负数：" + otlp.getQueueCapacity()));
+        Checks.isTrue(otlp.getTimeoutMillis() >= 0L,
+                () -> new IllegalArgumentException("otlp.timeoutMillis 不能为负数：" + otlp.getTimeoutMillis()));
+        if (!otlp.isEnabled()) {
+            return;
+        }
+        String endpoint = otlp.getEndpoint();
+        if (endpoint == null || endpoint.isBlank()) {
+            return;
+        }
+        try {
+            URI uri = new URI(endpoint.strip());
+            String scheme = uri.getScheme();
+            boolean validScheme = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+            Checks.isTrue(validScheme && uri.getHost() != null && !uri.getHost().isBlank(),
+                    () -> new IllegalArgumentException("otlp.endpoint 必须为合法 http/https URL：" + endpoint));
+        } catch (URISyntaxException ex) {
+            throw new IllegalArgumentException("otlp.endpoint 格式非法：" + endpoint, ex);
+        }
+    }
+
     private static void validateNameserverAddress(NameserverProperties nameserver) {
         if (nameserver == null || nameserver.getAddress() == null || nameserver.getAddress().isBlank()) {
             throw new IllegalStateException("discovery.type=nameserver 时必须配置 discovery.nameserver.address");
@@ -207,15 +309,26 @@ final class GatewayConfigValidator {
             GatewayConfig config,
             RouteProperties route,
             Set<String> businessPrefixes,
+            Set<String> validPluginConfigIds,
             DiscoveryType discoveryType) {
         if (route.getBusinessPrefix() == null || route.getBusinessPrefix().isBlank()) {
             throw new IllegalStateException("Gateway 路由 businessPrefix 不能为空，routeId=" + route.getId());
         }
-        if (!route.getBusinessPrefix().startsWith("/")) {
+        String rawPath = RoutePathPattern.stripExactMarker(route.getBusinessPrefix());
+        if (rawPath == null || !rawPath.startsWith("/")) {
             throw new IllegalStateException("Gateway 路由 businessPrefix 必须以 / 开头："
                     + route.getBusinessPrefix());
         }
-        if (!businessPrefixes.add(route.getBusinessPrefix())) {
+        RoutePathPattern.parse(route.getBusinessPrefix());
+        String label = routeLabel(route);
+        RouteValidator.validateHosts(route.getHosts(), label);
+        RouteValidator.validateMethods(route.getMethods(), label);
+        List<RouteCondition> mappedConditions = mapRawConditionsForValidation(route.getConditions(), label);
+        RouteValidator.validateConditions(mappedConditions, label);
+
+        String signature = RouteValidator.routeSignature(
+                route.getBusinessPrefix(), route.getHosts(), route.getMethods(), mappedConditions);
+        if (!businessPrefixes.add(signature)) {
             throw new IllegalStateException("Gateway 路由 businessPrefix 重复："
                     + route.getBusinessPrefix());
         }
@@ -252,6 +365,111 @@ final class GatewayConfigValidator {
         }
 
         validateStripPrefix(config.resolveStripPrefix(route), route.getBusinessPrefix());
+        validateRoutePlugins(route, validPluginConfigIds);
+    }
+
+    private static Set<String> validatePluginConfigs(Map<?, ?> pluginConfigs) {
+        Set<String> validIds = new HashSet<>();
+        if (pluginConfigs == null || pluginConfigs.isEmpty()) {
+            return validIds;
+        }
+        for (Map.Entry<?, ?> entry : pluginConfigs.entrySet()) {
+            Object rawBundleId = entry.getKey();
+            Checks.isTrue(
+                    rawBundleId instanceof String,
+                    () -> new IllegalArgumentException("pluginConfigs 组合 ID 必须为非空字符串"));
+            String bundleId = Checks.isNotBlank(
+                    (String) rawBundleId,
+                    () -> new IllegalArgumentException("pluginConfigs 组合 ID 不能为空"));
+            Checks.isTrue(
+                    validIds.add(bundleId),
+                    () -> new IllegalArgumentException("pluginConfigs 存在重复的组合 ID：" + bundleId));
+            Object rawBundle = entry.getValue();
+            Checks.isTrue(
+                    rawBundle instanceof Map<?, ?>,
+                    () -> new IllegalArgumentException(
+                            "pluginConfigs['" + bundleId + "'] 必须为插件映射对象，不能为 null"));
+            validatePluginMap("pluginConfigs['" + bundleId + "']", (Map<?, ?>) rawBundle);
+        }
+        return validIds;
+    }
+
+    private static void validateRoutePlugins(RouteProperties route, Set<String> validPluginConfigIds) {
+        String label = routeLabel(route);
+        String rawPluginConfigId = route.getPluginConfigId();
+        if (rawPluginConfigId != null && !rawPluginConfigId.isBlank()) {
+            String configId = rawPluginConfigId.trim();
+            Checks.isTrue(
+                    validPluginConfigIds.contains(configId),
+                    () -> new IllegalArgumentException(
+                            "Gateway 路由引用了未定义的 pluginConfigId：'" + configId
+                                    + "'，请先在 rover.gateway.pluginConfigs 中定义，route=" + label));
+        }
+        validatePluginMap("routes[" + label + "].plugins", route.getPlugins());
+    }
+
+    private static void validatePluginMap(String ownerLabel, Map<?, ?> plugins) {
+        if (plugins == null || plugins.isEmpty()) {
+            return;
+        }
+        Set<String> pluginNames = new HashSet<>();
+        for (Map.Entry<?, ?> entry : plugins.entrySet()) {
+            Object rawName = entry.getKey();
+            Checks.isTrue(
+                    rawName instanceof String,
+                    () -> new IllegalArgumentException(ownerLabel + " 插件名称必须为非空字符串"));
+            String pluginName = Checks.isNotBlank(
+                    (String) rawName,
+                    () -> new IllegalArgumentException(ownerLabel + " 存在空白插件名称"));
+            Checks.isTrue(
+                    pluginNames.add(pluginName),
+                    () -> new IllegalArgumentException(ownerLabel + " 存在重复插件名称：" + pluginName));
+            Object rawConfig = entry.getValue();
+            Checks.isTrue(
+                    rawConfig instanceof Map<?, ?>,
+                    () -> new IllegalArgumentException(
+                            ownerLabel + "." + pluginName + " 插件配置必须为 Map 对象，不能为 null（无参数请写 {}）"));
+            validatePluginMeta(ownerLabel + "." + pluginName, (Map<?, ?>) rawConfig);
+        }
+    }
+
+    private static void validatePluginMeta(String pluginLabel, Map<?, ?> configMap) {
+        if (configMap.containsKey(RoutePluginConstants.META_PRIORITY)) {
+            Object rawPriority = configMap.get(RoutePluginConstants.META_PRIORITY);
+            Checks.isTrue(
+                    isValidInteger(rawPriority),
+                    () -> new IllegalArgumentException(
+                            pluginLabel + "." + RoutePluginConstants.META_PRIORITY
+                                    + " 必须为整数：" + rawPriority));
+        }
+        if (configMap.containsKey(RoutePluginConstants.META_DISABLED)) {
+            Object rawDisabled = configMap.get(RoutePluginConstants.META_DISABLED);
+            Checks.isTrue(
+                    rawDisabled instanceof Boolean,
+                    () -> new IllegalArgumentException(
+                            pluginLabel + "." + RoutePluginConstants.META_DISABLED
+                                    + " 必须为布尔值(true/false)：" + rawDisabled));
+        }
+    }
+
+    private static boolean isValidInteger(Object value) {
+        if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
+            return true;
+        }
+        if (value instanceof Long longValue) {
+            return longValue >= Integer.MIN_VALUE && longValue <= Integer.MAX_VALUE;
+        }
+        if (value instanceof BigInteger bigValue) {
+            return bigValue.compareTo(MIN_INT_VALUE) >= 0 && bigValue.compareTo(MAX_INT_VALUE) <= 0;
+        }
+        return false;
+    }
+
+    private static String routeLabel(RouteProperties route) {
+        if (route.getId() != null && !route.getId().isBlank()) {
+            return route.getId().trim();
+        }
+        return route.getBusinessPrefix();
     }
 
     /** 是否声明了至少一个带服务名的动态版本目标（与 GatewayConfigMapper.toTargets 的过滤口径一致）。 */
@@ -284,6 +502,26 @@ final class GatewayConfigValidator {
         }
     }
 
+    private static List<RouteCondition> mapRawConditionsForValidation(
+            List<RouteConditionProperties> rawConditions, String routeLabel) {
+        if (rawConditions == null || rawConditions.isEmpty()) {
+            return List.of();
+        }
+        List<RouteCondition> result = new ArrayList<>(rawConditions.size());
+        for (RouteConditionProperties item : rawConditions) {
+            if (item == null) {
+                throw new IllegalArgumentException("路由 '" + routeLabel + "' 的 conditions 不能包含空元素");
+            }
+            result.add(new RouteCondition(
+                    item.getSource(),
+                    item.getName(),
+                    item.getOperator(),
+                    item.getValue(),
+                    item.getValues()));
+        }
+        return result;
+    }
+
     private static void validateStripPrefix(String stripPrefix, String businessPrefix) {
         if (stripPrefix == null || stripPrefix.isBlank()) {
             return;
@@ -291,7 +529,8 @@ final class GatewayConfigValidator {
         if (!stripPrefix.startsWith("/")) {
             throw new IllegalStateException("Gateway 路由 stripPrefix 必须以 / 开头：" + stripPrefix);
         }
-        if (!businessPrefix.equals(stripPrefix) && !businessPrefix.startsWith(stripPrefix + "/")) {
+        String effectivePrefix = RoutePathPattern.stripExactMarker(businessPrefix);
+        if (!effectivePrefix.equals(stripPrefix) && !effectivePrefix.startsWith(stripPrefix + "/")) {
             throw new IllegalStateException("Gateway 路由 stripPrefix 必须是 businessPrefix 的前缀："
                     + stripPrefix + " -> " + businessPrefix);
         }

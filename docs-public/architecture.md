@@ -447,7 +447,7 @@ Conventions:
   `SecretCipher`, `ModelVendor`, and `ModelPresets`. Spring AI dependencies appear only in the `rover-agent-runtime` and `rover-admin`
   modules.
 - Admin console authentication: `AdminSecurityConfiguration` provides the `SecurityFilterChain`; the login rate-limit
-  filter `LoginAttemptGuardFilter` is inserted before `UsernamePasswordAuthenticationFilter`; login-state queries live
+  filter backed by `LoginRateLimiter` is inserted before `UsernamePasswordAuthenticationFilter`; login-state queries live
   in `AdminAuthController`; logout is handled by Spring Security's `LogoutFilter`.
 - The dependency direction is unchanged: `rover-admin` → `rover-agent-runtime` → `rover-agent-core` (core is plain
   Java, no Spring, no Jackson).

@@ -35,7 +35,9 @@ public class TraceBuffer {
         next = (next + 1) % capacity;
         if (size < capacity) {
             size++;
-        } else { overwritten++; }
+        } else {
+            overwritten++;
+        }
     }
 
     /** 按时间倒序（最新在前）返回快照。 */
@@ -55,8 +57,13 @@ public class TraceBuffer {
         return size;
     }
 
-    public synchronized long overwritten() { return overwritten; }
-    public long startedAtMillis() { return startedAtMillis; }
+    public synchronized long overwritten() {
+        return overwritten;
+    }
+
+    public long startedAtMillis() {
+        return startedAtMillis;
+    }
 
     public int capacity() {
         return capacity;

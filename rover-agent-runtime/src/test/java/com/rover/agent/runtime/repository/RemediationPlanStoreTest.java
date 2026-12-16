@@ -128,9 +128,11 @@ class RemediationPlanStoreTest {
         try (JdbcAgentStore store = store(path)) {
             AgentAction first = store.actions().save(planned("a1", "p1", 1, 20));
             int auditCount = store.audit("", 0, 100).size();
-            try (var connection = DriverManager.getConnection("jdbc:h2:file:" + path + ";AUTO_SERVER=TRUE", "sa", "");
+            try (var connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                    com.rover.common.db.DatabaseConfig.sqlite(path));
                  var statement = connection.createStatement()) {
-                statement.execute("ALTER TABLE agent_remediation_plan ADD CONSTRAINT reject_revision CHECK(plan_version < 2)");
+                statement.execute("CREATE TRIGGER reject_revision BEFORE INSERT ON agent_remediation_plan "
+                        + "WHEN NEW.plan_version >= 2 BEGIN SELECT RAISE(ABORT, 'reject_revision'); END");
             }
             assertThrows(IllegalStateException.class, () -> store.actions().save(planned("a2", "p1", 2, 40)));
             assertEquals(first, store.actions().find("a1").orElseThrow());
@@ -178,7 +180,8 @@ class RemediationPlanStoreTest {
     void oldRowsMigrateWithoutInventingPlansAndRetainReconciliationState() throws Exception {
         String path = path();
         try (JdbcAgentStore store = store(path)) { store.actions().save(base("legacy", 20)); }
-        try (var connection = DriverManager.getConnection("jdbc:h2:file:" + path + ";AUTO_SERVER=TRUE", "sa", "");
+        try (var connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                com.rover.common.db.DatabaseConfig.sqlite(path));
              var statement = connection.createStatement()) {
             statement.execute("DROP TABLE agent_action_approval");
             statement.execute("DROP TABLE agent_remediation_plan");

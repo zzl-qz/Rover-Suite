@@ -14,7 +14,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * 落盘记录库（H2）装配根：{@link RecordStore} 异步写入/查询、遥测采集、retention 定时清理。
+ * 落盘记录库装配根（默认 SQLite，可配置 MySQL / PostgreSQL / H2）：{@link RecordStore} 异步写入/查询、遥测采集、retention 定时清理。
  * 只读查询端口的适配由 {@code RecordStoreLogQueryAdapter}（@Component）提供，不在此重复装配。
  * 放 config 包（非 web 包），不影响 {@code @WebMvcTest} 切片。
  */
@@ -31,7 +31,7 @@ public class LogStoreConfiguration {
 
     @Bean
     public RecordStore recordStore(AdminProperties props) {
-        return new JdbcRecordStore(props.getLogStorePath(), props.getLogQueueCapacity(), props.getLogCriticalCapacity());
+        return new JdbcRecordStore(props.toDatabaseConfig(), props.getLogQueueCapacity(), props.getLogCriticalCapacity());
     }
 
     /**

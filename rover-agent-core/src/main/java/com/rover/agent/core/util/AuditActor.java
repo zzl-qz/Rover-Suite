@@ -4,8 +4,25 @@ package com.rover.agent.core.util;
 public final class AuditActor implements AutoCloseable {
     private static final ThreadLocal<String> CURRENT = new ThreadLocal<>();
     private final String previous;
-    private AuditActor(String actor) { previous = CURRENT.get(); CURRENT.set(actor); }
-    public static AuditActor enter(String actor) { return new AuditActor(actor); }
-    public static String current(String fallback) { return CURRENT.get() == null ? fallback : CURRENT.get(); }
-    @Override public void close() { if (previous == null) { CURRENT.remove(); } else { CURRENT.set(previous); } }
+    private AuditActor(String actor) {
+        previous = CURRENT.get();
+        CURRENT.set(actor);
+    }
+
+    public static AuditActor enter(String actor) {
+        return new AuditActor(actor);
+    }
+
+    public static String current(String fallback) {
+        return CURRENT.get() == null ? fallback : CURRENT.get();
+    }
+
+    @Override
+    public void close() {
+        if (previous == null) {
+            CURRENT.remove();
+        } else {
+            CURRENT.set(previous);
+        }
+    }
 }

@@ -212,7 +212,8 @@ public record RemediationPlan(String planId, int planVersion, String sessionId, 
             serviceName = required(serviceName, "serviceName");
             group = normalGroup(group);
             check(resourceRef.resourceId().equals(routeId), "路由 ID 必须与资源 ID 一致");
-            weight(beforeWeight); weight(desiredWeight);
+            weight(beforeWeight);
+            weight(desiredWeight);
             check(beforeWeight != desiredWeight, "步骤不能是无变化操作");
             check(requestedUnit != null, "权重单位必须明确声明");
             if (requestedUnit == WeightRequestUnit.RAW_WEIGHT) {
@@ -224,7 +225,8 @@ public record RemediationPlan(String planId, int planVersion, String sessionId, 
                 check(desiredTrafficPercent >= 0 && (requestedValue == 0 ? desiredWeight == 0 : desiredWeight > 0),
                         "百分比请求与实际权重不一致或缺少预计占比");
             }
-            percent(beforeTrafficPercent); percent(desiredTrafficPercent);
+            percent(beforeTrafficPercent);
+            percent(desiredTrafficPercent);
             check(expectedRevision >= 0, "期望版本不能为负数");
             requiredChecks = enumSet(requiredChecks);
             check(requiredChecks.containsAll(List.of(RequiredCheck.TARGET_IDENTITY, RequiredCheck.EXPECTED_REVISION,
@@ -315,7 +317,8 @@ public record RemediationPlan(String planId, int planVersion, String sessionId, 
                     .number(minimumRequestsPerWindow).decimal(minimumCoverage).number(maximumObservationMillis)
                     .number(criteria.size());
             criteria.forEach(value -> value.write(out));
-            out.number(guardrails.size()); guardrails.forEach(value -> value.write(out));
+            out.number(guardrails.size());
+            guardrails.forEach(value -> value.write(out));
             out.text(missingDataPolicy.name()).text(escalation);
         }
     }
@@ -323,7 +326,8 @@ public record RemediationPlan(String planId, int planVersion, String sessionId, 
     public record MetricCriterion(String metric, String unit, double recoveryUpperBound,
                                    double minimumRelativeImprovementPercent) {
         public MetricCriterion {
-            metric = required(metric, "metric"); unit = required(unit, "unit");
+            metric = required(metric, "metric");
+            unit = required(unit, "unit");
             check(Double.isFinite(recoveryUpperBound) && recoveryUpperBound >= 0, "恢复阈值必须是非负有限数");
             check(Double.isFinite(minimumRelativeImprovementPercent) && minimumRelativeImprovementPercent >= 0
                     && minimumRelativeImprovementPercent <= 100, "改善比例必须为 0~100");
@@ -335,7 +339,8 @@ public record RemediationPlan(String planId, int planVersion, String sessionId, 
 
     public record MetricGuardrail(String metric, String unit, Double minimumValue, Double maximumValue) {
         public MetricGuardrail {
-            metric = required(metric, "metric"); unit = required(unit, "unit");
+            metric = required(metric, "metric");
+            unit = required(unit, "unit");
             check(minimumValue != null || maximumValue != null, "护栏至少需要一个边界");
             check(minimumValue == null || Double.isFinite(minimumValue), "护栏下界必须有限");
             check(maximumValue == null || Double.isFinite(maximumValue), "护栏上界必须有限");
@@ -365,15 +370,18 @@ public record RemediationPlan(String planId, int planVersion, String sessionId, 
         public RestoreWeightStep {
             check(sourceSequence > 0, "补偿来源步骤无效");
             Objects.requireNonNull(resourceRef, "resourceRef");
-            serviceName = required(serviceName, "serviceName"); group = normalGroup(group);
-            weight(restoreWeight); weight(expectedAfterWeight);
+            serviceName = required(serviceName, "serviceName");
+            group = normalGroup(group);
+            weight(restoreWeight);
+            weight(expectedAfterWeight);
             Objects.requireNonNull(versionGuard, "versionGuard");
             requiredChecks = enumSet(requiredChecks);
             check(requiredChecks.containsAll(List.of(RequiredCheck.TARGET_IDENTITY, RequiredCheck.EXPECTED_REVISION,
                     RequiredCheck.EXPECTED_BEFORE_WEIGHT)), "补偿必须检查身份、原执行生效版本和期望后值");
         }
         private void write(Canonical out) {
-            out.number(sourceSequence); writeResource(out, resourceRef);
+            out.number(sourceSequence);
+            writeResource(out, resourceRef);
             out.text(serviceName).text(group).number(restoreWeight).number(expectedAfterWeight)
                     .text(versionGuard.name()).enums(requiredChecks);
         }
@@ -383,9 +391,12 @@ public record RemediationPlan(String planId, int planVersion, String sessionId, 
     public record Provenance(String runbookId, String runbookVersion, String modelVersion,
                                String policyVersion, String source) {
         public Provenance {
-            runbookId = optional(runbookId); runbookVersion = optional(runbookVersion); modelVersion = optional(modelVersion);
+            runbookId = optional(runbookId);
+            runbookVersion = optional(runbookVersion);
+            modelVersion = optional(modelVersion);
             check((runbookId == null) == (runbookVersion == null), "Runbook ID 和版本必须同时提供");
-            policyVersion = required(policyVersion, "policyVersion"); source = required(source, "source");
+            policyVersion = required(policyVersion, "policyVersion");
+            source = required(source, "source");
         }
         private void write(Canonical out) {
             out.text(runbookId).text(runbookVersion).text(modelVersion).text(policyVersion).text(source);
@@ -432,23 +443,61 @@ public record RemediationPlan(String planId, int planVersion, String sessionId, 
 
     private static final class Canonical {
         private final MessageDigest digest;
+
         private Canonical() {
-            try { digest = MessageDigest.getInstance("SHA-256"); }
-            catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException impossible) {
+                throw new IllegalStateException(impossible);
+            }
         }
-        private Canonical number(long value) { digest.update(ByteBuffer.allocate(Long.BYTES).putLong(value).array()); return this; }
-        private Canonical bool(boolean value) { digest.update((byte) (value ? 1 : 0)); return this; }
-        private Canonical decimal(double value) { return number(Double.doubleToLongBits(value)); }
-        private Canonical nullableDecimal(Double value) { bool(value != null); if (value != null) decimal(value); return this; }
+
+        private Canonical number(long value) {
+            digest.update(ByteBuffer.allocate(Long.BYTES).putLong(value).array());
+            return this;
+        }
+
+        private Canonical bool(boolean value) {
+            digest.update((byte) (value ? 1 : 0));
+            return this;
+        }
+
+        private Canonical decimal(double value) {
+            return number(Double.doubleToLongBits(value));
+        }
+
+        private Canonical nullableDecimal(Double value) {
+            bool(value != null);
+            if (value != null) {
+                decimal(value);
+            }
+            return this;
+        }
+
         private Canonical text(String value) {
-            if (value == null) return number(-1);
+            if (value == null) {
+                return number(-1);
+            }
             byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-            number(bytes.length); digest.update(bytes); return this;
+            number(bytes.length);
+            digest.update(bytes);
+            return this;
         }
-        private Canonical texts(List<String> values) { number(values.size()); values.forEach(this::text); return this; }
+
+        private Canonical texts(List<String> values) {
+            number(values.size());
+            values.forEach(this::text);
+            return this;
+        }
+
         private Canonical enums(List<? extends Enum<?>> values) {
-            number(values.size()); values.forEach(value -> text(value.name())); return this;
+            number(values.size());
+            values.forEach(value -> text(value.name()));
+            return this;
         }
-        private String finish() { return HexFormat.of().formatHex(digest.digest()); }
+
+        private String finish() {
+            return HexFormat.of().formatHex(digest.digest());
+        }
     }
 }

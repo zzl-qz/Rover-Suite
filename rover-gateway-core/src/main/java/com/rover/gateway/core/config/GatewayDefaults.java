@@ -42,6 +42,13 @@ public final class GatewayDefaults {
     public static final double TRACE_SAMPLE_RATE = 0D;
     public static final long CORS_MAX_AGE_SECONDS = 1_800L;
 
+    public static final int MIN_BIZ_THREADS = 4;
+
+    /** 业务线程池默认大小：CPU 核数，下限 4。 */
+    public static int defaultBizThreads() {
+        return Math.max(MIN_BIZ_THREADS, Runtime.getRuntime().availableProcessors());
+    }
+
     /** 在途闸门默认：CPU×8，下限 64。 */
     public static int defaultMaxInflight() {
         return Math.max(64, Runtime.getRuntime().availableProcessors() * 8);

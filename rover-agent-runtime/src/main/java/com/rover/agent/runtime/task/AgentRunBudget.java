@@ -30,103 +30,154 @@ public final class AgentRunBudget {
     private final java.util.Set<String> queryTemplates = new java.util.TreeSet<>();
 
     public record State(int modelCalls, long tokens, int pendingOutput, int toolCalls, long deadlineAtMillis,
-                        int maxModelCalls, int maxOutputTokens, long maxTotalTokens, long timeoutMillis, int maxRepeatedToolResults,
-                        java.util.List<com.rover.agent.core.model.ModelInvocation> modelInvocations, java.util.List<String> queryTemplateVersions) {
+                        int maxModelCalls, int maxOutputTokens, long maxTotalTokens, long timeoutMillis,
+                        int maxRepeatedToolResults,
+                        java.util.List<com.rover.agent.core.model.ModelInvocation> modelInvocations,
+                        java.util.List<String> queryTemplateVersions) {
         public State {
-            modelInvocations = modelInvocations == null ? java.util.List.of() : java.util.List.copyOf(modelInvocations);
-            queryTemplateVersions = queryTemplateVersions == null ? java.util.List.of() : java.util.List.copyOf(queryTemplateVersions);
+            modelInvocations = modelInvocations == null
+                    ? java.util.List.of()
+                    : java.util.List.copyOf(modelInvocations);
+            queryTemplateVersions = queryTemplateVersions == null
+                    ? java.util.List.of()
+                    : java.util.List.copyOf(queryTemplateVersions);
         }
-        public State(int modelCalls,long tokens,int pendingOutput,int toolCalls,long deadlineAtMillis,int maxModelCalls,
-                     int maxOutputTokens,long maxTotalTokens,long timeoutMillis,int maxRepeatedToolResults) {
-            this(modelCalls,tokens,pendingOutput,toolCalls,deadlineAtMillis,maxModelCalls,maxOutputTokens,maxTotalTokens,
-                    timeoutMillis,maxRepeatedToolResults,java.util.List.of(),java.util.List.of());
+
+        public State(int modelCalls, long tokens, int pendingOutput, int toolCalls, long deadlineAtMillis,
+                     int maxModelCalls, int maxOutputTokens, long maxTotalTokens, long timeoutMillis,
+                     int maxRepeatedToolResults) {
+            this(modelCalls, tokens, pendingOutput, toolCalls, deadlineAtMillis, maxModelCalls, maxOutputTokens,
+                    maxTotalTokens, timeoutMillis, maxRepeatedToolResults, java.util.List.of(), java.util.List.of());
         }
     }
 
     public synchronized State snapshot() {
         return new State(modelCalls, tokens, pendingOutput, toolCalls, deadlineAtMillis, limits.maxModelCalls(),
-                limits.maxOutputTokens(), limits.maxTotalTokens(), limits.taskTimeout().toMillis(), limits.maxRepeatedToolResults(),
-                java.util.List.copyOf(invocations),java.util.List.copyOf(queryTemplates));
+                limits.maxOutputTokens(), limits.maxTotalTokens(), limits.taskTimeout().toMillis(),
+                limits.maxRepeatedToolResults(), java.util.List.copyOf(invocations),
+                java.util.List.copyOf(queryTemplates));
     }
 
-    public synchronized void persistTo(java.util.function.Consumer<State> sink) { this.stateSink = sink; }
+    public synchronized void persistTo(java.util.function.Consumer<State> sink) {
+        this.stateSink = sink;
+    }
 
     public synchronized void restore(State state) {
         modelCalls = state.modelCalls();
         // 中断调用的输出无法精确计费，按已预留上限计入，不能借重启获得新额度。
-        tokens = state.tokens() + state.pendingOutput(); toolCalls = state.toolCalls();
+        tokens = state.tokens() + state.pendingOutput();
+        toolCalls = state.toolCalls();
         deadlineAtMillis = state.deadlineAtMillis();
         invocations.clear();
         state.modelInvocations().forEach(call -> invocations.add("STARTED".equals(call.status())
-                ? call.finish("INTERRUPTED",call.accountedInputTokens(),call.outputLimit(),null,null) : call));
-        queryTemplates.clear(); queryTemplates.addAll(state.queryTemplateVersions());
+                ? call.finish("INTERRUPTED", call.accountedInputTokens(), call.outputLimit(), null, null)
+                : call));
+        queryTemplates.clear();
+        queryTemplates.addAll(state.queryTemplateVersions());
         if (deadlineAtMillis > 0) {
             deadline = System.nanoTime() + Math.max(0, deadlineAtMillis - System.currentTimeMillis()) * 1_000_000L;
         }
     }
 
-    public synchronized java.util.List<com.rover.agent.core.model.ModelInvocation> modelInvocations() { return java.util.List.copyOf(invocations); }
+    public synchronized java.util.List<com.rover.agent.core.model.ModelInvocation> modelInvocations() {
+        return java.util.List.copyOf(invocations);
+    }
 
     public synchronized void observeTemplates(java.util.List<com.rover.agent.core.model.Evidence> evidence) {
-        int before=queryTemplates.size();
-        if (evidence != null) { evidence.forEach(e -> { if (e.envelope().queryTemplateVersion() != null) { queryTemplates.add(e.envelope().queryTemplateVersion()); } }); }
-        if (queryTemplates.size()!=before) { stateSink.accept(snapshot()); }
+        int before = queryTemplates.size();
+        if (evidence != null) {
+            for (var item : evidence) {
+                String template = item.envelope().queryTemplateVersion();
+                if (template != null) {
+                    queryTemplates.add(template);
+                }
+            }
+        }
+        if (queryTemplates.size() != before) {
+            stateSink.accept(snapshot());
+        }
     }
 
     public synchronized String invocationStarted(String scene, com.rover.agent.core.model.ModelIdentity identity,
-            String promptVersion,String promptDigest,String toolsDigest,long input,int output) {
+            String promptVersion, String promptDigest, String toolsDigest, long input, int output) {
         check();
-        if (invocations.size() >= 60) { throw stop("模型调用审计已达上限（60 条）"); }
+        if (invocations.size() >= 60) {
+            throw stop("模型调用审计已达上限（60 条）");
+        }
         String id = java.util.UUID.randomUUID().toString();
-        invocations.add(new com.rover.agent.core.model.ModelInvocation(id,scene,identity,promptVersion,
-                com.rover.agent.runtime.llm.ModelContracts.POLICY,promptDigest,toolsDigest,java.util.List.copyOf(queryTemplates),
-                System.currentTimeMillis(),null,"STARTED","NOT_EVALUATED",input,0,output,null,null));
-        stateSink.accept(snapshot()); return id;
+        invocations.add(new com.rover.agent.core.model.ModelInvocation(id, scene, identity, promptVersion,
+                com.rover.agent.runtime.llm.ModelContracts.POLICY, promptDigest, toolsDigest,
+                java.util.List.copyOf(queryTemplates), System.currentTimeMillis(), null,
+                "STARTED", "NOT_EVALUATED", input, 0, output, null, null));
+        stateSink.accept(snapshot());
+        return id;
     }
 
-    public record Reservation(String id,int outputLimit) { }
-    public synchronized Reservation beginModelInvocation(String scene,com.rover.agent.core.model.ModelIdentity identity,
-            String promptVersion,String promptDigest,String toolsDigest,long input,Integer requestedOutput) {
+    public record Reservation(String id, int outputLimit) {
+    }
+
+    public synchronized Reservation beginModelInvocation(String scene, com.rover.agent.core.model.ModelIdentity identity,
+            String promptVersion, String promptDigest, String toolsDigest, long input, Integer requestedOutput) {
         check();
-        if (invocations.size()>=60) { throw stop("模型调用审计已达上限（60 条）"); }
-        int output=beginModelCall(input,requestedOutput,false);
-        String id=invocationStarted(scene,identity,promptVersion,promptDigest,toolsDigest,input,output);
-        return new Reservation(id,output);
+        if (invocations.size() >= 60) {
+            throw stop("模型调用审计已达上限（60 条）");
+        }
+        int output = beginModelCall(input, requestedOutput, false);
+        String id = invocationStarted(scene, identity, promptVersion, promptDigest, toolsDigest, input, output);
+        return new Reservation(id, output);
     }
 
-    public synchronized void invocationFinished(String id,String status,long input,long output,String model,String fingerprint) {
-        for (int i=0;i<invocations.size();i++) {
-            var call=invocations.get(i);
+    public synchronized void invocationFinished(String id, String status, long input, long output,
+                                                String model, String fingerprint) {
+        for (int i = 0; i < invocations.size(); i++) {
+            var call = invocations.get(i);
             if (call.id().equals(id) && "STARTED".equals(call.status())) {
-                invocations.set(i,call.finish(status,input,output,model,fingerprint)); stateSink.accept(snapshot()); return;
+                invocations.set(i, call.finish(status, input, output, model, fingerprint));
+                stateSink.accept(snapshot());
+                return;
             }
         }
     }
 
-    public synchronized void validation(String scene,boolean accepted) {
-        for (int i=invocations.size()-1;i>=0;i--) {
-            var call=invocations.get(i);
+    public synchronized void validation(String scene, boolean accepted) {
+        for (int i = invocations.size() - 1; i >= 0; i--) {
+            var call = invocations.get(i);
             if (call.scene().equals(scene) && "SUCCEEDED".equals(call.status())) {
-                invocations.set(i,call.validated(accepted ? "ACCEPTED" : "REJECTED")); stateSink.accept(snapshot()); return;
+                invocations.set(i, call.validated(accepted ? "ACCEPTED" : "REJECTED"));
+                stateSink.accept(snapshot());
+                return;
             }
         }
     }
 
     public synchronized void reserveTool() {
         check();
-        if (toolCalls >= 30) { throw stop("任务累计只读工具调用已达上限（30 次），不会因重启重置"); }
-        toolCalls++; stateSink.accept(snapshot());
+        if (toolCalls >= 30) {
+            throw stop("任务累计只读工具调用已达上限（30 次），不会因重启重置");
+        }
+        toolCalls++;
+        stateSink.accept(snapshot());
     }
 
-    public synchronized void modelCallCompleted() { pendingOutput = 0; stateSink.accept(snapshot()); }
+    public synchronized void modelCallCompleted() {
+        pendingOutput = 0;
+        stateSink.accept(snapshot());
+    }
+
     /** 响应结算与调用终态一次落盘，不能在两次写入之间留下已退预算、调用却未完成的窗口。 */
-    public synchronized void modelInvocationCompleted(String id,String status,long input,long output,String model,String fingerprint) {
-        for (int i=0;i<invocations.size();i++) {
-            var call=invocations.get(i);
+    public synchronized void modelInvocationCompleted(String id, String status, long input, long output,
+                                                      String model, String fingerprint) {
+        for (int i = 0; i < invocations.size(); i++) {
+            var call = invocations.get(i);
             if (call.id().equals(id) && "STARTED".equals(call.status())) {
-                if (!"SUCCEEDED".equals(status)) { tokens+=pendingOutput;output+=pendingOutput; }
-                pendingOutput=0;
-                invocations.set(i,call.finish(status,input,output,model,fingerprint)); stateSink.accept(snapshot()); return;
+                if (!"SUCCEEDED".equals(status)) {
+                    tokens += pendingOutput;
+                    output += pendingOutput;
+                }
+                pendingOutput = 0;
+                invocations.set(i, call.finish(status, input, output, model, fingerprint));
+                stateSink.accept(snapshot());
+                return;
             }
         }
     }
@@ -183,9 +234,12 @@ public final class AgentRunBudget {
         return beginModelCall(inputTokens,requestedOutput,true);
     }
 
-    private int beginModelCall(long inputTokens,Integer requestedOutput,boolean persist) {
+    private int beginModelCall(long inputTokens, Integer requestedOutput, boolean persist) {
         check();
-        if (pendingOutput > 0) { tokens += pendingOutput; pendingOutput = 0; }
+        if (pendingOutput > 0) {
+            tokens += pendingOutput;
+            pendingOutput = 0;
+        }
         if (modelCalls >= limits.maxModelCalls()) {
             throw stop("模型调用次数已达上限（" + limits.maxModelCalls() + " 次），任务已停止");
         }
@@ -245,9 +299,12 @@ public final class AgentRunBudget {
         synchronized (this) {
             if (stopReason == null) {
                 stopReason = reason;
-                for (int i=0;i<invocations.size();i++) {
-                    var call=invocations.get(i);
-                    if ("STARTED".equals(call.status())) { invocations.set(i,call.finish("CANCELLED",call.accountedInputTokens(),call.outputLimit(),null,null)); }
+                for (int i = 0; i < invocations.size(); i++) {
+                    var call = invocations.get(i);
+                    if ("STARTED".equals(call.status())) {
+                        invocations.set(i, call.finish("CANCELLED", call.accountedInputTokens(),
+                                call.outputLimit(), null, null));
+                    }
                 }
                 stateSink.accept(snapshot());
             }

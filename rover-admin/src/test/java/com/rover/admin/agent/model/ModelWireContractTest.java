@@ -64,6 +64,7 @@ class ModelWireContractTest {
             assertNotSame(before,gateway.select(lightweight,60,false).client());
         } finally { server.stop(0); }
     }
+
     @Test void wirePayloadPreservesDisabledThinkingAndOutputCapAtAllTimeoutBoundaries() throws Exception {
         ObjectMapper json = new ObjectMapper();
         List<JsonNode> requests = new ArrayList<>();

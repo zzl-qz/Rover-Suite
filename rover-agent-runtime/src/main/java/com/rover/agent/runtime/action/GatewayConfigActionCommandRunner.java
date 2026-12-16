@@ -38,15 +38,30 @@ public final class GatewayConfigActionCommandRunner implements AutoCloseable {
     public GatewayConfigActionCommandRunner(GatewayConfigActionRepository actions, GatewayConfigActionPort gateway,
                                             AgentAccess access, RouteControlPort control,
                                             java.util.function.BooleanSupplier durableReady) {
-        this.actions = actions; this.gateway = gateway; this.access = access; this.control = control;
+        this.actions = actions;
+        this.gateway = gateway;
+        this.access = access;
+        this.control = control;
         this.durableReady = durableReady;
         worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(64),
-                r -> { Thread t = new Thread(r, "rover-config-action-worker"); t.setDaemon(true); return t; });
-        poller = new ScheduledThreadPoolExecutor(1, r -> { Thread t = new Thread(r, "rover-config-action-poller"); t.setDaemon(true); return t; });
+                runnable -> daemonThread(runnable, "rover-config-action-worker"));
+        poller = new ScheduledThreadPoolExecutor(1,
+                runnable -> daemonThread(runnable, "rover-config-action-poller"));
         poller.setRemoveOnCancelPolicy(true);
     }
+
+    private static Thread daemonThread(Runnable runnable, String name) {
+        Thread thread = new Thread(runnable, name);
+        thread.setDaemon(true);
+        return thread;
+    }
+
     @org.springframework.context.event.EventListener(org.springframework.context.event.ContextRefreshedEvent.class)
-    public void start() { if (started.compareAndSet(false, true)) poller.scheduleWithFixedDelay(this::poll, 0, 500, TimeUnit.MILLISECONDS); }
+    public void start() {
+        if (started.compareAndSet(false, true)) {
+            poller.scheduleWithFixedDelay(this::poll, 0, 500, TimeUnit.MILLISECONDS);
+        }
+    }
     public void poll() {
         if (stopped.get() || worker.isShutdown()) return;
         try {
@@ -73,7 +88,8 @@ public final class GatewayConfigActionCommandRunner implements AutoCloseable {
             boolean reconciling = current.status() == ConfigActionStatus.RECONCILE_QUEUED;
             ConfigActionStatus queued = reconciling ? ConfigActionStatus.RECONCILE_QUEUED : ConfigActionStatus.QUEUED;
             ConfigActionStatus active = reconciling ? ConfigActionStatus.RECONCILING : ConfigActionStatus.EXECUTING;
-            current = actions.transition(candidate.actionId(), queued, a -> a.withStatus(active, null, System.currentTimeMillis())).orElse(null);
+            current = actions.transition(candidate.actionId(), queued,
+                    action -> action.withStatus(active, null, System.currentTimeMillis())).orElse(null);
             if (current != null) {
                 if (reconciling) reconcile(current);
                 else if (current.expiresAtMillis() <= System.currentTimeMillis()) {
@@ -126,7 +142,9 @@ public final class GatewayConfigActionCommandRunner implements AutoCloseable {
                     settle(action, receipt);
                 } catch (RuntimeException queryFailure) {
                     actions.transition(action.actionId(), ConfigActionStatus.EXECUTING,
-                            a -> a.withStatus(ConfigActionStatus.UNKNOWN, "提交响应不确定，回执查询也失败；没有重发，请使用原操作号对账", System.currentTimeMillis()));
+                            a -> a.withStatus(ConfigActionStatus.UNKNOWN,
+                                    "提交响应不确定，回执查询也失败；没有重发，请使用原操作号对账",
+                                    System.currentTimeMillis()));
                 }
             } else {
                 actions.transition(action.actionId(), ConfigActionStatus.EXECUTING,
@@ -205,15 +223,26 @@ public final class GatewayConfigActionCommandRunner implements AutoCloseable {
     }
     private static boolean present(String value) { return value != null && !value.isBlank(); }
     private static String safe(Throwable failure) {
-        String text = failure.getMessage(); return text == null ? failure.getClass().getSimpleName()
-                : text.length() > 1000 ? text.substring(0, 1000) : text;
+        String text = failure.getMessage();
+        if (text == null) {
+            return failure.getClass().getSimpleName();
+        }
+        return text.length() > 1000 ? text.substring(0, 1000) : text;
     }
-    @Override public void close() {
+
+    @Override
+    public void close() {
         if (stopped.compareAndSet(false, true)) {
             poller.shutdownNow();
             worker.shutdown();
-            try { if (!worker.awaitTermination(5, TimeUnit.SECONDS)) worker.shutdownNow(); }
-            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); worker.shutdownNow(); }
+            try {
+                if (!worker.awaitTermination(5, TimeUnit.SECONDS)) {
+                    worker.shutdownNow();
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                worker.shutdownNow();
+            }
         }
     }
     @org.springframework.context.event.EventListener(ContextClosedEvent.class)

@@ -1,7 +1,6 @@
 package com.rover.gateway.core.proxy;
 
-import com.rover.gateway.core.config.GatewayDefaults;
-import com.rover.gateway.core.config.GatewaySystemProperties;
+import com.rover.gateway.core.config.GatewayOptions;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.util.NetUtil;
 import java.net.InetAddress;
@@ -66,16 +65,19 @@ final class StreamAdmission {
     final LongAdder rejectedIpLimit = new LongAdder();
     final LongAdder rejectedRate = new LongAdder();
 
-    /** 按系统属性构造（生产路径）。 */
+    /** 按当前系统属性构造（供独立单测使用）。 */
     StreamAdmission() {
+        this(GatewayOptions.fromSystemProperties());
+    }
+
+    /** 按显式强类型配置构造（生产路径）。 */
+    StreamAdmission(GatewayOptions options) {
         this(
-                GatewayDefaults.intPropertyOrDefault(
-                        GatewaySystemProperties.MAX_STREAMS_PER_IP, GatewayDefaults.MAX_STREAMS_PER_IP),
-                Integer.getInteger(GatewaySystemProperties.STREAM_CONNECT_RATE_PER_SECOND, 0),
-                Integer.getInteger(GatewaySystemProperties.STREAM_CONNECT_BURST, 0),
-                GatewayDefaults.intPropertyOrDefault(
-                        GatewaySystemProperties.STREAM_RETRY_AFTER_SECONDS, GatewayDefaults.STREAM_RETRY_AFTER_SECONDS),
-                parseCidrs(System.getProperty(GatewaySystemProperties.TRUSTED_PROXIES)),
+                options.maxStreamsPerIp(),
+                options.streamConnectRatePerSecond(),
+                options.streamConnectBurst(),
+                options.streamRetryAfterSeconds(),
+                parseCidrs(options.trustedProxiesCsv()),
                 System::nanoTime);
     }
 

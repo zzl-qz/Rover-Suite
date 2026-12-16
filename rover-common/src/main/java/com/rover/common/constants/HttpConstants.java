@@ -8,6 +8,10 @@ public final class HttpConstants {
 
     public static final String SCHEME_HTTP = "http";
     public static final String SCHEME_HTTPS = "https";
+    public static final String SCHEME_H2 = "h2";
+    public static final String SCHEME_H2C = "h2c";
+    public static final String SCHEME_GRPC = "grpc";
+    public static final String SCHEME_GRPCS = "grpcs";
     public static final int DEFAULT_HTTP_PORT = 80;
     public static final int DEFAULT_HTTPS_PORT = 443;
 
@@ -36,4 +40,10 @@ public final class HttpConstants {
     public static final String MEDIA_TYPE_FORM = "application/x-www-form-urlencoded";
     public static final String MEDIA_TYPE_TEXT_UTF8 = "text/plain; charset=UTF-8";
     public static final String MEDIA_TYPE_PROMETHEUS = "text/plain; version=0.0.4; charset=UTF-8";
+    public static final String MEDIA_TYPE_GRPC = "application/grpc";
+
+    public static final String GRPC_STATUS_HEADER = "grpc-status";
+    public static final String GRPC_MESSAGE_HEADER = "grpc-message";
+    public static final String TE_HEADER = "te";
+    public static final String TE_TRAILERS = "trailers";
 }
