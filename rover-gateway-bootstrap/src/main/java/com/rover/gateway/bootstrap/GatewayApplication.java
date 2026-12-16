@@ -52,7 +52,9 @@ public class GatewayApplication {
                 routes.size(),
                 options.storage() == null ? "sqlite(default)" : options.storage().displayTarget());
 
-        log.info("proxy.outbound={}, connectTimeoutMillis={}, requestTimeoutMillis={}, maxConnectionsPerEventLoop={}, maxPendingAcquires={}, maxInflight={}, inboundIdleTimeoutSeconds={}, outboundIdleTimeoutSeconds={}",
+        log.info("proxy.outbound={}, connectTimeoutMillis={}, requestTimeoutMillis={}, "
+                        + "maxConnectionsPerEventLoop={}, maxPendingAcquires={}, maxInflight={}, "
+                        + "inboundIdleTimeoutSeconds={}, outboundIdleTimeoutSeconds={}",
                 options.proxyOutbound(),
                 config.getConnectTimeoutMillisOrDefault(),
                 config.getRequestTimeoutMillisOrDefault(),
@@ -90,7 +92,9 @@ public class GatewayApplication {
         server.restoreRoutesRevision(
                 applied == null ? 0 : applied.revision(),
                 applied == null ? "" : applied.appliedOperationId());
-        if (config.isAdminEnabled()) { server.initializeManagedState(); }
+        if (config.isAdminEnabled()) {
+            server.initializeManagedState();
+        }
         server.start();
     }
 }

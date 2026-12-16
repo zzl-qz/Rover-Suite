@@ -70,7 +70,9 @@ public class RouteOverlayStore {
         this.operations = new RouteOperationStore(path, storageConfig, clock);
     }
 
-    public RouteOperationStore operations() { return operations; }
+    public RouteOperationStore operations() {
+        return operations;
+    }
 
     /** @return overlay 文件路径 */
     public Path getPath() {

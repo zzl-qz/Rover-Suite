@@ -486,8 +486,10 @@ final class MetricsExporter {
         sb.append("# TYPE rover_gateway_request_duration_ms gauge\n");
         sb.append("rover_gateway_request_duration_ms{stat=\"avg\"} ")
                 .append(view.requestCount == 0 ? 0 : round2(view.sumMillis / (double) view.requestCount)).append('\n');
-        sb.append("rover_gateway_request_duration_ms{stat=\"p95\"} ").append(MetricsRegistry.percentile(view.samples, 0.95)).append('\n');
-        sb.append("rover_gateway_request_duration_ms{stat=\"p99\"} ").append(MetricsRegistry.percentile(view.samples, 0.99)).append('\n');
+        sb.append("rover_gateway_request_duration_ms{stat=\"p95\"} ")
+                .append(MetricsRegistry.percentile(view.samples, 0.95)).append('\n');
+        sb.append("rover_gateway_request_duration_ms{stat=\"p99\"} ")
+                .append(MetricsRegistry.percentile(view.samples, 0.99)).append('\n');
         sb.append("rover_gateway_request_duration_ms{stat=\"max\"} ").append(view.maxMillis).append('\n');
 
         // 路由维度
@@ -506,7 +508,9 @@ final class MetricsExporter {
                     .append(routeView.requestCount == 0
                             ? 0 : round2(routeView.errorCount / (double) routeView.requestCount)).append('\n');
             sb.append("rover_gateway_route_duration_ms{route=\"").append(route).append("\",stat=\"avg\"} ")
-                    .append(routeView.requestCount == 0 ? 0 : round2(routeView.sumMillis / (double) routeView.requestCount)).append('\n');
+                    .append(routeView.requestCount == 0
+                            ? 0 : round2(routeView.sumMillis / (double) routeView.requestCount))
+                    .append('\n');
             sb.append("rover_gateway_route_duration_ms{route=\"").append(route).append("\",stat=\"p95\"} ")
                     .append(MetricsRegistry.percentile(routeView.samples, 0.95)).append('\n');
         }

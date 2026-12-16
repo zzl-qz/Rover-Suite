@@ -174,7 +174,9 @@ public class GatewayRuntimeConfigManager extends AbstractRuntimeConfigManager {
         String key = GatewayRuntimeConfigKeys.TRACE_SAMPLE_RATE;
         String current = listConfigs().stream().filter(item -> item.getKey().equals(key))
                 .map(com.rover.common.config.ConfigItem::getValue).findFirst().orElseThrow();
-        if (!java.util.Objects.equals(current, expected)) { return false; }
+        if (!java.util.Objects.equals(current, expected)) {
+            return false;
+        }
         updateConfig(key, desired);
         return true;
     }

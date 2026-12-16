@@ -148,9 +148,14 @@ public class GatewayRequestContext implements RequestContext {
     }
 
     public synchronized void completeProxy(com.rover.gateway.core.proxy.HttpProxyClient.ProxyResult result) {
-        if (completed.get()) { return; } // 本地 413 等已结束请求时不能被代理回调覆盖。
-        statusCode = result.statusCode(); responseOrigin = result.responseOrigin();
-        failurePhase = result.failurePhase(); responseComplete = result.responseComplete();
+        if (completed.get()) {
+            // 本地 413 等已结束请求时不能被代理回调覆盖。
+            return;
+        }
+        statusCode = result.statusCode();
+        responseOrigin = result.responseOrigin();
+        failurePhase = result.failurePhase();
+        responseComplete = result.responseComplete();
         completed.set(true);
     }
 
@@ -164,7 +169,9 @@ public class GatewayRequestContext implements RequestContext {
                 internalError ? "INTERNAL" : failurePhase, rejectReason, responseComplete, attempts);
     }
 
-    public boolean markMetricsRecorded() { return metricsRecorded.compareAndSet(false, true); }
+    public boolean markMetricsRecorded() {
+        return metricsRecorded.compareAndSet(false, true);
+    }
 
 
     /** 灰度选中的版本目标；静态路由或未命中版本时为 null。 */

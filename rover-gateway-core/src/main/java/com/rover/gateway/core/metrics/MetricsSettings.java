@@ -20,11 +20,15 @@ public class MetricsSettings {
     }
 
     public synchronized void setEnabled(boolean enabled) {
-        if (enabled && !this.enabled) { collectionEpoch++; }
+        if (enabled && !this.enabled) {
+            collectionEpoch++;
+        }
         this.enabled = enabled;
     }
 
-    public long getCollectionEpoch() { return collectionEpoch; }
+    public long getCollectionEpoch() {
+        return collectionEpoch;
+    }
 
     public int getWindowSeconds() {
         return windowSeconds;

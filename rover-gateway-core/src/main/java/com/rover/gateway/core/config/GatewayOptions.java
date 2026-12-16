@@ -220,28 +220,115 @@ public record GatewayOptions(
             this.storage = source.storage;
         }
 
-        public Builder ioTransport(String value) { this.ioTransport = value; return this; }
-        public Builder bizThreads(int value) { this.bizThreads = value; return this; }
-        public Builder maxInflight(int value) { this.maxInflight = value; return this; }
-        public Builder inboundIdleTimeoutSeconds(int value) { this.inboundIdleTimeoutSeconds = value; return this; }
-        public Builder requestIdleTimeoutSeconds(int value) { this.requestIdleTimeoutSeconds = value; return this; }
-        public Builder dispatchOnEventLoop(boolean value) { this.dispatchOnEventLoop = value; return this; }
-        public Builder proxyOutbound(String value) { this.proxyOutbound = value; return this; }
-        public Builder maxConnectionsPerEventLoop(int value) { this.maxConnectionsPerEventLoop = value; return this; }
-        public Builder maxPendingAcquires(int value) { this.maxPendingAcquires = value; return this; }
-        public Builder outboundIdleTimeoutSeconds(int value) { this.outboundIdleTimeoutSeconds = value; return this; }
-        public Builder streamIdleTimeoutSeconds(int value) { this.streamIdleTimeoutSeconds = value; return this; }
-        public Builder maxSseConnections(int value) { this.maxSseConnections = value; return this; }
-        public Builder maxWebSocketConnections(int value) { this.maxWebSocketConnections = value; return this; }
-        public Builder webSocketMaxFramePayloadBytes(int value) { this.webSocketMaxFramePayloadBytes = value; return this; }
-        public Builder streamDrainJitterMillis(long value) { this.streamDrainJitterMillis = value; return this; }
-        public Builder streamReconcileIntervalMillis(long value) { this.streamReconcileIntervalMillis = value; return this; }
-        public Builder maxStreamsPerIp(int value) { this.maxStreamsPerIp = value; return this; }
-        public Builder streamConnectRatePerSecond(int value) { this.streamConnectRatePerSecond = value; return this; }
-        public Builder streamConnectBurst(int value) { this.streamConnectBurst = value; return this; }
-        public Builder streamRetryAfterSeconds(int value) { this.streamRetryAfterSeconds = value; return this; }
-        public Builder trustedProxies(List<String> value) { this.trustedProxies = value == null ? List.of() : value; return this; }
-        public Builder storage(DatabaseConfig value) { this.storage = value; return this; }
+        public Builder ioTransport(String value) {
+            this.ioTransport = value;
+            return this;
+        }
+
+        public Builder bizThreads(int value) {
+            this.bizThreads = value;
+            return this;
+        }
+
+        public Builder maxInflight(int value) {
+            this.maxInflight = value;
+            return this;
+        }
+
+        public Builder inboundIdleTimeoutSeconds(int value) {
+            this.inboundIdleTimeoutSeconds = value;
+            return this;
+        }
+
+        public Builder requestIdleTimeoutSeconds(int value) {
+            this.requestIdleTimeoutSeconds = value;
+            return this;
+        }
+
+        public Builder dispatchOnEventLoop(boolean value) {
+            this.dispatchOnEventLoop = value;
+            return this;
+        }
+
+        public Builder proxyOutbound(String value) {
+            this.proxyOutbound = value;
+            return this;
+        }
+
+        public Builder maxConnectionsPerEventLoop(int value) {
+            this.maxConnectionsPerEventLoop = value;
+            return this;
+        }
+
+        public Builder maxPendingAcquires(int value) {
+            this.maxPendingAcquires = value;
+            return this;
+        }
+
+        public Builder outboundIdleTimeoutSeconds(int value) {
+            this.outboundIdleTimeoutSeconds = value;
+            return this;
+        }
+
+        public Builder streamIdleTimeoutSeconds(int value) {
+            this.streamIdleTimeoutSeconds = value;
+            return this;
+        }
+
+        public Builder maxSseConnections(int value) {
+            this.maxSseConnections = value;
+            return this;
+        }
+
+        public Builder maxWebSocketConnections(int value) {
+            this.maxWebSocketConnections = value;
+            return this;
+        }
+
+        public Builder webSocketMaxFramePayloadBytes(int value) {
+            this.webSocketMaxFramePayloadBytes = value;
+            return this;
+        }
+
+        public Builder streamDrainJitterMillis(long value) {
+            this.streamDrainJitterMillis = value;
+            return this;
+        }
+
+        public Builder streamReconcileIntervalMillis(long value) {
+            this.streamReconcileIntervalMillis = value;
+            return this;
+        }
+
+        public Builder maxStreamsPerIp(int value) {
+            this.maxStreamsPerIp = value;
+            return this;
+        }
+
+        public Builder streamConnectRatePerSecond(int value) {
+            this.streamConnectRatePerSecond = value;
+            return this;
+        }
+
+        public Builder streamConnectBurst(int value) {
+            this.streamConnectBurst = value;
+            return this;
+        }
+
+        public Builder streamRetryAfterSeconds(int value) {
+            this.streamRetryAfterSeconds = value;
+            return this;
+        }
+
+        public Builder trustedProxies(List<String> value) {
+            this.trustedProxies = value == null ? List.of() : value;
+            return this;
+        }
+
+        public Builder storage(DatabaseConfig value) {
+            this.storage = value;
+            return this;
+        }
 
         public GatewayOptions build() {
             return new GatewayOptions(

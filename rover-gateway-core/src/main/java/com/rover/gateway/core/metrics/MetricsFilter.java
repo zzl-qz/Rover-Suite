@@ -46,7 +46,9 @@ public class MetricsFilter implements Filter {
         }
         return chain.doFilter(context).whenComplete((ignored, err) -> {
             // 异常或未写响应的链由 handler 完成兜底后再采集，不能把预置的 200 当最终结果。
-            if (err != null || !gatewayContext.isCompleted()) { return; }
+            if (err != null || !gatewayContext.isCompleted()) {
+                return;
+            }
             try {
                 registry.recordCompleted(gatewayContext);
             } catch (Exception recordErr) {
