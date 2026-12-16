@@ -16,10 +16,16 @@ test('Node client registers, discovers, heartbeats, and unregisters cleanly', as
         if (req.method === 'GET' && url.pathname === '/v1/client/instances') {
             const svc = url.searchParams.get('serviceName');
             const group = url.searchParams.get('group');
+            const etag = `"epoch-1:${revision}:${group || ''}"`;
+            if (req.headers['if-none-match'] === etag) {
+                res.writeHead(304, { ETag: etag });
+                res.end();
+                return;
+            }
             const instances = [...store.values()].filter(
                 (i) => i.serviceName === svc && (!group || i.group === group),
             );
-            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.writeHead(200, { 'Content-Type': 'application/json', ETag: etag });
             res.end(JSON.stringify({ code: 'OK', revision, instances }));
             return;
         }
@@ -66,6 +72,9 @@ test('Node client registers, discovers, heartbeats, and unregisters cleanly', as
         const discovered = await client.discover('node-svc', { group: 'v1' });
         assert.equal(discovered.instances.length, 1);
         assert.equal(discovered.instances[0].host, '10.0.0.9');
+        const cached = await client.discover('node-svc', { group: 'v1' });
+        assert.equal(cached.instances.length, 1);
+        assert.equal(cached.instances[0].host, '10.0.0.9');
         const hb = await client.heartbeat();
         assert.equal(hb.code, 'OK');
         await client.close();

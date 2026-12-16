@@ -24,6 +24,8 @@ class RoverNameserverError(RuntimeError):
 class RoverNameserverClient:
     """Lightweight HTTP registration, auto-heartbeat, and service discovery client."""
 
+    MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
     def __init__(self, base_url: str, token: Optional[str] = None, timeout_seconds: float = 5.0):
         self.base_url = base_url.rstrip("/")
         self.token = token
@@ -32,6 +34,7 @@ class RoverNameserverClient:
         self._registration: Optional[Dict[str, Any]] = None
         self._stop_event = threading.Event()
         self._heartbeat_thread: Optional[threading.Thread] = None
+        self._etag_cache: Dict[str, tuple[str, List[Dict[str, Any]]]] = {}
 
     def register(
         self,
@@ -96,7 +99,7 @@ class RoverNameserverClient:
         group: Optional[str] = None,
         healthy_only: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Query live instances for a service via GET /v1/client/instances."""
+        """Query live instances for a service via GET /v1/client/instances (supports ETag 304)."""
         params: Dict[str, str] = {
             "serviceName": service_name,
             "healthyOnly": "true" if healthy_only else "false",
@@ -104,8 +107,25 @@ class RoverNameserverClient:
         if group:
             params["group"] = group
         query = urllib.parse.urlencode(params)
-        data = self._get(f"/v1/client/instances?{query}")
-        return list(data.get("instances") or [])
+        path = f"/v1/client/instances?{query}"
+        headers = self._headers(False)
+        cached = self._etag_cache.get(path)
+        if cached:
+            headers["If-None-Match"] = cached[0]
+        req = urllib.request.Request(self.base_url + path, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                raw = resp.read(self.MAX_RESPONSE_BYTES).decode("utf-8")
+                data = json.loads(raw) if raw else {}
+                instances = list(data.get("instances") or [])
+                etag = resp.headers.get("ETag")
+                if etag:
+                    self._etag_cache[path] = (etag, instances)
+                return list(instances)
+        except urllib.error.HTTPError as err:
+            if err.code == 304 and cached is not None:
+                return list(cached[1])
+            raise self._http_error(err) from err
 
     def close(self) -> None:
         """Gracefully stop background heartbeats and unregister if registered."""
@@ -178,17 +198,20 @@ class RoverNameserverClient:
     def _send(self, req: urllib.request.Request) -> Dict[str, Any]:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                raw = resp.read().decode("utf-8")
+                raw = resp.read(self.MAX_RESPONSE_BYTES).decode("utf-8")
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as err:
-            raw = err.read().decode("utf-8", errors="replace")
-            try:
-                parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed = {"code": "HTTP_ERROR", "message": raw}
-            raise RoverNameserverError(
-                err.code,
-                str(parsed.get("code") or "HTTP_ERROR"),
-                str(parsed.get("message") or err.reason),
-                parsed,
-            ) from err
+            raise self._http_error(err) from err
+
+    def _http_error(self, err: urllib.error.HTTPError) -> RoverNameserverError:
+        raw = err.read(self.MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {"code": "HTTP_ERROR", "message": raw}
+        return RoverNameserverError(
+            err.code,
+            str(parsed.get("code") or "HTTP_ERROR"),
+            str(parsed.get("message") or err.reason),
+            parsed,
+        )

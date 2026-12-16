@@ -23,11 +23,14 @@ class _MockNameserverHandler(http.server.BaseHTTPRequestHandler):
     def _authorized(self):
         return self.headers.get("Authorization") == f"Bearer {self.token}"
 
-    def _send_json(self, status, payload):
+    def _send_json(self, status, payload, extra_headers=None):
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -69,11 +72,22 @@ class _MockNameserverHandler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         svc = (qs.get("serviceName") or [""])[0]
         group = (qs.get("group") or [None])[0]
+        etag = f'"epoch-1:{self.revision}:{group or ""}"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         items = [
             v for (s, _), v in self.store.items()
             if s == svc and (group is None or v.get("group") == group)
         ]
-        self._send_json(200, {"code": "OK", "serviceName": svc, "revision": self.revision, "instances": items})
+        self._send_json(
+            200,
+            {"code": "OK", "serviceName": svc, "revision": self.revision, "instances": items},
+            extra_headers={"ETag": etag},
+        )
 
 
 class RoverNameserverClientTest(unittest.TestCase):
@@ -97,6 +111,9 @@ class RoverNameserverClientTest(unittest.TestCase):
             found = client.discover("py-svc", group="v1")
             self.assertEqual(1, len(found))
             self.assertEqual("10.0.0.8", found[0]["host"])
+            cached = client.discover("py-svc", group="v1")
+            self.assertEqual(1, len(cached))
+            self.assertEqual("10.0.0.8", cached[0]["host"])
             hb = client.heartbeat()
             self.assertEqual("OK", hb["code"])
         self.assertEqual([], RoverNameserverClient(base, token="secret-token").discover("py-svc"))

@@ -21,6 +21,7 @@ export class RoverNameserverClient {
         this.sessionId = options.sessionId || crypto.randomUUID();
         this._registration = null;
         this._timer = null;
+        this._etagCache = new Map();
     }
 
     async register(opts) {
@@ -83,7 +84,17 @@ export class RoverNameserverClient {
         if (options.group) {
             params.set('group', options.group);
         }
-        return this._request('GET', `/v1/client/instances?${params.toString()}`);
+        const path = `/v1/client/instances?${params.toString()}`;
+        const cached = this._etagCache.get(path);
+        const extraHeaders = cached ? { 'If-None-Match': cached.etag } : undefined;
+        const result = await this._requestWithMeta('GET', path, undefined, extraHeaders);
+        if (result.status === 304 && cached) {
+            return cached.body;
+        }
+        if (result.etag) {
+            this._etagCache.set(path, { etag: result.etag, body: result.body });
+        }
+        return result.body;
     }
 
     async close() {
@@ -128,7 +139,12 @@ export class RoverNameserverClient {
     }
 
     async _request(method, path, body) {
-        const headers = { Accept: 'application/json' };
+        const result = await this._requestWithMeta(method, path, body);
+        return result.body;
+    }
+
+    async _requestWithMeta(method, path, body, extraHeaders = undefined) {
+        const headers = { Accept: 'application/json', ...(extraHeaders || {}) };
         if (body !== undefined) {
             headers['Content-Type'] = 'application/json; charset=utf-8';
         }
@@ -144,8 +160,18 @@ export class RoverNameserverClient {
                 body: body !== undefined ? JSON.stringify(body) : undefined,
                 signal: controller.signal,
             });
+            if (resp.status === 304) {
+                return { status: 304, etag: resp.headers.get('etag') || '', body: null };
+            }
             const text = await resp.text();
-            const parsed = text ? JSON.parse(text) : {};
+            let parsed = {};
+            if (text) {
+                try {
+                    parsed = JSON.parse(text);
+                } catch {
+                    parsed = { code: 'HTTP_ERROR', message: text };
+                }
+            }
             if (!resp.ok) {
                 throw new RoverNameserverError(
                     resp.status,
@@ -154,7 +180,7 @@ export class RoverNameserverClient {
                     parsed,
                 );
             }
-            return parsed;
+            return { status: resp.status, etag: resp.headers.get('etag') || '', body: parsed };
         } finally {
             clearTimeout(timer);
         }

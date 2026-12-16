@@ -11,8 +11,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
+
+const maxResponseBytes = 4 << 20
 
 type Instance struct {
 	ServiceName string            `json:"serviceName"`
@@ -45,11 +48,19 @@ type DiscoverResponse struct {
 	Instances []Instance `json:"instances"`
 }
 
+type cachedDiscover struct {
+	etag string
+	resp *DiscoverResponse
+}
+
 type Client struct {
 	BaseURL    string
 	Token      string
 	SessionID  string
 	HTTPClient *http.Client
+
+	mu        sync.Mutex
+	etagCache map[string]cachedDiscover
 }
 
 func New(baseURL, token string) *Client {
@@ -58,6 +69,7 @@ func New(baseURL, token string) *Client {
 		Token:      token,
 		SessionID:  newUUIDv4(),
 		HTTPClient: &http.Client{Timeout: 5 * time.Second},
+		etagCache:  make(map[string]cachedDiscover),
 	}
 }
 
@@ -82,6 +94,32 @@ func (c *Client) Heartbeat(ctx context.Context, serviceName, instanceID string) 
 	})
 }
 
+// StartHeartbeat starts a background goroutine sending periodic heartbeats until stop() or ctx cancellation.
+func (c *Client) StartHeartbeat(ctx context.Context, serviceName, instanceID string, interval time.Duration) func() {
+	if interval < 500*time.Millisecond {
+		interval = 500 * time.Millisecond
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				_ = c.Heartbeat(hbCtx, serviceName, instanceID)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 func (c *Client) Unregister(ctx context.Context, serviceName, instanceID string) error {
 	return c.post(ctx, "/v1/client/instances/unregister", map[string]string{
 		"serviceName": serviceName,
@@ -97,19 +135,30 @@ func (c *Client) Discover(ctx context.Context, serviceName, group string, health
 	if group != "" {
 		q.Set("group", group)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v1/client/instances?"+q.Encode(), nil)
+	path := "/v1/client/instances?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
 	if err != nil {
 		return nil, err
 	}
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+	c.mu.Lock()
+	cached, hasCached := c.etagCache[path]
+	c.mu.Unlock()
+	if hasCached && cached.etag != "" {
+		req.Header.Set("If-None-Match", cached.etag)
+	}
+
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusNotModified && hasCached {
+		return cached.resp, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +168,14 @@ func (c *Client) Discover(ctx context.Context, serviceName, group string, health
 	var out DiscoverResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
+	}
+	if etag := resp.Header.Get("ETag"); etag != "" {
+		c.mu.Lock()
+		if c.etagCache == nil {
+			c.etagCache = make(map[string]cachedDiscover)
+		}
+		c.etagCache[path] = cachedDiscover{etag: etag, resp: &out}
+		c.mu.Unlock()
 	}
 	return &out, nil
 }
@@ -142,7 +199,7 @@ func (c *Client) post(ctx context.Context, path string, body any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(resp.Body)
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 		return fmt.Errorf("rover nameserver HTTP %d: %s", resp.StatusCode, string(msg))
 	}
 	return nil
