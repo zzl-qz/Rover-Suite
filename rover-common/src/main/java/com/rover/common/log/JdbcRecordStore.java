@@ -16,6 +16,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -164,10 +165,13 @@ public class JdbcRecordStore implements RecordStore {
         if (record == null) {
             return;
         }
+        boolean enqueued = false;
         if (record.type().isCritical()) {
             // 诊断证据：尽量不丢。队列满则短暂阻塞等待，仍失败才计数丢弃（极端积压才发生）
             try {
-                if (!criticalQueue.offer(record, CRITICAL_OFFER_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                if (criticalQueue.offer(record, CRITICAL_OFFER_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                    enqueued = true;
+                } else {
                     long d = droppedCritical.incrementAndGet();
                     if (d % 100 == 1) {
                         log.error("关键日志队列持续积压, 累计丢弃 {} 条诊断证据! 检查磁盘/写入性能", d);
@@ -175,53 +179,60 @@ public class JdbcRecordStore implements RecordStore {
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                if (!criticalQueue.offer(record)) {
+                if (criticalQueue.offer(record)) {
+                    enqueued = true;
+                } else {
                     droppedCritical.incrementAndGet();
                     log.error("关键日志入队被中断, 丢弃诊断证据: {}", record.type());
                 }
             }
         } else {
             // 遥测：满则直接丢弃, best-effort, 绝不让业务等待
-            if (!normalQueue.offer(record)) {
+            if (normalQueue.offer(record)) {
+                enqueued = true;
+            } else {
                 long d = droppedNormal.incrementAndGet();
                 if (d % 1000 == 1) {
                     log.warn("遥测日志队列已满, 累计丢弃 {} 条(best-effort, 不阻塞业务)", d);
                 }
             }
         }
+        if (enqueued) {
+            LockSupport.unpark(writer);
+        }
     }
 
     private void writeLoop() {
         List<Record> batch = new ArrayList<>(BATCH);
+        long idleParkNanos = TimeUnit.MILLISECONDS.toNanos(200);
         while (running) {
-            Record head;
-            try {
-                // 高优优先：等 200ms 看有无关键记录
-                head = criticalQueue.poll(200, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            if (head != null) {
-                batch.add(head);
-                criticalQueue.drainTo(batch, BATCH - 1);
-            } else {
-                // 高优空，转消费普通队列
-                Record n = normalQueue.poll();
-                if (n == null) {
-                    continue;
+            if (criticalQueue.isEmpty() && normalQueue.isEmpty()) {
+                LockSupport.parkNanos(idleParkNanos);
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
                 }
-                batch.add(n);
-                normalQueue.drainTo(batch, BATCH - 1);
+                continue;
             }
-            flushBatch(batch);
-            batch.clear();
+            // 在 writeLock 内统一出队并落盘，避免 writer 已出队但未提交时 flush() 空返的竞态
+            synchronized (writeLock) {
+                criticalQueue.drainTo(batch, BATCH);
+                if (batch.isEmpty()) {
+                    normalQueue.drainTo(batch, BATCH);
+                }
+                if (!batch.isEmpty()) {
+                    flushBatch(batch);
+                    batch.clear();
+                }
+            }
         }
         // 关闭前把残余队列刷完（高优优先）
-        criticalQueue.drainTo(batch);
-        normalQueue.drainTo(batch);
-        if (!batch.isEmpty()) {
-            flushBatch(batch);
+        synchronized (writeLock) {
+            criticalQueue.drainTo(batch);
+            normalQueue.drainTo(batch);
+            if (!batch.isEmpty()) {
+                flushBatch(batch);
+                batch.clear();
+            }
         }
     }
 
@@ -363,6 +374,7 @@ public class JdbcRecordStore implements RecordStore {
     @Override
     public void close() {
         running = false;
+        LockSupport.unpark(writer);
         try {
             writer.join(2000);
         } catch (InterruptedException e) {
