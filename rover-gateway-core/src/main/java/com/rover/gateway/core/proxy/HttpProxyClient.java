@@ -3,7 +3,7 @@ package com.rover.gateway.core.proxy;
 import com.rover.common.json.JsonCodec;
 import com.rover.common.constants.HttpConstants;
 import com.rover.gateway.core.config.GatewayDefaults;
-import com.rover.gateway.core.config.GatewaySystemProperties;
+import com.rover.gateway.core.config.GatewayOptions;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
@@ -73,7 +73,7 @@ public class HttpProxyClient {
     /** 存活的 SSE / WebSocket 长连接，供运行时在实例下线、路由变更时定向排空。 */
     private final LongLivedRegistry streams;
     /** 长连接建连准入：每 IP 并发上限 + 全局建连速率。 */
-    private final StreamAdmission admission = new StreamAdmission();
+    private final StreamAdmission admission;
 
     /** 单次请求超时，可热更新。 */
     private final java.util.concurrent.atomic.AtomicLong requestTimeoutMillis;
@@ -89,27 +89,36 @@ public class HttpProxyClient {
     /** 单测替身用，不建出站客户端。 */
     protected HttpProxyClient(Void unused) {
         this.streams = new LongLivedRegistry();
+        this.admission = new StreamAdmission(GatewayOptions.defaults());
         this.requestTimeoutMillis = new java.util.concurrent.atomic.AtomicLong(DEFAULT_REQUEST_TIMEOUT_MILLIS);
         this.httpClient = null;
         this.nettyClient = null;
         this.webSocketClient = null;
     }
 
-    /** 指定连接/请求超时构造。出站实现看 -Drover.gateway.proxy.outbound，默认 netty。 */
+    /** 指定连接/请求超时构造。未传显式 options 时从系统属性读取。 */
     public HttpProxyClient(int connectTimeoutMillis, int requestTimeoutMillis) {
-        this(connectTimeoutMillis, requestTimeoutMillis, entry -> true);
+        this(connectTimeoutMillis, requestTimeoutMillis, entry -> true, GatewayOptions.fromSystemProperties());
     }
 
     public HttpProxyClient(int connectTimeoutMillis, int requestTimeoutMillis,
                            Predicate<LongLivedRegistry.Entry> streamRouteIsCurrent) {
+        this(connectTimeoutMillis, requestTimeoutMillis, streamRouteIsCurrent, GatewayOptions.fromSystemProperties());
+    }
+
+    public HttpProxyClient(int connectTimeoutMillis, int requestTimeoutMillis,
+                           Predicate<LongLivedRegistry.Entry> streamRouteIsCurrent,
+                           GatewayOptions options) {
+        GatewayOptions effective = options == null ? GatewayOptions.fromSystemProperties() : options;
         this.streams = new LongLivedRegistry(streamRouteIsCurrent);
+        this.admission = new StreamAdmission(effective);
         this.requestTimeoutMillis = new java.util.concurrent.atomic.AtomicLong(requestTimeoutMillis);
         this.webSocketClient = new WebSocketProxyClient(
-                connectTimeoutMillis, requestTimeoutMillis, streams, admission);
-        if (useNettyOutbound()) {
+                connectTimeoutMillis, requestTimeoutMillis, streams, admission, effective);
+        if (effective.useNettyOutbound()) {
             this.httpClient = null;
             this.nettyClient = new NettyUpstreamClient(
-                    connectTimeoutMillis, requestTimeoutMillis, streams, admission);
+                    connectTimeoutMillis, requestTimeoutMillis, streams, admission, effective);
             log.info("Gateway 出站代理: Netty（JDK HttpClient 仍可通过 outbound=jdk 切回）");
         } else {
             // 强制 HTTP/1.1，避免部分后端对协议升级兼容不好。这是第一版出站，压测踩过坑，别删。
@@ -123,8 +132,7 @@ public class HttpProxyClient {
     }
 
     static boolean useNettyOutbound() {
-        String raw = System.getProperty(GatewaySystemProperties.PROXY_OUTBOUND, "netty");
-        return raw == null || !"jdk".equalsIgnoreCase(raw.trim());
+        return GatewayOptions.fromSystemProperties().useNettyOutbound();
     }
 
     /** 当前请求超时（毫秒）。 */

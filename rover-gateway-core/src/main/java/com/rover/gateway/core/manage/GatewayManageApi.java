@@ -10,8 +10,7 @@ import com.rover.common.config.ConfigValues;
 import com.rover.common.json.JsonCodec;
 import com.rover.common.manage.AbstractManageApi;
 import com.rover.common.manage.ManageApiException;
-import com.rover.gateway.core.config.GatewayDefaults;
-import com.rover.gateway.core.config.GatewaySystemProperties;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.discovery.NameserverServiceDiscovery;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteOverlayStore;
@@ -740,23 +739,14 @@ public class GatewayManageApi extends AbstractManageApi {
         status.put("loadBalanceStrategy", runtime.getLoadBalanceStrategy().get());
         status.put("requestTimeoutMillis", runtime.getProxyClient().getRequestTimeoutMillis());
         status.put("connectTimeoutMillis", runtime.getConnectTimeoutMillis());
-        status.put("maxConnectionsPerEventLoop", GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.MAX_CONNECTIONS_PER_EVENT_LOOP,
-                GatewayDefaults.MAX_CONNECTIONS_PER_EVENT_LOOP));
-        status.put("maxPendingAcquires", GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.MAX_PENDING_ACQUIRES,
-                GatewayDefaults.MAX_PENDING_ACQUIRES));
+        GatewayOptions options = runtime.getOptions();
+        status.put("maxConnectionsPerEventLoop", options.maxConnectionsPerEventLoop());
+        status.put("maxPendingAcquires", options.maxPendingAcquires());
         status.put("maxInflight", runtime.maxInflight());
         status.put("inflightUsed", runtime.inflightUsed());
-        status.put("inboundIdleTimeoutSeconds", GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.INBOUND_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.INBOUND_IDLE_TIMEOUT_SECONDS));
-        status.put("requestIdleTimeoutSeconds", GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.REQUEST_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.REQUEST_IDLE_TIMEOUT_SECONDS));
-        status.put("outboundIdleTimeoutSeconds", GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.OUTBOUND_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.OUTBOUND_IDLE_TIMEOUT_SECONDS));
+        status.put("inboundIdleTimeoutSeconds", options.inboundIdleTimeoutSeconds());
+        status.put("requestIdleTimeoutSeconds", options.requestIdleTimeoutSeconds());
+        status.put("outboundIdleTimeoutSeconds", options.outboundIdleTimeoutSeconds());
         return JsonCodec.toJson(status);
     }
 

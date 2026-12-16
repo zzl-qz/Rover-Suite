@@ -3,7 +3,7 @@ package com.rover.gateway.core.proxy;
 import com.rover.common.constants.HttpConstants;
 import com.rover.common.json.JsonCodec;
 import com.rover.gateway.core.config.GatewayDefaults;
-import com.rover.gateway.core.config.GatewaySystemProperties;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.server.IoTransport;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
@@ -78,6 +78,7 @@ final class NettyUpstreamClient {
     /** 活跃 SSE 流数，和普通请求的在途闸门分开计数。 */
     private final AtomicInteger activeStreams = new AtomicInteger();
     private final int maxStreams;
+    private final IoTransport ioTransport;
     private final LongLivedRegistry registry;
     private final StreamAdmission admission;
     private final ConcurrentHashMap<PoolKey, FixedChannelPool> pools = new ConcurrentHashMap<>();
@@ -85,26 +86,18 @@ final class NettyUpstreamClient {
 
     /** 初始化出站连接池的容量、连接超时和请求超时配置。 */
     NettyUpstreamClient(int connectTimeoutMillis, int requestTimeoutMillis, LongLivedRegistry registry,
-                        StreamAdmission admission) {
+                        StreamAdmission admission, GatewayOptions options) {
+        GatewayOptions effective = options == null ? GatewayOptions.fromSystemProperties() : options;
         this.registry = registry;
         this.admission = admission;
         this.connectTimeoutMillis = connectTimeoutMillis;
         this.requestTimeoutMillis = new AtomicLong(requestTimeoutMillis);
-        this.maxConnectionsPerEventLoop = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.MAX_CONNECTIONS_PER_EVENT_LOOP,
-                GatewayDefaults.MAX_CONNECTIONS_PER_EVENT_LOOP);
-        this.maxPendingAcquires = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.MAX_PENDING_ACQUIRES,
-                GatewayDefaults.MAX_PENDING_ACQUIRES);
-        this.idleTimeoutSeconds = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.OUTBOUND_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.OUTBOUND_IDLE_TIMEOUT_SECONDS);
-        this.streamIdleTimeoutSeconds = Integer.getInteger(
-                GatewaySystemProperties.STREAM_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.STREAM_IDLE_TIMEOUT_SECONDS);
-        this.maxStreams = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.MAX_SSE_CONNECTIONS,
-                GatewayDefaults.defaultMaxSseConnections());
+        this.ioTransport = IoTransport.resolve(effective.ioTransport());
+        this.maxConnectionsPerEventLoop = effective.maxConnectionsPerEventLoop();
+        this.maxPendingAcquires = effective.maxPendingAcquires();
+        this.idleTimeoutSeconds = effective.outboundIdleTimeoutSeconds();
+        this.streamIdleTimeoutSeconds = effective.streamIdleTimeoutSeconds();
+        this.maxStreams = effective.maxSseConnections();
         log.info("Netty 出站连接池: maxConnectionsPerEventLoop={}, maxPendingAcquires={}, idleTimeoutSeconds={}, "
                         + "maxSseConnections={}",
                 maxConnectionsPerEventLoop, maxPendingAcquires, idleTimeoutSeconds, maxStreams);
@@ -449,7 +442,7 @@ final class NettyUpstreamClient {
     /** 优先复用入站 Channel 的 EventLoop，不兼容时切到备用组。 */
     private EventLoop outboundLoop(ChannelHandlerContext clientCtx) {
         EventLoop loop = clientCtx.channel().eventLoop();
-        if (IoTransport.current().sameFamily(loop)) {
+        if (ioTransport.sameFamily(loop)) {
             return loop;
         }
         return fallbackGroup().next();
@@ -458,7 +451,7 @@ final class NettyUpstreamClient {
     /** 懒创建 I/O 模型不兼容时使用的备用 EventLoop 组。 */
     private synchronized EventLoopGroup fallbackGroup() {
         if (fallbackGroup == null) {
-            fallbackGroup = IoTransport.current().newGroup(1);
+            fallbackGroup = ioTransport.newGroup(1);
         }
         return fallbackGroup;
     }
@@ -467,7 +460,7 @@ final class NettyUpstreamClient {
     private FixedChannelPool newPool(PoolKey key) {
         Bootstrap bootstrap = new Bootstrap()
                 .group(key.loop)
-                .channel(IoTransport.current().clientChannelClass())
+                .channel(ioTransport.clientChannelClass())
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMillis)
                 .option(ChannelOption.TCP_NODELAY, true)
                 .option(ChannelOption.SO_KEEPALIVE, true)

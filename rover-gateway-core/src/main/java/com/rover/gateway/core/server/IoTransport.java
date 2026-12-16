@@ -39,15 +39,19 @@ public enum IoTransport {
         return t;
     }
 
-    static IoTransport detect() {
-        String raw = System.getProperty(GatewaySystemProperties.IO_TRANSPORT, "auto");
-        String mode = raw.isBlank() ? "auto" : raw.trim().toLowerCase(Locale.ROOT);
+    /** 根据显式配置字符串解析传输族，不再依赖全局静态缓存。 */
+    public static IoTransport resolve(String raw) {
+        String mode = raw == null || raw.isBlank() ? "auto" : raw.trim().toLowerCase(Locale.ROOT);
         return switch (mode) {
             case "nio" -> NIO;
             case "epoll" -> Epoll.isAvailable() ? EPOLL : unavailable("epoll");
             case "kqueue" -> KQueue.isAvailable() ? KQUEUE : unavailable("kqueue");
             default -> Epoll.isAvailable() ? EPOLL : KQueue.isAvailable() ? KQUEUE : NIO;
         };
+    }
+
+    static IoTransport detect() {
+        return resolve(System.getProperty(GatewaySystemProperties.IO_TRANSPORT, "auto"));
     }
 
     /** nThreads=0 表示 Netty 默认线程数。 */

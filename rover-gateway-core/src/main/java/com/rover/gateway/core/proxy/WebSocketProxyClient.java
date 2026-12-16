@@ -1,7 +1,6 @@
 package com.rover.gateway.core.proxy;
 
-import com.rover.gateway.core.config.GatewayDefaults;
-import com.rover.gateway.core.config.GatewaySystemProperties;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.server.IoTransport;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
@@ -65,6 +64,7 @@ final class WebSocketProxyClient {
     private final int streamIdleTimeoutSeconds;
     /** 单帧载荷上限；超限由解码器按 RFC 以 1009 关闭会话。 */
     private final int maxFramePayloadBytes;
+    private final IoTransport ioTransport;
     private final LongLivedRegistry registry;
     private final StreamAdmission admission;
     private final AtomicInteger activeConnections = new AtomicInteger();
@@ -72,20 +72,16 @@ final class WebSocketProxyClient {
     private volatile EventLoopGroup fallbackGroup;
 
     WebSocketProxyClient(int connectTimeoutMillis, int handshakeTimeoutMillis, LongLivedRegistry registry,
-                         StreamAdmission admission) {
+                         StreamAdmission admission, GatewayOptions options) {
+        GatewayOptions effective = options == null ? GatewayOptions.fromSystemProperties() : options;
         this.registry = registry;
         this.admission = admission;
         this.connectTimeoutMillis = connectTimeoutMillis;
         this.handshakeTimeoutMillis = handshakeTimeoutMillis;
-        this.maxConnections = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.MAX_WEBSOCKET_CONNECTIONS,
-                GatewayDefaults.defaultMaxWebSocketConnections());
-        this.streamIdleTimeoutSeconds = Integer.getInteger(
-                GatewaySystemProperties.STREAM_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.STREAM_IDLE_TIMEOUT_SECONDS);
-        this.maxFramePayloadBytes = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.WEBSOCKET_MAX_FRAME_PAYLOAD_BYTES,
-                GatewayDefaults.WEBSOCKET_MAX_FRAME_PAYLOAD_BYTES);
+        this.ioTransport = IoTransport.resolve(effective.ioTransport());
+        this.maxConnections = effective.maxWebSocketConnections();
+        this.streamIdleTimeoutSeconds = effective.streamIdleTimeoutSeconds();
+        this.maxFramePayloadBytes = effective.webSocketMaxFramePayloadBytes();
     }
 
     int activeConnectionCount() {
@@ -205,7 +201,7 @@ final class WebSocketProxyClient {
         int port = upstreamUri.getPort() > 0 ? upstreamUri.getPort() : 80;
         Bootstrap bootstrap = new Bootstrap()
                 .group(loop)
-                .channel(IoTransport.current().clientChannelClass())
+                .channel(ioTransport.clientChannelClass())
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMillis)
                 .option(ChannelOption.TCP_NODELAY, true)
                 .option(ChannelOption.SO_KEEPALIVE, true)
@@ -315,7 +311,7 @@ final class WebSocketProxyClient {
 
     private EventLoop outboundLoop(ChannelHandlerContext clientCtx) {
         EventLoop loop = clientCtx.channel().eventLoop();
-        if (IoTransport.current().sameFamily(loop)) {
+        if (ioTransport.sameFamily(loop)) {
             return loop;
         }
         return fallbackGroup().next();
@@ -323,7 +319,7 @@ final class WebSocketProxyClient {
 
     private synchronized EventLoopGroup fallbackGroup() {
         if (fallbackGroup == null) {
-            fallbackGroup = IoTransport.current().newGroup(1);
+            fallbackGroup = ioTransport.newGroup(1);
         }
         return fallbackGroup;
     }

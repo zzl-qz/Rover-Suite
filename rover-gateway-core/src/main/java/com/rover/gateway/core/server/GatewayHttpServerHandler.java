@@ -2,7 +2,6 @@ package com.rover.gateway.core.server;
 
 import com.rover.common.constants.HttpConstants;
 import com.rover.gateway.core.config.GatewayDefaults;
-import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.filter.DefaultFilterChain;
 import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.filter.GatewayContextKeys;
@@ -81,9 +80,7 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         this.runtime = runtime;
         this.manageApi = adminEnabled ? new GatewayManageApi(runtime) : null;
         this.maxBodyBytes = maxBodyBytes;
-        this.requestIdleTimeoutSeconds = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.REQUEST_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.REQUEST_IDLE_TIMEOUT_SECONDS);
+        this.requestIdleTimeoutSeconds = runtime.getOptions().requestIdleTimeoutSeconds();
     }
 
     @Override

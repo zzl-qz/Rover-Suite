@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.rover.gateway.core.config.GatewayDefaults;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewaySystemProperties;
 import org.junit.jupiter.api.Test;
 
@@ -64,19 +65,20 @@ class GatewayConfigOptionalDefaultsTest {
     }
 
     @Test
-    void exportWritesOnlyPositiveYaml() {
+    void toGatewayOptionsAppliesPositiveYamlWithoutMutatingSystemProperties() {
         String connKey = GatewaySystemProperties.MAX_CONNECTIONS_PER_EVENT_LOOP;
         String old = System.getProperty(connKey);
         try {
-            System.clearProperty(connKey);
+            System.setProperty(connKey, "12");
             GatewayConfig empty = new GatewayConfig();
-            empty.exportPositiveOverrides();
-            assertEquals(null, System.getProperty(connKey));
+            assertEquals(12, empty.toGatewayOptions().maxConnectionsPerEventLoop(),
+                    "YAML 未设置时应保留 -D 值");
 
             GatewayConfig filled = new GatewayConfig();
             filled.gatewayProperties().getProxy().setMaxConnectionsPerEventLoop(8);
-            filled.exportPositiveOverrides();
-            assertEquals("8", System.getProperty(connKey));
+            GatewayOptions options = filled.toGatewayOptions();
+            assertEquals(8, options.maxConnectionsPerEventLoop(), "YAML 正数应覆盖 -D");
+            assertEquals("12", System.getProperty(connKey), "不应污染全局系统属性");
         } finally {
             if (old == null) {
                 System.clearProperty(connKey);

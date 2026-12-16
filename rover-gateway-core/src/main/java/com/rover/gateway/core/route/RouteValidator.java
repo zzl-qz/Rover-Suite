@@ -1,6 +1,7 @@
 package com.rover.gateway.core.route;
 
 import com.rover.common.model.ServiceInstance;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
@@ -20,8 +21,16 @@ public class RouteValidator {
     /** 当前发现模式，决定静态/动态两种路由的校验规则。 */
     private final DiscoveryType discoveryType;
 
+    /** 出站实现（netty / jdk）；为空时回退按当前系统属性判断（用于独立单测）。 */
+    private final String proxyOutbound;
+
     public RouteValidator(DiscoveryType discoveryType) {
+        this(discoveryType, null);
+    }
+
+    public RouteValidator(DiscoveryType discoveryType, String proxyOutbound) {
         this.discoveryType = discoveryType;
+        this.proxyOutbound = proxyOutbound;
     }
 
     /** 清洗并校验路由列表，过滤 null，返回可直接生效的路由副本。 */
@@ -173,7 +182,10 @@ public class RouteValidator {
     private void validateTargetUrl(String targetUrl) {
         try {
             URI uri = URI.create(targetUrl);
-            GatewaySystemProperties.requireUpstreamScheme(uri.getScheme(), targetUrl);
+            String outbound = proxyOutbound == null
+                    ? GatewayOptions.fromSystemProperties().proxyOutbound()
+                    : proxyOutbound;
+            GatewaySystemProperties.requireUpstreamScheme(uri.getScheme(), targetUrl, outbound);
             if (uri.getHost() == null || uri.getHost().isBlank()) {
                 throw new IllegalArgumentException("targetUrl 必须包含主机: " + targetUrl);
             }

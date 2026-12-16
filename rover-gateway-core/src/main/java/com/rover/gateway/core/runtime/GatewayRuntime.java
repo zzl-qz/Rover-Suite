@@ -2,9 +2,8 @@ package com.rover.gateway.core.runtime;
 
 import com.rover.common.manage.ManageApiException;
 import com.rover.common.spi.filter.Filter;
-import com.rover.gateway.core.config.GatewayDefaults;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewayRuntimeConfigManager;
-import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.common.spi.discovery.ServiceDiscovery;
@@ -90,6 +89,9 @@ public class GatewayRuntime {
     /** 当前发现模式，决定路由校验和转发逻辑。 */
     private final DiscoveryType discoveryType;
 
+    /** 运行期传输、连接池与流控强类型配置。 */
+    private final GatewayOptions options;
+
     /** 代理连接超时（毫秒），构造后不变。 */
     private final int connectTimeoutMillis;
 
@@ -141,16 +143,10 @@ public class GatewayRuntime {
     /**
      * 在途请求准入闸门（有界并发）：超过上限时快速返回 503，避免内存/上游连接被无限堆积。
      * 异步模型下在途请求不占业务线程，闸门与线程数解耦，仅用于背压保护；
-     * 默认 CPU×8（下限 64）。YAML server.maxInflight 或 -Drover.gateway.maxInflight 可覆盖。
+     * 默认 CPU×8（下限 64），由 {@link GatewayOptions#maxInflight()} 显式传入。
      */
-    private final int processingPermits = defaultProcessingPermits();
-    private final Semaphore processingGate = new Semaphore(processingPermits);
-
-    /** YAML 启动时会写进系统属性；没写就认 -D，再没有用 CPU 默认。 */
-    private static int defaultProcessingPermits() {
-        return GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.MAX_INFLIGHT, GatewayDefaults.defaultMaxInflight());
-    }
+    private final int processingPermits;
+    private final Semaphore processingGate;
 
     /**
      * 全参数构造：初始化路由表、代理客户端、默认 LB，并组装首版过滤器链。
@@ -176,7 +172,8 @@ public class GatewayRuntime {
             GatewayRuntimeConfigManager configManager,
             String adminToken) {
         this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
-                serviceDiscovery, configManager, adminToken, new RouteOverlayStore());
+                serviceDiscovery, configManager, adminToken, new RouteOverlayStore(),
+                GatewayOptions.fromSystemProperties());
     }
 
     /**
@@ -195,6 +192,30 @@ public class GatewayRuntime {
             GatewayRuntimeConfigManager configManager,
             String adminToken,
             RouteOverlayStore routeOverlayStore) {
+        this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
+                serviceDiscovery, configManager, adminToken, routeOverlayStore,
+                GatewayOptions.fromSystemProperties());
+    }
+
+    /**
+     * 全参数构造（显式注入强类型 {@link GatewayOptions}，不隐式读取系统属性）。
+     */
+    public GatewayRuntime(
+            int port,
+            List<RouteConfig> routes,
+            int connectTimeoutMillis,
+            int requestTimeoutMillis,
+            FilterSettings filterSettings,
+            DiscoverySettings discoverySettings,
+            ServiceDiscovery serviceDiscovery,
+            GatewayRuntimeConfigManager configManager,
+            String adminToken,
+            RouteOverlayStore routeOverlayStore,
+            GatewayOptions options) {
+        this.options = options == null ? GatewayOptions.fromSystemProperties() : options;
+        this.processingPermits = this.options.maxInflight();
+        this.processingGate = new Semaphore(this.processingPermits);
+        this.streamDrainJitterMillis = this.options.streamDrainJitterMillis();
         this.port = port;
         this.adminToken = adminToken;
         this.connectTimeoutMillis = connectTimeoutMillis;
@@ -202,7 +223,8 @@ public class GatewayRuntime {
         this.discoveryType = this.discoverySettings.getType();
         this.filterSettings = filterSettings == null ? new FilterSettings() : filterSettings;
         this.circuitBreaker = new InstanceCircuitBreaker(this.filterSettings.getCircuitBreaker());
-        this.proxyClient = new HttpProxyClient(connectTimeoutMillis, requestTimeoutMillis, this::streamRouteIsCurrent);
+        this.proxyClient = new HttpProxyClient(
+                connectTimeoutMillis, requestTimeoutMillis, this::streamRouteIsCurrent, this.options);
         this.serviceDiscovery = serviceDiscovery;
         this.configManager = configManager;
         this.configActionStore = new com.rover.gateway.core.config.GatewayConfigActionStore(routeOverlayStore.getPath(), configManager);
@@ -212,7 +234,7 @@ public class GatewayRuntime {
         } catch (RuntimeException ex) {
             throw new IllegalStateException("Gateway 实例隔离持久存储不可用，拒绝启动以避免忽略已隔离实例", ex);
         }
-        this.routeValidator = new RouteValidator(this.discoveryType);
+        this.routeValidator = new RouteValidator(this.discoveryType, this.options.proxyOutbound());
         this.metricsRegistry.setUpstreamInFlightSupplier(proxyClient::getInFlightCount);
         this.metricsRegistry.setStreamSuppliers(
                 proxyClient::getActiveSseCount, proxyClient::getActiveWebSocketCount);
@@ -896,8 +918,7 @@ public class GatewayRuntime {
     // ------------------------------------------------------------------ 长连接排空
 
     /** 排空时各连接随机错开的最大延迟，防止客户端同一时刻集中重连。 */
-    private final long streamDrainJitterMillis = Long.getLong(
-            GatewaySystemProperties.STREAM_DRAIN_JITTER_MILLIS, GatewayDefaults.STREAM_DRAIN_JITTER_MILLIS);
+    private final long streamDrainJitterMillis;
 
     private final com.rover.common.concurrent.PeriodicTask streamReconcileTask =
             new com.rover.common.concurrent.PeriodicTask("gateway-stream-reconcile");
@@ -990,8 +1011,7 @@ public class GatewayRuntime {
     }
 
     private void startStreamReconcile() {
-        long interval = Long.getLong(GatewaySystemProperties.STREAM_RECONCILE_INTERVAL_MILLIS,
-                GatewayDefaults.STREAM_RECONCILE_INTERVAL_MILLIS);
+        long interval = options.streamReconcileIntervalMillis();
         if (interval > 0) {
             streamReconcileTask.start(this::reconcileStreamsWithDiscovery, interval, interval);
         }

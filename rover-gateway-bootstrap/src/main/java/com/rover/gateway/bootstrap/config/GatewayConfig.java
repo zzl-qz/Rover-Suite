@@ -4,6 +4,7 @@ import com.rover.common.constants.NameserverConstants;
 import com.rover.common.plugin.PluginSpiLoader;
 import com.rover.common.spi.loadbalance.LoadBalancer;
 import com.rover.gateway.core.config.GatewayDefaults;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
@@ -116,57 +117,42 @@ public class GatewayConfig {
                         GatewayDefaults.STREAM_IDLE_TIMEOUT_SECONDS));
     }
 
-    /** 用户在 YAML 里填了正数，才写进 -D，给连接池、闸门、空闲超时和半截请求超时读。 */
-    public void exportPositiveOverrides() {
-        putIfPositive(GatewaySystemProperties.MAX_INFLIGHT, gatewayProperties().getServer().getMaxInflight());
-        putIfPositive(
-                GatewaySystemProperties.MAX_CONNECTIONS_PER_EVENT_LOOP,
-                gatewayProperties().getProxy().getMaxConnectionsPerEventLoop());
-        putIfPositive(
-                GatewaySystemProperties.MAX_PENDING_ACQUIRES,
-                gatewayProperties().getProxy().getMaxPendingAcquires());
-        putIfPositive(
-                GatewaySystemProperties.INBOUND_IDLE_TIMEOUT_SECONDS,
-                gatewayProperties().getServer().getIdleTimeoutSeconds());
-        putIfPositive(
-                GatewaySystemProperties.REQUEST_IDLE_TIMEOUT_SECONDS,
-                gatewayProperties().getServer().getRequestIdleTimeoutSeconds());
-        putIfPositive(
-                GatewaySystemProperties.MAX_WEBSOCKET_CONNECTIONS,
-                gatewayProperties().getServer().getMaxWebSocketConnections());
-        putIfPositive(
-                GatewaySystemProperties.OUTBOUND_IDLE_TIMEOUT_SECONDS,
-                gatewayProperties().getProxy().getIdleTimeoutSeconds());
-        putIfPositive(
-                GatewaySystemProperties.STREAM_IDLE_TIMEOUT_SECONDS,
-                gatewayProperties().getProxy().getStreamIdleTimeoutSeconds());
-        putIfPositive(
-                GatewaySystemProperties.MAX_SSE_CONNECTIONS,
-                gatewayProperties().getServer().getMaxSseConnections());
-        putIfPositive(
-                GatewaySystemProperties.WEBSOCKET_MAX_FRAME_PAYLOAD_BYTES,
-                gatewayProperties().getProxy().getWebSocketMaxFramePayloadBytes());
-        putIfPositive(
-                GatewaySystemProperties.MAX_STREAMS_PER_IP,
-                gatewayProperties().getServer().getMaxStreamsPerIp());
-        putIfPositive(
-                GatewaySystemProperties.STREAM_CONNECT_RATE_PER_SECOND,
-                gatewayProperties().getServer().getStreamConnectRatePerSecond());
-        putIfPositive(
-                GatewaySystemProperties.STREAM_CONNECT_BURST,
-                gatewayProperties().getServer().getStreamConnectBurst());
-        putIfPositive(
-                GatewaySystemProperties.STREAM_RETRY_AFTER_SECONDS,
-                gatewayProperties().getProxy().getStreamRetryAfterSeconds());
-        List<String> trusted = gatewayProperties().getServer().getTrustedProxies();
+    /**
+     * 按 {@code YAML > -D > 默认值} 合并生成不可变运行期配置，不再向全局 {@code System.properties} 回写。
+     */
+    public GatewayOptions toGatewayOptions() {
+        ServerProperties server = gatewayProperties().getServer();
+        ProxyProperties proxy = gatewayProperties().getProxy();
+        GatewayOptions.Builder builder = GatewayOptions.fromSystemProperties().toBuilder()
+                .ioTransport(getIoTransportOrDefault())
+                .dispatchOnEventLoop(isDispatchOnEventLoop())
+                .proxyOutbound(getProxyOutboundOrDefault());
+
+        overrideIfPositive(server.getMaxInflight(), builder::maxInflight);
+        overrideIfPositive(server.getIdleTimeoutSeconds(), builder::inboundIdleTimeoutSeconds);
+        overrideIfPositive(server.getRequestIdleTimeoutSeconds(), builder::requestIdleTimeoutSeconds);
+        overrideIfPositive(server.getMaxWebSocketConnections(), builder::maxWebSocketConnections);
+        overrideIfPositive(server.getMaxSseConnections(), builder::maxSseConnections);
+        overrideIfPositive(server.getMaxStreamsPerIp(), builder::maxStreamsPerIp);
+        overrideIfPositive(server.getStreamConnectRatePerSecond(), builder::streamConnectRatePerSecond);
+        overrideIfPositive(server.getStreamConnectBurst(), builder::streamConnectBurst);
+        overrideIfPositive(proxy.getMaxConnectionsPerEventLoop(), builder::maxConnectionsPerEventLoop);
+        overrideIfPositive(proxy.getMaxPendingAcquires(), builder::maxPendingAcquires);
+        overrideIfPositive(proxy.getIdleTimeoutSeconds(), builder::outboundIdleTimeoutSeconds);
+        overrideIfPositive(proxy.getStreamIdleTimeoutSeconds(), builder::streamIdleTimeoutSeconds);
+        overrideIfPositive(proxy.getWebSocketMaxFramePayloadBytes(), builder::webSocketMaxFramePayloadBytes);
+        overrideIfPositive(proxy.getStreamRetryAfterSeconds(), builder::streamRetryAfterSeconds);
+
+        List<String> trusted = server.getTrustedProxies();
         if (trusted != null && !trusted.isEmpty()) {
-            System.setProperty(GatewaySystemProperties.TRUSTED_PROXIES, String.join(",", trusted));
+            builder.trustedProxies(trusted);
         }
+        return builder.build();
     }
 
-    private static void putIfPositive(String key, int value) {
+    private static void overrideIfPositive(int value, java.util.function.IntConsumer setter) {
         if (value > 0) {
-            System.setProperty(key, Integer.toString(value));
+            setter.accept(value);
         }
     }
 

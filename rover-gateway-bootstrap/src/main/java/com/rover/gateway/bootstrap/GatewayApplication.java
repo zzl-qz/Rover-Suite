@@ -2,6 +2,7 @@ package com.rover.gateway.bootstrap;
 
 import com.rover.gateway.bootstrap.config.GatewayConfig;
 import com.rover.gateway.bootstrap.config.GatewayConfigLoader;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteOverlayStore;
@@ -47,44 +48,39 @@ public class GatewayApplication {
         }
         log.info("discovery.type={}, routeCount={}", discoverySettings.getType(), routes.size());
 
-        // 出站实现
-        System.setProperty(
-                com.rover.gateway.core.config.GatewaySystemProperties.PROXY_OUTBOUND,
-                config.getProxyOutboundOrDefault()); // 指定使用netty还是jdk
-        System.setProperty(
-                com.rover.gateway.core.config.GatewaySystemProperties.IO_TRANSPORT,
-                config.getIoTransportOrDefault()); // 指定EventLoop模式
-        config.exportPositiveOverrides();
+        // 合并 YAML > -D > 默认值，生成显式强类型运行期选项（不再污染全局 System.properties）
+        GatewayOptions options = config.toGatewayOptions();
         log.info("proxy.outbound={}, connectTimeoutMillis={}, requestTimeoutMillis={}, maxConnectionsPerEventLoop={}, maxPendingAcquires={}, maxInflight={}, inboundIdleTimeoutSeconds={}, outboundIdleTimeoutSeconds={}",
-                config.getProxyOutboundOrDefault(),
+                options.proxyOutbound(),
                 config.getConnectTimeoutMillisOrDefault(),
                 config.getRequestTimeoutMillisOrDefault(),
-                config.getMaxConnectionsPerEventLoopOrDefault(),
-                config.getMaxPendingAcquiresOrDefault(),
-                config.getMaxInflightOrDefault(),
-                config.getInboundIdleTimeoutSecondsOrDefault(),
-                config.getOutboundIdleTimeoutSecondsOrDefault());
+                options.maxConnectionsPerEventLoop(),
+                options.maxPendingAcquires(),
+                options.maxInflight(),
+                options.inboundIdleTimeoutSeconds(),
+                options.outboundIdleTimeoutSeconds());
 
-        // 封装启动服务，内置接收前端HTTP请求+定时拉取NameSever实例信息的功能
-        GatewayHttpServer server = new GatewayHttpServer(
-                config.getPortOrDefault(),
-                routes,
-                config.getMaxContentLengthBytesOrDefault(),
-                config.getConnectTimeoutMillisOrDefault(),
-                config.getRequestTimeoutMillisOrDefault(),
-                config.toFilterSettings(),
-                discoverySettings,
-                config.getLoadBalanceStrategyOrDefault(),
-                config.toCorsSettings(),
-                config.getBindHostOrDefault(),
-                config.getAdminTokenOrDefault(),
-                config.isAdminEnabled(),
-                config.isMetricsEnabled(),
-                config.getMetricsWindowSecondsOrDefault(),
-                config.isTraceEnabled(),
-                config.getTraceSlowThresholdMillisOrDefault(),
-                config.getTraceSampleRateOrDefault(),
-                config.isDispatchOnEventLoop());
+        // 通过具名 Builder 装配启动服务，内置接收前端 HTTP 请求 + 定时拉取 Nameserver 实例信息
+        GatewayHttpServer server = GatewayHttpServer.builder(config.getPortOrDefault())
+                .routes(routes)
+                .maxContentLengthBytes(config.getMaxContentLengthBytesOrDefault())
+                .connectTimeoutMillis(config.getConnectTimeoutMillisOrDefault())
+                .requestTimeoutMillis(config.getRequestTimeoutMillisOrDefault())
+                .filterSettings(config.toFilterSettings())
+                .discoverySettings(discoverySettings)
+                .loadBalanceStrategy(config.getLoadBalanceStrategyOrDefault())
+                .corsSettings(config.toCorsSettings())
+                .bindHost(config.getBindHostOrDefault())
+                .adminToken(config.getAdminTokenOrDefault())
+                .adminEnabled(config.isAdminEnabled())
+                .metricsEnabled(config.isMetricsEnabled())
+                .metricsWindowSeconds(config.getMetricsWindowSecondsOrDefault())
+                .traceEnabled(config.isTraceEnabled())
+                .traceSlowThresholdMillis(config.getTraceSlowThresholdMillisOrDefault())
+                .traceSampleRate(config.getTraceSampleRateOrDefault())
+                .dispatchOnEventLoop(options.dispatchOnEventLoop())
+                .options(options)
+                .build();
 
         Runtime.getRuntime().addShutdownHook(new Thread(server::shutdown, "gateway-shutdown"));
         // 只对齐版本号：路由内容已由上一步决定，重启后报出的版本必须和重启前确认过的版本一致，

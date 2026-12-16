@@ -1,9 +1,10 @@
 package com.rover.gateway.core.server;
 
-import com.rover.gateway.core.config.GatewayRuntimeConfigManager;
 import com.rover.gateway.core.config.GatewayDefaults;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewayRuntimeConfigKeys;
-import com.rover.gateway.core.config.GatewaySystemProperties;
+import com.rover.gateway.core.config.GatewayRuntimeConfigManager;
+import com.rover.gateway.core.route.RouteOverlayStore;
 import com.rover.common.constants.ManageApiPaths;
 import com.rover.common.security.StrictSecurity;
 import com.rover.common.security.TokenAuth;
@@ -41,25 +42,11 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class GatewayHttpServer {
 
-    /** 业务线程池最小线程数。 */
     /**
      * 停机时排空 SSE / WebSocket 的总时限。各连接在前一半时间内随机错开结束（避免同一刻集体重连），
      * 后一半留给两端应答 Close。
      */
     private static final long STREAM_DRAIN_TIMEOUT_MILLIS = 3_000L;
-    private static final int MIN_BIZ_THREADS = 4;
-
-    /**
-     * 业务线程池默认大小：等于 CPU 核数（下限 4），可用 -Drover.gateway.bizThreads 覆盖。
-     * 异步转发模型下业务线程只做「收包 + 路由/发现/LB + 派发」，不阻塞等待上游，
-     * 所以无需按倍数放大，少量线程即可驱动极高并发，弱机器也不浪费线程栈内存。
-     */
-    private static final int DEFAULT_BIZ_THREADS =
-            Math.max(MIN_BIZ_THREADS, Runtime.getRuntime().availableProcessors());
-
-    /** 业务线程池实际大小（系统属性可覆盖）。 */
-    private static final int BIZ_THREADS =
-            Integer.getInteger(GatewaySystemProperties.BIZ_THREADS, DEFAULT_BIZ_THREADS);
 
     /** 监听端口。 */
     @Getter
@@ -82,6 +69,9 @@ public class GatewayHttpServer {
 
     /** true：业务 Handler 挂 EventLoop；false：挂 biz 池。有阻塞插件必须 false。 */
     private final boolean dispatchOnEventLoop;
+
+    /** 运行期传输、连接池与流控强类型配置。 */
+    private final GatewayOptions options;
 
     /** 服务发现客户端，STATIC 时为 NoopServiceDiscovery。 */
     private final ServiceDiscovery serviceDiscovery;
@@ -209,44 +199,60 @@ public class GatewayHttpServer {
                 GatewayDispatch.onEventLoop());
     }
 
-    /** 全参数构造（含 YAML 观测开关与 EventLoop 分发）。 */
-    public GatewayHttpServer(
-            int port,
-            List<RouteConfig> routes,
-            int maxContentLengthBytes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            String loadBalanceStrategy,
-            CorsSettings corsSettings,
-            String bindHost,
-            String adminToken,
-            boolean adminEnabled,
-            boolean metricsEnabled,
-            int metricsWindowSeconds,
-            boolean traceEnabled,
-            long traceSlowThresholdMillis,
-            double traceSampleRate,
-            boolean dispatchOnEventLoop) {
-        this.port = port;
-        this.bindHost = bindHost == null || bindHost.isBlank() ? GatewayDefaults.BIND_HOST : bindHost.trim();
-        this.adminToken = adminToken;
-        this.adminEnabled = adminEnabled;
-        this.maxContentLengthBytes = maxContentLengthBytes;
-        this.corsSettings = corsSettings == null ? new CorsSettings() : corsSettings;
-        this.dispatchOnEventLoop = dispatchOnEventLoop;
-        DiscoverySettings settings = discoverySettings == null
-                ? DiscoverySettings.staticDefaults() : discoverySettings;
+    /** 推荐使用 Builder 组装 GatewayHttpServer，避免多参数构造器重载。 */
+    public static Builder builder(int port) {
+        return new Builder(port);
+    }
+
+    private GatewayHttpServer(Builder builder) {
+        this.port = builder.port;
+        this.bindHost = builder.bindHost == null || builder.bindHost.isBlank()
+                ? GatewayDefaults.BIND_HOST : builder.bindHost.trim();
+        this.adminToken = builder.adminToken;
+        this.adminEnabled = builder.adminEnabled;
+        this.maxContentLengthBytes = builder.maxContentLengthBytes;
+        this.corsSettings = builder.corsSettings == null ? new CorsSettings() : builder.corsSettings;
+        this.options = builder.options == null ? GatewayOptions.fromSystemProperties() : builder.options;
+        this.dispatchOnEventLoop = builder.dispatchOnEventLoop != null
+                ? builder.dispatchOnEventLoop : this.options.dispatchOnEventLoop();
+        DiscoverySettings settings = builder.discoverySettings == null
+                ? DiscoverySettings.staticDefaults() : builder.discoverySettings;
         this.serviceDiscovery = ServiceDiscoveryLoader.load(settings);
 
-        String lbStrategy = loadBalanceStrategy == null || loadBalanceStrategy.isBlank()
+        String lbStrategy = builder.loadBalanceStrategy == null || builder.loadBalanceStrategy.isBlank()
                 ? LoadBalancer.ROUND_ROBIN
-                : loadBalanceStrategy.trim();
+                : builder.loadBalanceStrategy.trim();
+        GatewayRuntimeConfigManager configManager = seedRuntimeConfig(builder, lbStrategy);
+        this.runtime = new GatewayRuntime(
+                this.port,
+                builder.routes,
+                builder.connectTimeoutMillis,
+                builder.requestTimeoutMillis,
+                builder.filterSettings,
+                settings,
+                serviceDiscovery,
+                configManager,
+                this.adminToken,
+                new RouteOverlayStore(),
+                this.options);
+        // 插件在 Runtime 构造期间注册自己的配置，随后再读取 overlay 才能恢复插件已保存的值。
+        if (this.adminEnabled) {
+            configManager.loadOverlayIfPresent();
+        } else {
+            log.info("Admin 管理面已关闭，跳过 Gateway 运行时配置覆盖文件");
+        }
+        configManager.getApplier().bind(runtime);
+        // 把 overlay/当前值真正打进运行时（超时、过滤器、LB 与已装配插件）。
+        configManager.reapplyAll();
+    }
+
+    private static GatewayRuntimeConfigManager seedRuntimeConfig(Builder builder, String lbStrategy) {
+        FilterSettings filterSettings = builder.filterSettings;
         GatewayRuntimeConfigManager configManager = new GatewayRuntimeConfigManager();
         configManager.seed(GatewayRuntimeConfigKeys.FILTER_ENABLED, String.valueOf(
                 filterSettings == null || filterSettings.isEnabled()));
-        configManager.seed(GatewayRuntimeConfigKeys.REQUEST_TIMEOUT_MILLIS, String.valueOf(requestTimeoutMillis));
+        configManager.seed(GatewayRuntimeConfigKeys.REQUEST_TIMEOUT_MILLIS,
+                String.valueOf(builder.requestTimeoutMillis));
         configManager.seed(GatewayRuntimeConfigKeys.LOAD_BALANCE_STRATEGY, lbStrategy);
         RateLimitSettings rateLimit = filterSettings == null ? new RateLimitSettings() : filterSettings.getRateLimit();
         configManager.seed(GatewayRuntimeConfigKeys.RATE_LIMIT_ENABLED, String.valueOf(rateLimit.isEnabled()));
@@ -270,31 +276,54 @@ public class GatewayHttpServer {
         configManager.seed(GatewayRuntimeConfigKeys.CIRCUIT_BREAKER_RECOVERY, circuitBreaker.getRecovery());
         configManager.seed(GatewayRuntimeConfigKeys.RETRY_ENABLED,
                 String.valueOf(filterSettings != null && filterSettings.getRetry().isEnabled()));
-        configManager.seed(GatewayRuntimeConfigKeys.METRICS_ENABLED, String.valueOf(metricsEnabled));
-        configManager.seed(GatewayRuntimeConfigKeys.METRICS_WINDOW_SECONDS, String.valueOf(metricsWindowSeconds));
-        configManager.seed(GatewayRuntimeConfigKeys.TRACE_ENABLED, String.valueOf(traceEnabled));
+        configManager.seed(GatewayRuntimeConfigKeys.METRICS_ENABLED, String.valueOf(builder.metricsEnabled));
+        configManager.seed(GatewayRuntimeConfigKeys.METRICS_WINDOW_SECONDS,
+                String.valueOf(builder.metricsWindowSeconds));
+        configManager.seed(GatewayRuntimeConfigKeys.TRACE_ENABLED, String.valueOf(builder.traceEnabled));
         configManager.seed(GatewayRuntimeConfigKeys.TRACE_SLOW_THRESHOLD_MILLIS,
-                String.valueOf(traceSlowThresholdMillis));
-        configManager.seed(GatewayRuntimeConfigKeys.TRACE_SAMPLE_RATE, String.valueOf(traceSampleRate));
-        this.runtime = new GatewayRuntime(
-                port,
-                routes,
-                connectTimeoutMillis,
-                requestTimeoutMillis,
-                filterSettings,
-                settings,
-                serviceDiscovery,
-                configManager,
-                adminToken);
-        // 插件在 Runtime 构造期间注册自己的配置，随后再读取 overlay 才能恢复插件已保存的值。
-        if (adminEnabled) {
-            configManager.loadOverlayIfPresent();
-        } else {
-            log.info("Admin 管理面已关闭，跳过 Gateway 运行时配置覆盖文件");
-        }
-        configManager.getApplier().bind(runtime);
-        // 把 overlay/当前值真正打进运行时（超时、过滤器、LB 与已装配插件）。
-        configManager.reapplyAll();
+                String.valueOf(builder.traceSlowThresholdMillis));
+        configManager.seed(GatewayRuntimeConfigKeys.TRACE_SAMPLE_RATE, String.valueOf(builder.traceSampleRate));
+        return configManager;
+    }
+
+    /** 全参数构造（含 YAML 观测开关与 EventLoop 分发；新代码推荐使用 {@link #builder(int)}）。 */
+    public GatewayHttpServer(
+            int port,
+            List<RouteConfig> routes,
+            int maxContentLengthBytes,
+            int connectTimeoutMillis,
+            int requestTimeoutMillis,
+            FilterSettings filterSettings,
+            DiscoverySettings discoverySettings,
+            String loadBalanceStrategy,
+            CorsSettings corsSettings,
+            String bindHost,
+            String adminToken,
+            boolean adminEnabled,
+            boolean metricsEnabled,
+            int metricsWindowSeconds,
+            boolean traceEnabled,
+            long traceSlowThresholdMillis,
+            double traceSampleRate,
+            boolean dispatchOnEventLoop) {
+        this(builder(port)
+                .routes(routes)
+                .maxContentLengthBytes(maxContentLengthBytes)
+                .connectTimeoutMillis(connectTimeoutMillis)
+                .requestTimeoutMillis(requestTimeoutMillis)
+                .filterSettings(filterSettings)
+                .discoverySettings(discoverySettings)
+                .loadBalanceStrategy(loadBalanceStrategy)
+                .corsSettings(corsSettings)
+                .bindHost(bindHost)
+                .adminToken(adminToken)
+                .adminEnabled(adminEnabled)
+                .metricsEnabled(metricsEnabled)
+                .metricsWindowSeconds(metricsWindowSeconds)
+                .traceEnabled(traceEnabled)
+                .traceSlowThresholdMillis(traceSlowThresholdMillis)
+                .traceSampleRate(traceSampleRate)
+                .dispatchOnEventLoop(dispatchOnEventLoop));
     }
 
     /**
@@ -315,18 +344,14 @@ public class GatewayHttpServer {
     public void start() {
         serviceDiscovery.start();
 
-        IoTransport io = IoTransport.current();
+        IoTransport io = IoTransport.resolve(options.ioTransport());
         bossGroup = io.newGroup(1);
         workerGroup = io.newGroup(0);
         if (!dispatchOnEventLoop) {
-            bizGroup = new DefaultEventExecutorGroup(BIZ_THREADS);
+            bizGroup = new DefaultEventExecutorGroup(options.bizThreads());
         }
-        int inboundIdleSeconds = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.INBOUND_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.INBOUND_IDLE_TIMEOUT_SECONDS);
-        int requestIdleSeconds = GatewayDefaults.intPropertyOrDefault(
-                GatewaySystemProperties.REQUEST_IDLE_TIMEOUT_SECONDS,
-                GatewayDefaults.REQUEST_IDLE_TIMEOUT_SECONDS);
+        int inboundIdleSeconds = options.inboundIdleTimeoutSeconds();
+        int requestIdleSeconds = options.requestIdleTimeoutSeconds();
 
         try {
             ServerBootstrap bootstrap = new ServerBootstrap();
@@ -413,5 +438,55 @@ public class GatewayHttpServer {
             log.warn("关闭服务发现失败", ex);
         }
         runtime.close();
+    }
+
+    /** 具名建造器：替代多参数构造器重载，让启动装配一眼读懂。 */
+    public static final class Builder {
+        private final int port;
+        private List<RouteConfig> routes = List.of();
+        private int maxContentLengthBytes = GatewayDefaults.MAX_REQUEST_BODY_BYTES;
+        private int connectTimeoutMillis = HttpProxyClient.DEFAULT_CONNECT_TIMEOUT_MILLIS;
+        private int requestTimeoutMillis = HttpProxyClient.DEFAULT_REQUEST_TIMEOUT_MILLIS;
+        private FilterSettings filterSettings = new FilterSettings();
+        private DiscoverySettings discoverySettings = DiscoverySettings.staticDefaults();
+        private String loadBalanceStrategy = LoadBalancer.ROUND_ROBIN;
+        private CorsSettings corsSettings = new CorsSettings();
+        private String bindHost = GatewayDefaults.BIND_HOST;
+        private String adminToken;
+        private boolean adminEnabled = true;
+        private boolean metricsEnabled = true;
+        private int metricsWindowSeconds = GatewayDefaults.METRICS_WINDOW_SECONDS;
+        private boolean traceEnabled = true;
+        private long traceSlowThresholdMillis = GatewayDefaults.TRACE_SLOW_THRESHOLD_MILLIS;
+        private double traceSampleRate = GatewayDefaults.TRACE_SAMPLE_RATE;
+        private Boolean dispatchOnEventLoop;
+        private GatewayOptions options;
+
+        private Builder(int port) {
+            this.port = port;
+        }
+
+        public Builder routes(List<RouteConfig> value) { this.routes = value == null ? List.of() : value; return this; }
+        public Builder maxContentLengthBytes(int value) { this.maxContentLengthBytes = value; return this; }
+        public Builder connectTimeoutMillis(int value) { this.connectTimeoutMillis = value; return this; }
+        public Builder requestTimeoutMillis(int value) { this.requestTimeoutMillis = value; return this; }
+        public Builder filterSettings(FilterSettings value) { this.filterSettings = value; return this; }
+        public Builder discoverySettings(DiscoverySettings value) { this.discoverySettings = value; return this; }
+        public Builder loadBalanceStrategy(String value) { this.loadBalanceStrategy = value; return this; }
+        public Builder corsSettings(CorsSettings value) { this.corsSettings = value; return this; }
+        public Builder bindHost(String value) { this.bindHost = value; return this; }
+        public Builder adminToken(String value) { this.adminToken = value; return this; }
+        public Builder adminEnabled(boolean value) { this.adminEnabled = value; return this; }
+        public Builder metricsEnabled(boolean value) { this.metricsEnabled = value; return this; }
+        public Builder metricsWindowSeconds(int value) { this.metricsWindowSeconds = value; return this; }
+        public Builder traceEnabled(boolean value) { this.traceEnabled = value; return this; }
+        public Builder traceSlowThresholdMillis(long value) { this.traceSlowThresholdMillis = value; return this; }
+        public Builder traceSampleRate(double value) { this.traceSampleRate = value; return this; }
+        public Builder dispatchOnEventLoop(boolean value) { this.dispatchOnEventLoop = value; return this; }
+        public Builder options(GatewayOptions value) { this.options = value; return this; }
+
+        public GatewayHttpServer build() {
+            return new GatewayHttpServer(this);
+        }
     }
 }
