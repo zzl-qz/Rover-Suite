@@ -8,13 +8,16 @@ import com.rover.gateway.bootstrap.config.GatewayConfig.NacosProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.CircuitBreakerProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.HealthCheckProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.OtlpProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.ProxyProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RateLimitProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteConditionProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteTargetProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.ServerProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.SniCertProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.TlsProperties;
 import com.rover.gateway.core.config.GatewayDefaults;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
@@ -37,6 +40,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntConsumer;
 
 /**
  * Gateway YAML → core 运行时对象（CORS / Filter / Route / Discovery / PluginConfigs）。
@@ -46,6 +50,46 @@ public final class GatewayConfigMapper {
     private static final String NAMESERVER_ADDRESS_CONFIG = "discovery.nameserver.address";
 
     private GatewayConfigMapper() {
+    }
+
+    /** 按 {@code YAML > -D > 默认值} 合并生成不可变运行期配置，不污染全局系统属性。 */
+    static GatewayOptions toGatewayOptions(GatewayConfig config) {
+        ServerProperties server = config.gatewayProperties().getServer();
+        ProxyProperties proxy = config.gatewayProperties().getProxy();
+        GatewayOptions.Builder builder = GatewayOptions.fromSystemProperties().toBuilder()
+                .ioTransport(config.getIoTransportOrDefault())
+                .dispatchOnEventLoop(config.isDispatchOnEventLoop())
+                .proxyOutbound(config.getProxyOutboundOrDefault());
+
+        overrideIfPositive(server.getWorkerThreads(), builder::workerThreads);
+        overrideIfPositive(server.getMaxInflight(), builder::maxInflight);
+        overrideIfPositive(server.getIdleTimeoutSeconds(), builder::inboundIdleTimeoutSeconds);
+        overrideIfPositive(server.getRequestIdleTimeoutSeconds(), builder::requestIdleTimeoutSeconds);
+        overrideIfPositive(server.getMaxWebSocketConnections(), builder::maxWebSocketConnections);
+        overrideIfPositive(server.getMaxSseConnections(), builder::maxSseConnections);
+        overrideIfPositive(server.getMaxStreamsPerIp(), builder::maxStreamsPerIp);
+        overrideIfPositive(server.getStreamConnectRatePerSecond(), builder::streamConnectRatePerSecond);
+        overrideIfPositive(server.getStreamConnectBurst(), builder::streamConnectBurst);
+        overrideIfPositive(proxy.getMaxConnectionsPerEventLoop(), builder::maxConnectionsPerEventLoop);
+        overrideIfPositive(proxy.getMaxPendingAcquires(), builder::maxPendingAcquires);
+        overrideIfPositive(proxy.getIdleTimeoutSeconds(), builder::outboundIdleTimeoutSeconds);
+        overrideIfPositive(proxy.getStreamIdleTimeoutSeconds(), builder::streamIdleTimeoutSeconds);
+        overrideIfPositive(proxy.getWebSocketMaxFramePayloadBytes(), builder::webSocketMaxFramePayloadBytes);
+        overrideIfPositive(proxy.getStreamRetryAfterSeconds(), builder::streamRetryAfterSeconds);
+
+        List<String> trusted = server.getTrustedProxies();
+        if (trusted != null && !trusted.isEmpty()) {
+            builder.trustedProxies(trusted);
+        }
+        builder.storage(config.toStorageConfig());
+        builder.pluginConfigs(toPluginConfigs(config));
+        return builder.build();
+    }
+
+    private static void overrideIfPositive(int value, IntConsumer setter) {
+        if (value > 0) {
+            setter.accept(value);
+        }
     }
 
     static CorsSettings toCorsSettings(GatewayConfig config) {

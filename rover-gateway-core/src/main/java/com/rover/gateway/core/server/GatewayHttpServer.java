@@ -58,6 +58,10 @@ public class GatewayHttpServer {
      */
     private static final long STREAM_DRAIN_TIMEOUT_MILLIS = 3_000L;
 
+    /** 自动推断 Worker EventLoop 线程数的上下限：避免高核数机器按 Netty 默认 2*CPU 过度抢占。 */
+    static final int MIN_AUTO_WORKER_THREADS = 2;
+    static final int MAX_AUTO_WORKER_THREADS = 16;
+
     /** 监听端口。 */
     @Getter
     private final int port;
@@ -367,13 +371,26 @@ public class GatewayHttpServer {
         outboundTlsHolder.reload(newSettings);
     }
 
+    /** 按配置解析 Worker EventLoop 线程数：>0 使用显式值，==0 自动收敛至 [2, 16]。 */
+    static int resolveWorkerThreads(int configured) {
+        return resolveWorkerThreads(configured, Runtime.getRuntime().availableProcessors());
+    }
+
+    static int resolveWorkerThreads(int configured, int availableProcessors) {
+        if (configured > 0) {
+            return configured;
+        }
+        return Math.min(Math.max(MIN_AUTO_WORKER_THREADS, availableProcessors), MAX_AUTO_WORKER_THREADS);
+    }
+
     /** 启动服务发现、Netty 服务端并开始监听。 */
     public void start() {
         serviceDiscovery.start();
 
         IoTransport io = IoTransport.resolve(options.ioTransport());
+        int workerThreads = resolveWorkerThreads(options.workerThreads());
         bossGroup = io.newGroup(1);
-        workerGroup = io.newGroup(0);
+        workerGroup = io.newGroup(workerThreads);
         if (!dispatchOnEventLoop) {
             bizGroup = new DefaultEventExecutorGroup(options.bizThreads());
         }
@@ -393,11 +410,11 @@ public class GatewayHttpServer {
 
             serverChannel = bootstrap.bind(bindHost, port).sync().channel();
             warnIfAdminTokenBlank();
-            log.info("Rover Gateway {} server listening on {}:{}, ioTransport={}, discovery={}, "
+            log.info("Rover Gateway {} server listening on {}:{}, ioTransport={}, workerThreads={}, discovery={}, "
                             + "tlsEnabled={}, http2Enabled={}, adminEnabled={}, dispatchOnEventLoop={}, "
                             + "inboundIdleTimeoutSeconds={}, requestIdleTimeoutSeconds={}, managePrefix={}",
                     isTlsEnabled() ? "HTTPS" : "HTTP", bindHost, port, io.name().toLowerCase(),
-                    runtime.getDiscoveryType(), isTlsEnabled(),
+                    workerThreads, runtime.getDiscoveryType(), isTlsEnabled(),
                     isTlsEnabled() && sniCertRegistry.currentSettings().http2Enabled(),
                     adminEnabled, dispatchOnEventLoop, inboundIdleSeconds, requestIdleSeconds,
                     adminEnabled ? ManageApiPaths.PREFIX : "disabled");

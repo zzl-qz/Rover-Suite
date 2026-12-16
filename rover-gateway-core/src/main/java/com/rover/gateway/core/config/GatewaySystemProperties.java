@@ -8,6 +8,8 @@ public final class GatewaySystemProperties {
     private GatewaySystemProperties() {
     }
 
+    /** Netty Worker EventLoop 线程数；0 表示按 CPU 核数自动收敛（范围 2~16）。 */
+    public static final String WORKER_THREADS = "rover.gateway.workerThreads";
     public static final String BIZ_THREADS = "rover.gateway.bizThreads";
     public static final String MAX_INFLIGHT = "rover.gateway.maxInflight";
     public static final String MAX_CONNECTIONS_PER_EVENT_LOOP =

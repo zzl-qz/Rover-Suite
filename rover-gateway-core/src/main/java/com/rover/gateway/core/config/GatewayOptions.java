@@ -41,9 +41,10 @@ public record GatewayOptions(
         List<String> trustedProxies,
         DatabaseConfig storage,
         Map<String, Map<String, Map<String, Object>>> pluginConfigs,
-        List<RoutePluginFactory> customPlugins) {
+        List<RoutePluginFactory> customPlugins,
+        int workerThreads) {
 
-    /** 兼容旧 22 参构造器（未配置 pluginConfigs / customPlugins）。 */
+    /** 兼容旧 22 参构造器（未配置 pluginConfigs / customPlugins / workerThreads）。 */
     public GatewayOptions(
             String ioTransport,
             int bizThreads,
@@ -73,7 +74,42 @@ public record GatewayOptions(
                 maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
                 streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
                 streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
-                Map.of(), List.of());
+                Map.of(), List.of(), 0);
+    }
+
+    /** 兼容旧 24 参构造器（未配置 workerThreads，默认 0=自动收敛）。 */
+    public GatewayOptions(
+            String ioTransport,
+            int bizThreads,
+            int maxInflight,
+            int inboundIdleTimeoutSeconds,
+            int requestIdleTimeoutSeconds,
+            boolean dispatchOnEventLoop,
+            String proxyOutbound,
+            int maxConnectionsPerEventLoop,
+            int maxPendingAcquires,
+            int outboundIdleTimeoutSeconds,
+            int streamIdleTimeoutSeconds,
+            int maxSseConnections,
+            int maxWebSocketConnections,
+            int webSocketMaxFramePayloadBytes,
+            long streamDrainJitterMillis,
+            long streamReconcileIntervalMillis,
+            int maxStreamsPerIp,
+            int streamConnectRatePerSecond,
+            int streamConnectBurst,
+            int streamRetryAfterSeconds,
+            List<String> trustedProxies,
+            DatabaseConfig storage,
+            Map<String, Map<String, Map<String, Object>>> pluginConfigs,
+            List<RoutePluginFactory> customPlugins) {
+        this(ioTransport, bizThreads, maxInflight, inboundIdleTimeoutSeconds, requestIdleTimeoutSeconds,
+                dispatchOnEventLoop, proxyOutbound, maxConnectionsPerEventLoop, maxPendingAcquires,
+                outboundIdleTimeoutSeconds, streamIdleTimeoutSeconds, maxSseConnections,
+                maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
+                streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
+                streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
+                pluginConfigs, customPlugins, 0);
     }
 
     public GatewayOptions {
@@ -108,6 +144,7 @@ public record GatewayOptions(
         trustedProxies = trustedProxies == null ? List.of() : List.copyOf(trustedProxies);
         pluginConfigs = copyPluginConfigs(pluginConfigs);
         customPlugins = customPlugins == null || customPlugins.isEmpty() ? List.of() : List.copyOf(customPlugins);
+        workerThreads = Math.max(0, workerThreads);
     }
 
     /** 全出厂默认值，不读取任何 JVM 系统属性。 */
@@ -122,6 +159,7 @@ public record GatewayOptions(
     public static GatewayOptions fromSystemProperties() {
         return builder()
                 .ioTransport(System.getProperty(GatewaySystemProperties.IO_TRANSPORT, "auto"))
+                .workerThreads(Integer.getInteger(GatewaySystemProperties.WORKER_THREADS, 0))
                 .bizThreads(GatewayDefaults.intPropertyOrDefault(
                         GatewaySystemProperties.BIZ_THREADS, GatewayDefaults.defaultBizThreads()))
                 .maxInflight(GatewayDefaults.intPropertyOrDefault(
@@ -284,6 +322,7 @@ public record GatewayOptions(
         private DatabaseConfig storage;
         private Map<String, Map<String, Map<String, Object>>> pluginConfigs = Map.of();
         private List<RoutePluginFactory> customPlugins = new ArrayList<>();
+        private int workerThreads = 0;
 
         private Builder() {
         }
@@ -313,10 +352,16 @@ public record GatewayOptions(
             this.storage = source.storage;
             this.pluginConfigs = source.pluginConfigs;
             this.customPlugins = new ArrayList<>(source.customPlugins);
+            this.workerThreads = source.workerThreads;
         }
 
         public Builder ioTransport(String value) {
             this.ioTransport = value;
+            return this;
+        }
+
+        public Builder workerThreads(int value) {
+            this.workerThreads = value;
             return this;
         }
 
@@ -456,7 +501,7 @@ public record GatewayOptions(
                     maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
                     streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
                     streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
-                    pluginConfigs, customPlugins);
+                    pluginConfigs, customPlugins, workerThreads);
         }
     }
 }

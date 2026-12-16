@@ -67,6 +67,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     private final GatewayManageApi manageApi;
     private final int maxBodyBytes;
     private final int requestIdleTimeoutSeconds;
+    /** 连接级入站请求超时槽位缓存：同一条 Keep-Alive 连接热路径无需反复查 channel.attr。 */
+    private InboundRequestStall.Watch stallWatch;
 
     public GatewayHttpServerHandler(GatewayRuntime runtime) {
         this(runtime, true);
@@ -127,6 +129,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             exchange.body().abort();
             releaseOccupy(ctx.channel());
         }
+        stallWatch = null;
+        InboundRequestStall.unregister(ctx.channel());
         runtime.getMetricsRegistry().connectionClosed();
         super.channelInactive(ctx);
     }
@@ -184,7 +188,10 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             return;
         }
 
-        InboundRequestStall.arm(ctx.channel(), requestIdleTimeoutSeconds);
+        // FullHttpRequest 已含完整报文，无需挂接半包超时监控。
+        if (!(request instanceof LastHttpContent)) {
+            armRequestStall(ctx.channel());
+        }
 
         // 管理口请求：等完整 body 到达后再同步交给 GatewayManageApi
         if (requestPath.startsWith(GatewayManageApi.PREFIX)) {
@@ -287,7 +294,9 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         boolean traceOn = runtime.getTraceSettings().isEnabled();
         context.setTraceEnabled(traceOn);
         attachTraceId(request, context, traceOn);
-        context.markPhase(TracePhase.RECEIVE.phaseName(), System.nanoTime() - context.getStartNanos());
+        if (traceOn) {
+            context.markPhase(TracePhase.RECEIVE.phaseName(), System.nanoTime() - context.getStartNanos());
+        }
 
         InboundExchange exchange = new InboundExchange(requestPath, request, false, context);
         ctx.channel().attr(INBOUND).set(exchange);
@@ -336,9 +345,9 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             return;
         }
         if (last) {
-            InboundRequestStall.cancel(ctx.channel());
+            cancelRequestStall(ctx.channel());
         } else {
-            InboundRequestStall.arm(ctx.channel(), requestIdleTimeoutSeconds);
+            armRequestStall(ctx.channel());
         }
         if (last && exchange.manage) {
             finishManage(ctx, exchange);
@@ -406,7 +415,7 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
 
     /** body 超限：413 写完关连接。pipe.abort 会拆已经转出去的上游，别让后端干等。 */
     private void rejectTooLarge(ChannelHandlerContext ctx, InboundExchange exchange) {
-        InboundRequestStall.cancel(ctx.channel());
+        cancelRequestStall(ctx.channel());
         ctx.channel().attr(DRAIN).set(Boolean.TRUE);
         if (exchange.context != null && !exchange.context.isCompleted()) {
             exchange.context.writeText(
@@ -420,6 +429,29 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         } else {
             ctx.close();
         }
+    }
+
+    private void armRequestStall(Channel channel) {
+        if (requestIdleTimeoutSeconds <= 0) {
+            return;
+        }
+        InboundRequestStall.Watch watch = stallWatch;
+        if (watch == null) {
+            watch = InboundRequestStall.watchFor(channel);
+            stallWatch = watch;
+        }
+        if (watch != null) {
+            watch.arm(requestIdleTimeoutSeconds);
+        }
+    }
+
+    private void cancelRequestStall(Channel channel) {
+        InboundRequestStall.Watch watch = stallWatch;
+        if (watch != null) {
+            watch.cancel();
+            return;
+        }
+        InboundRequestStall.cancel(channel);
     }
 
     private void clearInbound(ChannelHandlerContext ctx) {

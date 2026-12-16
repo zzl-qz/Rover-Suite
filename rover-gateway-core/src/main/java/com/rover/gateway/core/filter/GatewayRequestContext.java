@@ -58,11 +58,13 @@ public class GatewayRequestContext implements RequestContext {
     private final long startNanos;
     private final long startMillis;
 
-    /** 过滤器之间共享的自定义属性，比如鉴权结果、traceId 等。 */
-    private final Map<String, Object> attributes = new HashMap<>();
+    /** 懒分配的过滤器共享属性（鉴权结果、traceId 等）；首次写入或显式取 Map 时才初始化。 */
+    @Getter(AccessLevel.NONE)
+    private Map<String, Object> attributes;
 
-    /** 链路时间线阶段耗时（纳秒），按标记顺序排列。 */
-    private final List<Phase> phases = new ArrayList<>();
+    /** 懒分配的链路时间线阶段耗时（纳秒），按标记顺序排列；未标记时保持 null，热路径零分配。 */
+    @Getter(AccessLevel.NONE)
+    private List<Phase> phases;
 
     /** false 时 markPhase 空转，热路径不往 phases 里塞。 */
     @Setter
@@ -71,7 +73,7 @@ public class GatewayRequestContext implements RequestContext {
     /**
      * 记录一个处理阶段耗时。
      *
-     * @param name     阶段名（receive/route/proxy/write）
+     * @param name      阶段名（receive/route/proxy/write）
      * @param costNanos 该阶段耗时（纳秒）
      */
     public void markPhase(String name, long costNanos) {
@@ -81,11 +83,17 @@ public class GatewayRequestContext implements RequestContext {
         if (costNanos < 0) {
             costNanos = 0;
         }
+        if (phases == null) {
+            phases = new ArrayList<>(INITIAL_PHASES_CAPACITY);
+        }
         phases.add(new Phase(name, costNanos));
     }
 
     /** 所有已标记阶段耗时之和（纳秒），用于计算剩余写回耗时。 */
     public long phaseCostSumNanos() {
+        if (phases == null || phases.isEmpty()) {
+            return 0L;
+        }
         long sum = 0;
         for (Phase phase : phases) {
             sum += phase.costNanos;
@@ -95,7 +103,10 @@ public class GatewayRequestContext implements RequestContext {
 
     /** 阶段耗时列表（毫秒，供时间线组装）。 */
     public List<RequestTrace.Phase> phaseCostsMillis() {
-        List<RequestTrace.Phase> result = new ArrayList<>();
+        if (phases == null || phases.isEmpty()) {
+            return List.of();
+        }
+        List<RequestTrace.Phase> result = new ArrayList<>(phases.size());
         for (Phase phase : phases) {
             result.add(new RequestTrace.Phase(phase.name, phase.costNanos / 1_000_000));
         }
@@ -124,7 +135,9 @@ public class GatewayRequestContext implements RequestContext {
     private String failurePhase = "UNKNOWN";
     private String rejectReason;
     private boolean responseComplete = true;
-    private final List<ResponseObservation.Attempt> attempts = new ArrayList<>();
+    /** 懒分配的上游尝试记录列表；短路响应（mock/限流/鉴权拒绝）零分配。 */
+    @Getter(AccessLevel.NONE)
+    private List<ResponseObservation.Attempt> attempts;
     private final AtomicBoolean metricsRecorded = new AtomicBoolean();
     private final AtomicBoolean streamStartedNotified = new AtomicBoolean();
     private Runnable onStreamStarted;
@@ -149,10 +162,18 @@ public class GatewayRequestContext implements RequestContext {
 
     public synchronized void recordAttempt(String hostPort, RouteTarget target,
                                            com.rover.gateway.core.proxy.HttpProxyClient.ProxyResult result) {
+        if (attempts == null) {
+            attempts = new ArrayList<>(INITIAL_ATTEMPTS_CAPACITY);
+        }
         attempts.add(new com.rover.gateway.core.trace.ResponseObservation.Attempt(hostPort,
                 target == null ? null : target.serviceName(),
                 target == null ? null : target.group(), result.statusCode(),
                 result.responseOrigin(), result.failurePhase(), result.upstreamCostMillis(), result.responseComplete()));
+    }
+
+    /** 返回上游尝试记录列表（只读）；无转发尝试时零分配返回 {@link List#of()}。 */
+    public synchronized List<ResponseObservation.Attempt> getAttempts() {
+        return attempts == null ? List.of() : Collections.unmodifiableList(attempts);
     }
 
     public synchronized void completeProxy(com.rover.gateway.core.proxy.HttpProxyClient.ProxyResult result) {
@@ -213,6 +234,9 @@ public class GatewayRequestContext implements RequestContext {
     private static final String ORIGIN_GATEWAY = "GATEWAY";
     private static final String PHASE_FILTER = "FILTER";
     private static final String PHASE_INTERNAL = "INTERNAL";
+    private static final int INITIAL_ATTRIBUTES_CAPACITY = 4;
+    private static final int INITIAL_PHASES_CAPACITY = 4;
+    private static final int INITIAL_ATTEMPTS_CAPACITY = 2;
     private static final int INITIAL_HEADER_OPS_CAPACITY = 4;
 
     /** 请求是否已经结束。跨 EventLoop / 业务线程，必须原子，避免两头各写一份响应。 */
@@ -282,10 +306,21 @@ public class GatewayRequestContext implements RequestContext {
         return Math.max(0, (end - startNanos) / 1_000_000);
     }
 
+    /**
+     * 返回共享属性表（可变映射，兼容外部直接读写契约）；首次访问时才懒初始化。
+     * 热路径读取优先使用 {@link #getAttribute(String)} 以避免无谓分配。
+     */
+    public Map<String, Object> getAttributes() {
+        if (attributes == null) {
+            attributes = new HashMap<>(INITIAL_ATTRIBUTES_CAPACITY);
+        }
+        return attributes;
+    }
+
     /** @param key 属性名 @return 属性值，不存在时 null */
     @Override
     public Object getAttribute(String key) {
-        return attributes.get(key);
+        return attributes == null ? null : attributes.get(key);
     }
 
     /** 读取请求头，Netty Headers 已经提供大小写不敏感匹配。 */
@@ -444,6 +479,9 @@ public class GatewayRequestContext implements RequestContext {
     /** 写入过滤器共享属性。 */
     @Override
     public void setAttribute(String key, Object value) {
+        if (attributes == null) {
+            attributes = new HashMap<>(INITIAL_ATTRIBUTES_CAPACITY);
+        }
         attributes.put(key, value);
     }
 

@@ -41,6 +41,7 @@ import java.util.Set;
 final class GatewayConfigValidator {
 
     private static final String NAMESERVER_ADDRESS_CONFIG = "discovery.nameserver.address";
+    private static final int MAX_WORKER_THREADS = 256;
     private static final BigInteger MIN_INT_VALUE = BigInteger.valueOf(Integer.MIN_VALUE);
     private static final BigInteger MAX_INT_VALUE = BigInteger.valueOf(Integer.MAX_VALUE);
 
@@ -55,6 +56,7 @@ final class GatewayConfigValidator {
         validateNotNegative("proxy.requestTimeoutMillis", gateway.getProxy().getRequestTimeoutMillis());
         validateNotNegative("proxy.maxConnectionsPerEventLoop", gateway.getProxy().getMaxConnectionsPerEventLoop());
         validateNotNegative("proxy.maxPendingAcquires", gateway.getProxy().getMaxPendingAcquires());
+        validateWorkerThreads(gateway.getServer().getWorkerThreads());
         validateNotNegative("server.maxInflight", gateway.getServer().getMaxInflight());
         validateNotNegative("server.idleTimeoutSeconds", gateway.getServer().getIdleTimeoutSeconds());
         validateNotNegative("server.maxWebSocketConnections", gateway.getServer().getMaxWebSocketConnections());
@@ -110,6 +112,13 @@ final class GatewayConfigValidator {
         if (port <= 0 || port > 65535) {
             throw new IllegalStateException("Gateway 端口配置非法：" + port);
         }
+    }
+
+    private static void validateWorkerThreads(int workerThreads) {
+        Checks.isTrue(workerThreads >= 0 && workerThreads <= MAX_WORKER_THREADS,
+                () -> new IllegalStateException(
+                        "Gateway 配置 server.workerThreads 必须在 0~" + MAX_WORKER_THREADS
+                                + " 之间：" + workerThreads));
     }
 
     private static void validateStorage(GatewayConfig config) {

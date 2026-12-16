@@ -124,39 +124,20 @@ public class GatewayConfig {
                         GatewayDefaults.STREAM_IDLE_TIMEOUT_SECONDS));
     }
 
+    /** YAML > -D > 默认 0（按 CPU 自动收敛至 [2, 16]）。 */
+    public int getWorkerThreadsOrDefault() {
+        int yaml = gatewayProperties().getServer().getWorkerThreads();
+        if (yaml > 0) {
+            return yaml;
+        }
+        return Math.max(0, Integer.getInteger(GatewaySystemProperties.WORKER_THREADS, 0));
+    }
+
     /**
      * 按 {@code YAML > -D > 默认值} 合并生成不可变运行期配置，不再向全局 {@code System.properties} 回写。
      */
     public GatewayOptions toGatewayOptions() {
-        ServerProperties server = gatewayProperties().getServer();
-        ProxyProperties proxy = gatewayProperties().getProxy();
-        GatewayOptions.Builder builder = GatewayOptions.fromSystemProperties().toBuilder()
-                .ioTransport(getIoTransportOrDefault())
-                .dispatchOnEventLoop(isDispatchOnEventLoop())
-                .proxyOutbound(getProxyOutboundOrDefault());
-
-        overrideIfPositive(server.getMaxInflight(), builder::maxInflight);
-        overrideIfPositive(server.getIdleTimeoutSeconds(), builder::inboundIdleTimeoutSeconds);
-        overrideIfPositive(server.getRequestIdleTimeoutSeconds(), builder::requestIdleTimeoutSeconds);
-        overrideIfPositive(server.getMaxWebSocketConnections(), builder::maxWebSocketConnections);
-        overrideIfPositive(server.getMaxSseConnections(), builder::maxSseConnections);
-        overrideIfPositive(server.getMaxStreamsPerIp(), builder::maxStreamsPerIp);
-        overrideIfPositive(server.getStreamConnectRatePerSecond(), builder::streamConnectRatePerSecond);
-        overrideIfPositive(server.getStreamConnectBurst(), builder::streamConnectBurst);
-        overrideIfPositive(proxy.getMaxConnectionsPerEventLoop(), builder::maxConnectionsPerEventLoop);
-        overrideIfPositive(proxy.getMaxPendingAcquires(), builder::maxPendingAcquires);
-        overrideIfPositive(proxy.getIdleTimeoutSeconds(), builder::outboundIdleTimeoutSeconds);
-        overrideIfPositive(proxy.getStreamIdleTimeoutSeconds(), builder::streamIdleTimeoutSeconds);
-        overrideIfPositive(proxy.getWebSocketMaxFramePayloadBytes(), builder::webSocketMaxFramePayloadBytes);
-        overrideIfPositive(proxy.getStreamRetryAfterSeconds(), builder::streamRetryAfterSeconds);
-
-        List<String> trusted = server.getTrustedProxies();
-        if (trusted != null && !trusted.isEmpty()) {
-            builder.trustedProxies(trusted);
-        }
-        builder.storage(toStorageConfig());
-        builder.pluginConfigs(GatewayConfigMapper.toPluginConfigs(this));
-        return builder.build();
+        return GatewayConfigMapper.toGatewayOptions(this);
     }
 
     /**
@@ -185,12 +166,6 @@ public class GatewayConfig {
         }
         return DatabaseConfig.resolve(storage.getType(), storage.getPath(), storage.getUrl(),
                 storage.getUsername(), storage.getPassword(), storage.getMaxPoolSize());
-    }
-
-    private static void overrideIfPositive(int value, java.util.function.IntConsumer setter) {
-        if (value > 0) {
-            setter.accept(value);
-        }
     }
 
     public String getProxyOutboundOrDefault() {
@@ -515,6 +490,8 @@ public class GatewayConfig {
         private boolean dispatchOnEventLoop = false;
         /** auto / nio / epoll / kqueue。auto 有原生库就用。 */
         private String ioTransport = "auto";
+        /** Netty Worker EventLoop 线程数。0=自动收敛 min(max(2, CPU), 16)，允许 0~256，也可 -Drover.gateway.workerThreads */
+        private int workerThreads;
         /** 在途闸门。0=默认 max(64, CPU×8)，也可 -Drover.gateway.maxInflight */
         private int maxInflight;
         /** 入站读空闲超时（秒）。0=默认 60 */
