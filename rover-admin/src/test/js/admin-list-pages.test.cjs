@@ -249,3 +249,22 @@ test('formatters fmtCompactTime formats today as HH:mm and older dates as MM-DD 
     const expectedOlder = `${pad(olderSample.getMonth() + 1)}-${pad(olderSample.getDate())} 14:30`;
     assert.equal(fmtCompactTime(olderSample.getTime()), expectedOlder);
 });
+
+test('events sorts newest-first defensively and configs filters by keyword', async () => {
+    const eventsState = page('events', async () => [
+        { timestampMillis: 1000, type: 'REGISTER', serviceName: 'old-svc' },
+        { timestampMillis: 3000, type: 'PUSH', serviceName: 'new-svc' },
+        { timestampMillis: 2000, type: 'UNREGISTER', serviceName: 'mid-svc' },
+    ]);
+    await eventsState.fetchEvents();
+    assert.deepEqual(Array.from(eventsState.events, e => e.serviceName), ['new-svc', 'mid-svc', 'old-svc']);
+
+    const cfgState = page('configs', async () => []);
+    cfgState.configs = [
+        { component: 'gateway', key: 'gateway.trace.sampleRate', description: '采样率', value: '0', _saved: '0' },
+        { component: 'nameserver', key: 'ns.heartbeat.timeout', description: '心跳超时', value: '5000', _saved: '5000' },
+    ];
+    cfgState.configSearch = 'samplerate';
+    assert.equal(cfgState.configGroups[0].items.length, 1);
+    assert.equal(cfgState.configGroups[1].items.length, 0);
+});

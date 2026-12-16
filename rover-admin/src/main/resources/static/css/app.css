@@ -403,8 +403,8 @@ code {
 }
 
 .comp-box.down { background: var(--pill-negative-bg); border-color: #f4c6c2; }
-.comp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-.comp-head strong { font-size: 14px; font-weight: 600; }
+.comp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.comp-head strong { font-size: 14px; font-weight: 600; white-space: nowrap; }
 
 .comp-kv { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; font-size: 12.5px; }
 .comp-kv div { display: flex; justify-content: space-between; gap: 8px; }
@@ -438,10 +438,17 @@ code {
 .table td { font-variant-numeric: tabular-nums; color: var(--text); }
 .table .num-col { text-align: right; font-variant-numeric: tabular-nums; }
 .table .time-col { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.table .w-actions { width: 120px; }
+.table .w-actions { width: 1%; min-width: 178px; }
 /* 保持 table-cell：设成 flex 会脱离表格布局，行高撑开时这一格的底线就和整行错位 */
-.row-actions { white-space: nowrap; text-align: right; }
-.row-actions .btn + .btn { margin-left: 6px; }
+.row-actions { text-align: right; }
+.row-actions-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 5px;
+    max-width: 220px;
+}
+.nowrap { white-space: nowrap; }
 .route-isolation { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); white-space: normal; color: var(--text); text-align: left; }
 .route-isolation.warn { border-color: #ecd194; background: var(--pill-warning-bg); }
 .route-isolation small { display: block; color: var(--muted); margin-top: 3px; }
@@ -472,7 +479,8 @@ code {
     margin-bottom: 14px;
 }
 
-.field label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 5px; }
+.field label:not(.switch) { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-bottom: 5px; }
+.field label.switch { display: inline-flex; align-items: center; margin-bottom: 0; font-size: 12px; }
 .field input,
 .field textarea {
     width: 100%;
@@ -713,7 +721,7 @@ code {
 .jvm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .jvm-body { display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
 .jvm-row { display: flex; align-items: center; gap: 10px; }
-.jvm-row > span { width: 52px; color: var(--muted); flex-shrink: 0; }
+.jvm-row > span { width: 96px; color: var(--muted); flex-shrink: 0; white-space: nowrap; }
 .jvm-row > b { min-width: 70px; font-family: var(--mono); font-weight: 500; font-variant-numeric: tabular-nums; }
 .jvm-row > em { font-style: normal; color: var(--muted); font-size: 11.5px; min-width: 90px; }
 .jvm-row .bar { flex: 1; height: 5px; background: var(--wash); border-radius: 0; overflow: hidden; }
@@ -728,7 +736,8 @@ code {
     border-radius: var(--radius-sm);
     font: inherit;
     font-size: 13px;
-    width: 220px;
+    width: 260px;
+    max-width: 100%;
     color: var(--text);
     background: var(--surface);
     transition: border-color 0.14s;
@@ -861,21 +870,32 @@ code {
 }
 .wb-group-title:first-child { padding-top: 4px; }
 .wb-session {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    transition: background 0.14s, border-color 0.14s;
+}
+.wb-session:hover { background: var(--raised); }
+.wb-session.on { background: var(--active); border-color: rgba(27, 108, 128, 0.25); }
+.wb-session.editing { background: var(--raised); border-color: var(--accent); padding: 7px 8px; }
+.wb-session-main {
     display: flex;
     flex-direction: column;
     gap: 4px;
     width: 100%;
     text-align: left;
-    border: 1px solid transparent;
-    border-radius: 7px;
+    border: 0;
     background: transparent;
     padding: 8px 10px;
     font: inherit;
     cursor: pointer;
-    transition: background 0.14s, border-color 0.14s;
+    min-width: 0;
 }
-.wb-session:hover { background: var(--raised); }
-.wb-session.on { background: var(--active); border-color: rgba(27, 108, 128, 0.25); }
+.wb-session-main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
 .wb-session-title {
     font-size: 13px;
     font-weight: 600;
@@ -883,8 +903,59 @@ code {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    padding-right: 40px;
 }
 .wb-session.on .wb-session-title { color: var(--accent); }
+.wb-session-ops {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.14s;
+}
+.wb-session:hover .wb-session-ops,
+.wb-session.on .wb-session-ops,
+.wb-session:focus-within .wb-session-ops {
+    opacity: 1;
+    pointer-events: auto;
+}
+.wb-session-op {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.wb-session-op svg { width: 12px; height: 12px; stroke: currentColor; stroke-width: 1.6; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.wb-session-op:hover:not(:disabled) { background: var(--surface); border-color: var(--border); color: var(--text); }
+.wb-session-op.danger:hover:not(:disabled) { background: var(--pill-negative-bg); border-color: #ebb9b5; color: var(--negative); }
+.wb-session-op:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.wb-session-rename { display: flex; flex-direction: column; gap: 6px; }
+.wb-rename-input {
+    width: 100%;
+    height: 28px;
+    padding: 4px 8px;
+    border: 1px solid var(--control);
+    border-radius: 5px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+}
+.wb-rename-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+.wb-rename-actions { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
 .wb-session-row {
     display: flex;
     align-items: center;
@@ -1890,7 +1961,7 @@ code {
 
 .dash-grid {
     display: grid;
-    grid-template-columns: 1.55fr 1fr;
+    grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
     gap: var(--gap);
     align-items: start;
 }
@@ -2027,6 +2098,7 @@ code {
     border-radius: var(--radius-sm);
     background: var(--accent-soft);
     color: var(--accent);
+    white-space: nowrap;
 }
 .chip-btn {
     border: 1px solid var(--line);
@@ -2085,11 +2157,13 @@ code {
 }
 
 /* ============ 配置卡片 ============ */
-.config-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.config-filter-bar { margin-bottom: 0; }
+.config-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.config-grid > .card { min-width: 0; }
 .config-row {
     display: grid;
-    grid-template-columns: 1.2fr 1fr;
-    gap: 16px;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 14px;
     padding: 13px 0;
     border-bottom: 1px solid var(--rule);
     transition: background 0.14s;
@@ -2102,8 +2176,12 @@ code {
     border-left: 3px solid var(--accent);
     border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
+.config-meta, .config-control { min-width: 0; }
+.config-meta { overflow-wrap: anywhere; }
 .config-key { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
 .config-control { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.config-control .nice-select,
+.config-control .text-input { min-width: 0; width: 100%; max-width: 240px; }
 .config-actions { display: flex; gap: 6px; }
 select,
 .nice-select {
@@ -2116,6 +2194,7 @@ select,
     font: inherit;
     font-size: 13px;
     color: var(--text);
+    max-width: 100%;
     background-color: var(--surface);
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%235a6268' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
@@ -2124,7 +2203,7 @@ select,
     cursor: pointer;
     transition: border-color 0.14s, background-color 0.14s;
 }
-.nice-select { min-width: 180px; }
+.nice-select { min-width: 160px; }
 select:hover:not(:disabled),
 .nice-select:hover:not(:disabled) { border-color: #aeb8c0; }
 select:focus,
@@ -2139,9 +2218,13 @@ select:disabled,
     font: inherit;
     font-size: 13px;
     color: var(--text);
-    min-width: 180px;
+    max-width: 100%;
     background: var(--surface);
     transition: border-color 0.14s;
+}
+.text-input { min-width: 0; width: 100%; max-width: 240px; }
+@media (max-width: 1360px) {
+    .config-grid { grid-template-columns: 1fr; }
 }
 .text-input:hover:not(:disabled),
 .num-wrap input:hover:not(:disabled) { border-color: #aeb8c0; }
@@ -2313,6 +2396,18 @@ select:disabled,
 .model-kv span { color: var(--muted); flex-shrink: 0; }
 .model-kv b { font-family: var(--mono); font-weight: 500; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .model-kv > div.wide { grid-column: 1 / -1; }
+.model-path-btn {
+    max-width: 78%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid transparent;
+    font-size: 12px;
+}
+.model-path-btn:hover { background: var(--surface); border-color: var(--accent); }
 .ok-text { color: var(--ok); }
 .bad-text { color: var(--danger); }
 .warn-text { color: var(--warn); }
@@ -2330,7 +2425,7 @@ select:disabled,
 }
 
 /* ============ 插件中心与路由插件编排 ============ */
-.route-plugins-cell { max-width: 280px; }
+.route-plugins-cell { max-width: 220px; }
 .drawer.drawer-wide { width: 680px; }
 
 .plugin-tpl-grid {

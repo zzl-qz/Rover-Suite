@@ -67,10 +67,10 @@ test('workbench modules satisfy line caps, zero XSS sinks, and unique composed e
             seenMethods.add(key);
         }
     }
-    assert.equal(Object.keys(page.data()).length, 57);
+    assert.equal(Object.keys(page.data()).length, 60);
     assert.equal(Object.keys(page.computed).length, 7);
     assert.equal(Object.keys(page.watch).length, 4);
-    assert.equal(Object.keys(page.methods).length, 138);
+    assert.equal(Object.keys(page.methods).length, 144);
 });
 
 test('helpers module formats durations, diff tables, progress states, and request context', () => {
@@ -217,6 +217,67 @@ test('sessions module groups sessions, sends prompts, and reuses 409 running tas
     assert.equal(toasts.length, 1);
     assert.equal(toasts[0].type, 'success');
     assert.ok(toasts[0].msg.includes('abcdef12'));
+});
+
+test('sessions module renames via PATCH and deletes via DELETE with 409 error handling', async () => {
+    const calls = [];
+    let blockDelete = false;
+    const { state } = loadWorkbench({
+        api: async (url, options = {}) => {
+            calls.push({ url, method: options.method || 'GET', body: options.body });
+            if (options.method === 'PATCH') {
+                return { sessionId: 's1', title: JSON.parse(options.body).title };
+            }
+            if (options.method === 'DELETE') {
+                if (blockDelete) {
+                    const err = new Error('存在执行中的任务，暂不可删除');
+                    err.status = 409;
+                    throw err;
+                }
+                return { sessionId: 's1', deleted: true };
+            }
+            return {};
+        },
+    });
+    const toasts = [];
+    state.toast = (type, msg) => toasts.push({ type, msg });
+    state.wbSessions = [{ sessionId: 's1', title: '旧标题' }, { sessionId: 's2', title: '其他会话' }];
+    state.wbActiveSessionId = 's1';
+    state.wbSession = { sessionId: 's1', title: '旧标题' };
+
+    state.wbStartRename(state.wbSessions[0]);
+    state.wbRenameTitle = '订单超时排查';
+    await state.wbCommitRename(state.wbSessions[0]);
+    assert.equal(state.wbSessions[0].title, '订单超时排查');
+    assert.equal(state.wbSession.title, '订单超时排查');
+    assert.equal(state.wbRenamingSessionId, '');
+    assert.ok(calls.some(c => c.method === 'PATCH' && c.url === '/api/agent/sessions/s1'));
+
+    blockDelete = true;
+    await state.wbDeleteSession(state.wbSessions[0]);
+    assert.equal(state.wbSessions.length, 2);
+    assert.match(state.wbError, /执行中的任务/);
+
+    blockDelete = false;
+    await state.wbDeleteSession(state.wbSessions[0]);
+    assert.equal(state.wbSessions.length, 1);
+    assert.equal(state.wbActiveSessionId, '');
+    assert.equal(state.wbSession, null);
+    assert.ok(calls.some(c => c.method === 'DELETE' && c.url === '/api/agent/sessions/s1'));
+
+    // Operations target sync and mode localization
+    state.wbAutoCandidates = [
+        { routeId: 'r1', targets: [{ serviceName: 'svc-a', group: 'v1', weight: 100 }] },
+        { routeId: 'r2', targets: [{ serviceName: 'svc-b', group: 'v2', weight: 50 }] },
+    ];
+    state.wbAutoRouteId = 'r1';
+    state.wbSyncAutoTarget();
+    assert.equal(state.wbAutoTargetKey, 'svc-a:v1');
+    state.wbAutoRouteId = 'r2';
+    state.wbSyncAutoTarget();
+    assert.equal(state.wbAutoTargetKey, 'svc-b:v2');
+    assert.equal(state.wbAutonomyModeLabel('REQUIRE_APPROVAL'), '按人工审批');
+    assert.equal(state.wbAutonomyModeLabel('PREAUTHORIZED'), '已预授权自动处置');
 });
 
 test('timeline module merges conversation turns, collapses intermediate broadcasts, and summarizes evidence', () => {

@@ -34,6 +34,9 @@
             return {
                 wbSessions: [],
                 wbSessionSearch: '',
+                wbRenamingSessionId: '',
+                wbRenameTitle: '',
+                wbSessionBusyId: '',
                 wbSideTab: 'inspect',
                 wbSideOpen: true,
                 wbActiveSessionId: '',

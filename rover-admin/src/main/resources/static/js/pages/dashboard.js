@@ -2,6 +2,7 @@
 window.RoverAdminPages = window.RoverAdminPages || {};
 window.RoverAdminPages.dashboard = {
     data() {
+        const raw = (typeof Vue !== 'undefined' && typeof Vue.markRaw === 'function') ? Vue.markRaw : (v => v);
         return {
             liveRange: 60,
             live: null,
@@ -9,7 +10,7 @@ window.RoverAdminPages.dashboard = {
             liveInFlight: false,
             selectedRouteId: null,
             jvmHistory: { gateway: [], nameserver: [] },
-            charts: { qps: null, status: null },
+            charts: raw({ qps: null, status: null }),
         };
     },
 
@@ -81,8 +82,9 @@ window.RoverAdminPages.dashboard = {
             this.fetchLive();
         },
         disposeCharts() {
+            const raw = (typeof Vue !== 'undefined' && typeof Vue.markRaw === 'function') ? Vue.markRaw : (v => v);
             Object.values(this.charts).forEach(c => c && c.dispose());
-            this.charts = { qps: null, status: null };
+            this.charts = raw({ qps: null, status: null });
         },
         async fetchLive(force = false) {
             // 非仪表盘或后台标签页：不打 Gateway/NS live，砍掉无观察者时的下游成本；暂停态仅手动刷新才拉取
@@ -147,11 +149,12 @@ window.RoverAdminPages.dashboard = {
             }).join(' ');
         },
         initCharts() {
+            const raw = (typeof Vue !== 'undefined' && typeof Vue.markRaw === 'function') ? Vue.markRaw : (v => v);
             if (!this.charts.qps && document.getElementById('chart-qps')) {
-                this.charts.qps = echarts.init(document.getElementById('chart-qps'));
+                this.charts.qps = raw(echarts.init(document.getElementById('chart-qps')));
             }
             if (!this.charts.status && document.getElementById('chart-status')) {
-                this.charts.status = echarts.init(document.getElementById('chart-status'));
+                this.charts.status = raw(echarts.init(document.getElementById('chart-status')));
             }
             this.updateCharts();
         },
@@ -169,7 +172,7 @@ window.RoverAdminPages.dashboard = {
             const peak = this.qpsPeak;
             const idle = peak <= 0;
             chart.setOption({
-                grid: { left: 52, right: 16, top: 16, bottom: 28 },
+                grid: { left: 52, right: 16, top: 30, bottom: 28 },
                 // 无流量：明确空态，别留 0～5 大网格让人以为上限只有 5
                 title: idle ? {
                     text: `近 ${this.liveRange} 秒无请求`,

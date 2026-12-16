@@ -7,13 +7,20 @@ window.RoverAdminPages.configs = {
             configsError: null,
             configBusyKey: null,
             configsRequest: 0,
+            configSearch: '',
         };
     },
 
     computed: {
         configGroups() {
-            const gateway = this.configs.filter(c => c.component === 'gateway');
-            const nameserver = this.configs.filter(c => c.component === 'nameserver');
+            const kw = String(this.configSearch || '').trim().toLowerCase();
+            const matches = (c) => {
+                if (!kw) return true;
+                const hay = `${c.key || ''} ${c.description || ''} ${c.component || ''}`.toLowerCase();
+                return hay.includes(kw);
+            };
+            const gateway = this.configs.filter(c => c.component === 'gateway' && matches(c));
+            const nameserver = this.configs.filter(c => c.component === 'nameserver' && matches(c));
             return [
                 { component: 'gateway', title: 'Gateway', items: gateway },
                 { component: 'nameserver', title: 'Nameserver', items: nameserver },

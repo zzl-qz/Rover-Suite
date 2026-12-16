@@ -369,6 +369,76 @@
                     if (typeof this.toast === 'function') this.toast('error', '复制会话 ID 失败');
                 }
             },
+
+            wbStartRename(session) {
+                if (!session || !session.sessionId || this.wbSessionBusyId) return;
+                this.wbRenamingSessionId = session.sessionId;
+                this.wbRenameTitle = session.title || '';
+                this.$nextTick(() => {
+                    const input = this.$refs.wbRenameInput;
+                    const el = Array.isArray(input) ? input[0] : input;
+                    if (el && typeof el.focus === 'function') { el.focus(); if (el.select) el.select(); }
+                });
+            },
+
+            wbCancelRename() {
+                this.wbRenamingSessionId = '';
+                this.wbRenameTitle = '';
+            },
+
+            async wbCommitRename(session) {
+                if (!session || this.wbRenamingSessionId !== session.sessionId || this.wbSessionBusyId) return;
+                const title = String(this.wbRenameTitle || '').trim();
+                if (!title) { this.wbError = '会话标题不能为空。'; return; }
+                if (title.length > 60) { this.wbError = '会话标题不能超过 60 个字符。'; return; }
+                this.wbSessionBusyId = session.sessionId;
+                this.wbError = null;
+                try {
+                    const updated = await RoverAdminApi.api(
+                        '/api/agent/sessions/' + encodeURIComponent(session.sessionId),
+                        { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title }) });
+                    const nextTitle = (updated && updated.title) || title;
+                    this.wbSessions = this.wbSessions.map(s => (s.sessionId === session.sessionId ? Object.assign({}, s, { title: nextTitle }) : s));
+                    if (this.wbSession && this.wbSession.sessionId === session.sessionId) {
+                        this.wbSession = Object.assign({}, this.wbSession, { title: nextTitle });
+                    }
+                    this.wbCancelRename();
+                    if (typeof this.toast === 'function') this.toast('success', '会话已重命名');
+                } catch (e) {
+                    const msg = (e && e.message) || '重命名会话失败';
+                    this.wbError = msg;
+                    if (typeof this.toast === 'function') this.toast('error', msg);
+                } finally {
+                    this.wbSessionBusyId = '';
+                }
+            },
+
+            async wbDeleteSession(session) {
+                if (!session || !session.sessionId || this.wbSessionBusyId) return;
+                if (typeof confirm === 'function' && !confirm(`确定删除会话「${session.title || session.sessionId.slice(0, 8)}」吗？删除后无法恢复。`)) return;
+                this.wbSessionBusyId = session.sessionId;
+                this.wbError = null;
+                try {
+                    await RoverAdminApi.api('/api/agent/sessions/' + encodeURIComponent(session.sessionId), { method: 'DELETE' });
+                    if (this.wbRenamingSessionId === session.sessionId) this.wbCancelRename();
+                    this.wbSessions = this.wbSessions.filter(s => s.sessionId !== session.sessionId);
+                    if (this.wbActiveSessionId === session.sessionId) {
+                        this.wbCloseStream();
+                        this.wbActiveSessionId = '';
+                        resetConversationState(this);
+                        this.wbActions = [];
+                        this.wbConfigActions = [];
+                        this.wbEffectVerifications = {};
+                    }
+                    if (typeof this.toast === 'function') this.toast('success', '会话已删除');
+                } catch (e) {
+                    const msg = (e && e.message) || '删除会话失败';
+                    this.wbError = msg;
+                    if (typeof this.toast === 'function') this.toast('error', msg);
+                } finally {
+                    this.wbSessionBusyId = '';
+                }
+            },
         },
     };
 })();

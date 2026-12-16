@@ -64,6 +64,25 @@
                 return candidate ? (candidate.targets || []).filter(target => target.weight > 0) : [];
             },
 
+            wbSyncAutoTarget() {
+                const targets = this.wbAutoTargets();
+                const currentValid = targets.some(item => (item.serviceName + ':' + item.group) === this.wbAutoTargetKey);
+                if (!currentValid) {
+                    this.wbAutoTargetKey = targets.length ? (targets[0].serviceName + ':' + targets[0].group) : '';
+                }
+            },
+
+            wbAutonomyModeLabel(mode) {
+                const labels = {
+                    REQUIRE_APPROVAL: '按人工审批',
+                    PREAUTHORIZED: '已预授权自动处置',
+                    LIMITED_AUTONOMOUS: '受限自动处置',
+                    DEGRADED: '已降级 · 人工审批',
+                    WRITES_STOPPED: '已停写',
+                };
+                return labels[mode] || mode || '按人工审批';
+            },
+
             async wbLoadOperatorState(force) {
                 if (!force && Date.now() - (this._wbOperatorRefreshAt || 0) < OPERATOR_REFRESH_COOLDOWN_MILLIS) return;
                 this._wbOperatorRefreshAt = Date.now();
@@ -110,11 +129,11 @@
                     this.wbAutoPolicies = Array.isArray(policies) ? policies : [];
                     this.wbAutoCandidates = Array.isArray(candidates) ? candidates : [];
                     this.wbAutonomyHealth = health || null;
-                    if (!this.wbAutoRouteId && this.wbAutoCandidates.length) {
+                    if ((!this.wbAutoRouteId || !this.wbAutoCandidates.some(item => item.routeId === this.wbAutoRouteId))
+                        && this.wbAutoCandidates.length) {
                         this.wbAutoRouteId = this.wbAutoCandidates[0].routeId;
-                        const target = (this.wbAutoCandidates[0].targets || []).find(item => item.weight > 0);
-                        if (target) this.wbAutoTargetKey = target.serviceName + ':' + target.group;
                     }
+                    this.wbSyncAutoTarget();
                     this.wbAutoPolicyError = '';
                 } catch (error) {
                     this.wbAutonomyHealth = null;

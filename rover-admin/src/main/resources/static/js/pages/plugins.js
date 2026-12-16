@@ -629,7 +629,10 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                     this.toast('error', e.message);
                 }
             },
-            jumpToRoutesFromPlugins() {
+            jumpToRoutesFromPlugins(routeQuery) {
+                if (routeQuery !== undefined && routeQuery !== null && typeof routeQuery !== 'object') {
+                    this.routeSearch = String(routeQuery);
+                }
                 if (typeof this.switchPage === 'function') {
                     this.switchPage('routes');
                 }
