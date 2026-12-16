@@ -5,10 +5,16 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const vm = require('node:vm');
 
-const source = readFileSync(join(__dirname, '../../main/resources/static/js/pages/workbench.js'), 'utf8');
+const WORKBENCH_PARTS = ['helpers.js', 'stream.js', 'sessions.js', 'timeline.js', 'approvals.js', 'operations.js'];
+const workbenchDir = join(__dirname, '../../main/resources/static/js/pages/workbench');
+const sources = [
+    ...WORKBENCH_PARTS.map(file => readFileSync(join(workbenchDir, file), 'utf8')),
+    readFileSync(join(__dirname, '../../main/resources/static/js/pages/workbench.js'), 'utf8'),
+];
 function workbench(api) {
     const context = { window: {}, document: { hidden: false }, RoverAdminApi: { api }, setTimeout, clearTimeout };
-    vm.runInNewContext(source, context);
+    vm.createContext(context);
+    for (const source of sources) vm.runInContext(source, context);
     const page = context.window.RoverAdminPages.workbench;
     const state = page.data();
     for (const [key, method] of Object.entries(page.methods)) state[key] = method.bind(state);
