@@ -17,7 +17,9 @@ import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.server.CorsSettings;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import lombok.Data;
 
 /**
@@ -253,6 +255,11 @@ public class GatewayConfig {
         return GatewayConfigMapper.toRouteConfigs(this);
     }
 
+    /** 把配置的可复用插件组合（pluginConfigs）转换为防御性深拷贝副本。 */
+    public Map<String, Map<String, Map<String, Object>>> toPluginConfigs() {
+        return GatewayConfigMapper.toPluginConfigs(this);
+    }
+
     public DiscoverySettings toDiscoverySettings() {
         return GatewayConfigMapper.toDiscoverySettings(this);
     }
@@ -274,6 +281,7 @@ public class GatewayConfig {
         fill(gateway::getMetrics, gateway::setMetrics, MetricsProperties::new);
         fill(gateway::getTrace, gateway::setTrace, TraceProperties::new);
         fill(gateway::getStorage, gateway::setStorage, StorageProperties::new);
+        fill(gateway::getPluginConfigs, gateway::setPluginConfigs, LinkedHashMap::new);
         return gateway;
     }
 
@@ -324,6 +332,8 @@ public class GatewayConfig {
         private MetricsProperties metrics = new MetricsProperties();
         private TraceProperties trace = new TraceProperties();
         private StorageProperties storage = new StorageProperties();
+        /** 可复用命名插件组合（模板）：key 为组合 ID，value 为 插件名 -> 插件参数表。 */
+        private Map<String, Map<String, Map<String, Object>>> pluginConfigs = new LinkedHashMap<>();
         private List<RouteProperties> routes = new ArrayList<>();
     }
 
@@ -506,6 +516,10 @@ public class GatewayConfig {
         private Integer requestTimeoutMillis;
         /** 本路由 SSE/WS 无数据期间的超时（秒）；不写沿用 proxy.streamIdleTimeoutSeconds，0=不限制 */
         private Integer streamIdleTimeoutSeconds;
+        /** 可选：引用的可复用插件组合 ID（对应 rover.gateway.pluginConfigs 下的键）。 */
+        private String pluginConfigId;
+        /** 路由级插件编排配置：key 为插件名，value 为该插件参数表；与 pluginConfigId 合并时以内联配置优先。 */
+        private Map<String, Map<String, Object>> plugins = new LinkedHashMap<>();
     }
 
     /** 路由的一个版本目标：注册中心里的某个服务 + 分组，以及它在该路由上的权重。 */

@@ -21,14 +21,15 @@ import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.server.CorsSettings;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Gateway YAML → core 运行时对象（CORS / Filter / Route / Discovery）。
+ * Gateway YAML → core 运行时对象（CORS / Filter / Route / Discovery / PluginConfigs）。
  */
-final class GatewayConfigMapper {
+public final class GatewayConfigMapper {
 
     private static final String NAMESERVER_ADDRESS_CONFIG = "discovery.nameserver.address";
 
@@ -126,9 +127,34 @@ final class GatewayConfigMapper {
             routeConfig.setStripPrefix(config.resolveStripPrefix(route));
             routeConfig.setRequestTimeoutMillis(route.getRequestTimeoutMillis());
             routeConfig.setStreamIdleTimeoutSeconds(route.getStreamIdleTimeoutSeconds());
+            routeConfig.setPluginConfigId(trimToNull(route.getPluginConfigId()));
+            routeConfig.setPlugins(copyPlugins(route.getPlugins()));
             routeConfigs.add(routeConfig);
         }
         return routeConfigs;
+    }
+
+    /**
+     * 将 YAML 中定义的可复用插件组合（{@code rover.gateway.pluginConfigs}）深拷贝为防御性副本，
+     * 避免调用方修改结果后污染原始配置对象。
+     */
+    public static Map<String, Map<String, Map<String, Object>>> toPluginConfigs(GatewayConfig config) {
+        Map<String, Map<String, Map<String, Object>>> copied = new LinkedHashMap<>();
+        if (config == null) {
+            return copied;
+        }
+        Map<String, Map<String, Map<String, Object>>> source = config.gatewayProperties().getPluginConfigs();
+        if (source == null || source.isEmpty()) {
+            return copied;
+        }
+        for (Map.Entry<String, Map<String, Map<String, Object>>> entry : source.entrySet()) {
+            String bundleId = trimToNull(entry.getKey());
+            if (bundleId == null) {
+                continue;
+            }
+            copied.put(bundleId, copyPlugins(entry.getValue()));
+        }
+        return copied;
     }
 
     /** YAML 的版本目标转 core 值对象；serviceName 为空的项直接丢弃。 */
@@ -195,5 +221,57 @@ final class GatewayConfigMapper {
             }
         }
         return copy;
+    }
+
+    static Map<String, Map<String, Object>> copyPlugins(Map<String, Map<String, Object>> source) {
+        Map<String, Map<String, Object>> copied = new LinkedHashMap<>();
+        if (source == null || source.isEmpty()) {
+            return copied;
+        }
+        for (Map.Entry<String, Map<String, Object>> entry : source.entrySet()) {
+            String pluginName = trimToNull(entry.getKey());
+            if (pluginName == null) {
+                continue;
+            }
+            copied.put(pluginName, copyPluginMap(entry.getValue()));
+        }
+        return copied;
+    }
+
+    private static Map<String, Object> copyPluginMap(Map<String, Object> source) {
+        Map<String, Object> copied = new LinkedHashMap<>();
+        if (source == null || source.isEmpty()) {
+            return copied;
+        }
+        for (Map.Entry<String, Object> entry : source.entrySet()) {
+            copied.put(entry.getKey(), deepCopyPluginValue(entry.getValue()));
+        }
+        return copied;
+    }
+
+    private static Object deepCopyPluginValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            Map<Object, Object> copied = new LinkedHashMap<>(map.size());
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                copied.put(entry.getKey(), deepCopyPluginValue(entry.getValue()));
+            }
+            return copied;
+        }
+        if (value instanceof Collection<?> items) {
+            List<Object> copied = new ArrayList<>(items.size());
+            for (Object item : items) {
+                copied.add(deepCopyPluginValue(item));
+            }
+            return copied;
+        }
+        return value;
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 }
