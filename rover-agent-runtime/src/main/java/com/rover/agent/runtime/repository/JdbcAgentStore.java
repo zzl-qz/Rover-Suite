@@ -101,8 +101,7 @@ import org.slf4j.LoggerFactory;
 public final class JdbcAgentStore implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(JdbcAgentStore.class);
-    private static final ObjectMapper JSON = new ObjectMapper()
-            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    private static final ObjectMapper JSON = AgentJdbcTemplate.JSON;
     private static final String INTERRUPTED = "Admin 重启，调查已中断";
     /** 重启恢复用语：提交前就断了，网关一定没收到写请求。 */
     private static final String RESTART_NOT_SUBMITTED = "Admin 重启，这条变更在提交前中断：Gateway 未被改动，可以重新发起";
@@ -112,24 +111,15 @@ public final class JdbcAgentStore implements AutoCloseable {
     /** 重启恢复用语：回滚没发出去，权重还是变更后的值。 */
     private static final String RESTART_ROLLBACK_NOT_SUBMITTED = "Admin 重启，回滚在提交前中断："
             + "当前权重仍是变更后的值，可以重试回滚";
-    private static final TypeReference<List<Hypothesis>> HYPOTHESES = new TypeReference<>() { };
-    private static final TypeReference<List<String>> STRINGS = new TypeReference<>() { };
-    private static final TypeReference<Map<String, String>> METADATA = new TypeReference<>() { };
-    private static final TypeReference<List<AgentCapability>> CAPABILITIES = new TypeReference<>() { };
-    private static final TypeReference<List<RecallChoice>> RECALLS = new TypeReference<>() { };
-
-    private static final Pattern ADD_COLUMN_IF_NOT_EXISTS = Pattern.compile(
-            "(?i)^ALTER\\s+TABLE\\s+(\\w+)\\s+ADD\\s+COLUMN\\s+IF\\s+NOT\\s+EXISTS\\s+(\\w+)\\s+(.+)$");
-    private static final Pattern CREATE_INDEX_IF_NOT_EXISTS = Pattern.compile(
-            "(?i)^CREATE\\s+(UNIQUE\\s+)?INDEX\\s+IF\\s+NOT\\s+EXISTS\\s+(\\w+)\\s+ON\\s+(\\w+)\\s*\\((.+)\\)$");
-    private static final Pattern CREATE_TABLE_NAME = Pattern.compile(
-            "(?i)^CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(\\w+)\\s*\\(");
-    private static final Pattern FK_CLAUSE = Pattern.compile(
-            "(?i)FOREIGN\\s+KEY\\s*\\(.+$");
+    private static final TypeReference<List<Hypothesis>> HYPOTHESES = AgentJdbcTemplate.HYPOTHESES;
+    private static final TypeReference<List<String>> STRINGS = AgentJdbcTemplate.STRINGS;
+    private static final TypeReference<List<AgentCapability>> CAPABILITIES = AgentJdbcTemplate.CAPABILITIES;
+    private static final TypeReference<List<RecallChoice>> RECALLS = AgentJdbcTemplate.RECALLS;
 
     private final DatabaseConfig dbConfig;
     private final SqlDialect dialect;
     private final Connection connection;
+    private final AgentJdbcTemplate jdbc;
     private final Sessions sessions = new Sessions();
     private final Messages messages = new Messages();
     private final Incidents incidents = new Incidents();
@@ -154,7 +144,8 @@ public final class JdbcAgentStore implements AutoCloseable {
         this.dialect = SqlDialect.forType(config.type());
         try {
             connection = RoverDataSource.openDirectConnection(config);
-            migrate();
+            jdbc = new AgentJdbcTemplate(connection, this);
+            AgentSchemaMigrations.migrate(connection, dialect);
             recoverJobs();
             recoverActionCommands();
             recoverInterrupted();
@@ -480,7 +471,7 @@ public final class JdbcAgentStore implements AutoCloseable {
     /** 当前 schema 版本；迁移只前进不回退，启动日志与诊断都看它。 */
     public synchronized int schemaVersion() {
         try {
-            return currentVersion();
+            return AgentSchemaMigrations.currentVersion(connection);
         } catch (SQLException ex) {
             throw new IllegalStateException("读取 schema 版本失败", ex);
         }
@@ -606,8 +597,12 @@ public final class JdbcAgentStore implements AutoCloseable {
     }
 
     public synchronized boolean healthy() {
-        try { return connection.isValid(2) && currentVersion() == MIGRATIONS.get(MIGRATIONS.size() - 1).version(); }
-        catch (SQLException ex) { return false; }
+        try {
+            return connection.isValid(2)
+                    && AgentSchemaMigrations.currentVersion(connection) == AgentSchemaMigrations.latestVersion();
+        } catch (SQLException ex) {
+            return false;
+        }
     }
 
     public com.rover.agent.runtime.timeline.JdbcChangeTimeline timeline() {
@@ -2066,574 +2061,6 @@ public final class JdbcAgentStore implements AutoCloseable {
                            String resultLimitationsJson, String resultHypothesesJson, long createdAtMillis,
                            long completedAtMillis) { }
 
-    // ---------------------------------------------------------------- 迁移
-
-    /** 一条外键：约束名 + 所属表 + 建约束语句（表要先建好，因此不能写在 CREATE TABLE 里）。 */
-    private record ForeignKey(String name, String table, String sql) { }
-
-    /** 一条索引：只需名字与建索引语句——判存在性时按名字扫全部 agent 表。 */
-    private record Index(String name, String sql) { }
-
-    private record Migration(int version, String description, List<String> statements,
-                             List<ForeignKey> foreignKeys, List<Index> indexes) { }
-
-    /**
-     * 按版本执行 Schema 迁移；v2 删除旧 JSON 快照表。
-     * 索引与外键先检查元数据，保证部分 DDL 已执行后可重试。
-     */
-    private static final List<Migration> MIGRATIONS = List.of(
-            new Migration(1, "agent aggregate v1: session / message / incident / task / step / evidence",
-                    List.of(
-                            "CREATE TABLE IF NOT EXISTS agent_session ("
-                                    + "session_id VARCHAR(64) PRIMARY KEY, "
-                                    + "user_id VARCHAR(128), "
-                                    + "title VARCHAR(255), "
-                                    + "active_incident_id VARCHAR(64), "
-                                    + "status VARCHAR(32) NOT NULL, "
-                                    + "created_at BIGINT NOT NULL, "
-                                    + "last_active_at BIGINT NOT NULL)",
-                            "CREATE TABLE IF NOT EXISTS agent_message ("
-                                    + "seq BIGINT AUTO_INCREMENT PRIMARY KEY, "
-                                    + "message_id VARCHAR(64) NOT NULL, "
-                                    + "session_id VARCHAR(64) NOT NULL, "
-                                    + "role VARCHAR(32) NOT NULL, "
-                                    + "content TEXT NOT NULL, "
-                                    + "related_task_id VARCHAR(64), "
-                                    + "created_at BIGINT NOT NULL)",
-                            "CREATE TABLE IF NOT EXISTS agent_incident ("
-                                    + "incident_id VARCHAR(64) PRIMARY KEY, "
-                                    + "session_id VARCHAR(64) NOT NULL, "
-                                    + "origin VARCHAR(32) NOT NULL, "
-                                    + "status VARCHAR(32) NOT NULL, "
-                                    + "title VARCHAR(255), "
-                                    + "summary TEXT, "
-                                    + "target_type VARCHAR(32), "
-                                    + "target_key VARCHAR(255), "
-                                    + "time_from BIGINT, "
-                                    + "time_to BIGINT, "
-                                    + "created_at BIGINT NOT NULL, "
-                                    + "updated_at BIGINT NOT NULL, "
-                                    + "version BIGINT NOT NULL)",
-                            "CREATE TABLE IF NOT EXISTS agent_task ("
-                                    + "task_id VARCHAR(64) PRIMARY KEY, "
-                                    + "session_id VARCHAR(64) NOT NULL, "
-                                    + "incident_id VARCHAR(64), "
-                                    + "task_type VARCHAR(32) NOT NULL, "
-                                    + "status VARCHAR(32) NOT NULL, "
-                                    + "question TEXT, "
-                                    + "path VARCHAR(512), "
-                                    + "target_type VARCHAR(32), "
-                                    + "target_key VARCHAR(255), "
-                                    + "current_stage VARCHAR(48), "
-                                    + "clarification TEXT, "
-                                    + "error_message TEXT, "
-                                    + "plan_json TEXT, "
-                                    + "executed_json TEXT, "
-                                    + "recalls_json TEXT, "
-                                    + "result_summary TEXT, "
-                                    + "result_confidence VARCHAR(32), "
-                                    + "result_ai_analysis TEXT, "
-                                    + "result_limitations_json TEXT, "
-                                    + "result_hypotheses_json TEXT, "
-                                    + "created_at BIGINT NOT NULL, "
-                                    + "completed_at BIGINT NOT NULL, "
-                                    + "updated_at BIGINT NOT NULL, "
-                                    + "version BIGINT NOT NULL)",
-                            "CREATE TABLE IF NOT EXISTS agent_step ("
-                                    + "step_id VARCHAR(64) PRIMARY KEY, "
-                                    + "task_id VARCHAR(64) NOT NULL, "
-                                    + "step_type VARCHAR(48) NOT NULL, "
-                                    + "sequence_no INT NOT NULL, "
-                                    + "status VARCHAR(32) NOT NULL, "
-                                    + "title VARCHAR(255), "
-                                    + "input_summary TEXT, "
-                                    + "output_summary TEXT, "
-                                    + "error_message TEXT, "
-                                    + "started_at BIGINT NOT NULL, "
-                                    + "completed_at BIGINT NOT NULL)",
-                            "CREATE TABLE IF NOT EXISTS agent_evidence ("
-                                    + "evidence_id VARCHAR(64) PRIMARY KEY, "
-                                    + "task_id VARCHAR(64) NOT NULL, "
-                                    + "evidence_type VARCHAR(48) NOT NULL, "
-                                    + "sequence_no INT NOT NULL, "
-                                    + "source VARCHAR(255), "
-                                    + "title VARCHAR(255), "
-                                    + "summary TEXT, "
-                                    + "raw_reference VARCHAR(1000), "
-                                    + "payload_json TEXT, "
-                                    + "observed_at BIGINT NOT NULL, "
-                                    + "created_at BIGINT NOT NULL)",
-                            // 资源笔记不是 Agent 聚合的一部分，但它和会话/任务同库同生命周期，因此一起纳入本版 schema。
-                            "CREATE TABLE IF NOT EXISTS resource_note ("
-                                    + "resource_key VARCHAR(255) PRIMARY KEY, "
-                                    + "symptom VARCHAR(500), "
-                                    + "root_cause VARCHAR(500), "
-                                    + "useful_steps VARCHAR(1000), "
-                                    + "pitfalls VARCHAR(1000), "
-                                    + "source_session_id VARCHAR(64), "
-                                    + "source_task_id VARCHAR(64), "
-                                    + "updated_at BIGINT NOT NULL)"),
-                    List.of(
-                            new ForeignKey("fk_agent_message_session", "agent_message",
-                                    "ALTER TABLE agent_message ADD CONSTRAINT fk_agent_message_session "
-                                            + "FOREIGN KEY (session_id) REFERENCES agent_session(session_id) "
-                                            + "ON DELETE CASCADE"),
-                            new ForeignKey("fk_agent_incident_session", "agent_incident",
-                                    "ALTER TABLE agent_incident ADD CONSTRAINT fk_agent_incident_session "
-                                            + "FOREIGN KEY (session_id) REFERENCES agent_session(session_id) "
-                                            + "ON DELETE CASCADE"),
-                            new ForeignKey("fk_agent_session_active", "agent_session",
-                                    "ALTER TABLE agent_session ADD CONSTRAINT fk_agent_session_active "
-                                            + "FOREIGN KEY (active_incident_id) REFERENCES agent_incident(incident_id) "
-                                            + "ON DELETE SET NULL"),
-                            new ForeignKey("fk_agent_task_session", "agent_task",
-                                    "ALTER TABLE agent_task ADD CONSTRAINT fk_agent_task_session "
-                                            + "FOREIGN KEY (session_id) REFERENCES agent_session(session_id) "
-                                            + "ON DELETE CASCADE"),
-                            new ForeignKey("fk_agent_task_incident", "agent_task",
-                                    "ALTER TABLE agent_task ADD CONSTRAINT fk_agent_task_incident "
-                                            + "FOREIGN KEY (incident_id) REFERENCES agent_incident(incident_id) "
-                                            + "ON DELETE SET NULL"),
-                            new ForeignKey("fk_agent_step_task", "agent_step",
-                                    "ALTER TABLE agent_step ADD CONSTRAINT fk_agent_step_task "
-                                            + "FOREIGN KEY (task_id) REFERENCES agent_task(task_id) "
-                                            + "ON DELETE CASCADE"),
-                            new ForeignKey("fk_agent_evidence_task", "agent_evidence",
-                                    "ALTER TABLE agent_evidence ADD CONSTRAINT fk_agent_evidence_task "
-                                            + "FOREIGN KEY (task_id) REFERENCES agent_task(task_id) "
-                                            + "ON DELETE CASCADE")),
-                    List.of(
-                            new Index("idx_agent_message_session",
-                                    "CREATE INDEX idx_agent_message_session ON agent_message(session_id, seq)"),
-                            new Index("idx_agent_incident_session",
-                                    "CREATE INDEX idx_agent_incident_session ON agent_incident(session_id, created_at)"),
-                            new Index("idx_agent_task_session",
-                                    "CREATE INDEX idx_agent_task_session ON agent_task(session_id, created_at)"),
-                            new Index("idx_agent_task_incident",
-                                    "CREATE INDEX idx_agent_task_incident ON agent_task(incident_id)"),
-                            new Index("idx_agent_task_status",
-                                    "CREATE INDEX idx_agent_task_status ON agent_task(status)"),
-                            new Index("idx_agent_step_task",
-                                    "CREATE INDEX idx_agent_step_task ON agent_step(task_id, sequence_no)"),
-                            new Index("idx_agent_evidence_task",
-                                    "CREATE INDEX idx_agent_evidence_task ON agent_evidence(task_id, sequence_no)"))),
-            new Migration(2, "retire legacy json stores: investigation / chat_session / chat_message",
-                    List.of("DROP TABLE IF EXISTS investigation",
-                            "DROP TABLE IF EXISTS chat_session",
-                            "DROP TABLE IF EXISTS chat_message"),
-                    List.of(), List.of()),
-            new Migration(3, "agent checkpoint: safe resume points per task",
-                    List.of("CREATE TABLE IF NOT EXISTS agent_checkpoint ("
-                                    + "checkpoint_id VARCHAR(64) PRIMARY KEY, "
-                                    + "task_id VARCHAR(64) NOT NULL, "
-                                    + "sequence_no INT NOT NULL, "
-                                    + "stage VARCHAR(32) NOT NULL, "
-                                    + "round_no INT NOT NULL, "
-                                    + "tool_call_count INT NOT NULL, "
-                                    + "last_step_sequence INT NOT NULL, "
-                                    + "last_evidence_sequence INT NOT NULL, "
-                                    + "resume_state_json TEXT, "
-                                    + "runtime_node VARCHAR(64), "
-                                    + "created_at BIGINT NOT NULL)"),
-                    List.of(new ForeignKey("fk_agent_checkpoint_task", "agent_checkpoint",
-                            "ALTER TABLE agent_checkpoint ADD CONSTRAINT fk_agent_checkpoint_task "
-                                    + "FOREIGN KEY (task_id) REFERENCES agent_task(task_id) ON DELETE CASCADE")),
-                    List.of(new Index("idx_agent_checkpoint_task",
-                            "CREATE INDEX idx_agent_checkpoint_task ON agent_checkpoint(task_id, sequence_no)"))),
-            new Migration(4, "agent action: proposed, approved and verified route changes",
-                    List.of("CREATE TABLE IF NOT EXISTS agent_action ("
-                                    + "action_id VARCHAR(64) PRIMARY KEY, "
-                                    + "session_id VARCHAR(64) NOT NULL, "
-                                    + "incident_id VARCHAR(64), "
-                                    + "task_id VARCHAR(64), "
-                                    + "action_type VARCHAR(48) NOT NULL, "
-                                    + "status VARCHAR(32) NOT NULL, "
-                                    + "route_id VARCHAR(255) NOT NULL, "
-                                    + "business_prefix VARCHAR(255), "
-                                    + "service_name VARCHAR(255), "
-                                    + "target_group VARCHAR(128), "
-                                    + "before_weight INT NOT NULL, "
-                                    + "desired_weight INT NOT NULL, "
-                                    + "expected_revision INT NOT NULL, "
-                                    + "apply_operation_id VARCHAR(64), "
-                                    + "applied_revision INT, "
-                                    + "rollback_operation_id VARCHAR(64), "
-                                    + "requested_by VARCHAR(128), "
-                                    + "approved_by VARCHAR(128), "
-                                    + "approved_at BIGINT NOT NULL, "
-                                    + "preview_json TEXT, "
-                                    + "impact TEXT, "
-                                    + "error_message TEXT, "
-                                    + "created_at BIGINT NOT NULL, "
-                                    + "updated_at BIGINT NOT NULL, "
-                                    + "version BIGINT NOT NULL)"),
-                    List.of(
-                            new ForeignKey("fk_agent_action_session", "agent_action",
-                                    "ALTER TABLE agent_action ADD CONSTRAINT fk_agent_action_session "
-                                            + "FOREIGN KEY (session_id) REFERENCES agent_session(session_id) "
-                                            + "ON DELETE CASCADE"),
-                            // 任务被淘汰时把外键置空而不是删掉变更：变更的审计价值高于它的来路链接。
-                            new ForeignKey("fk_agent_action_task", "agent_action",
-                                    "ALTER TABLE agent_action ADD CONSTRAINT fk_agent_action_task "
-                                            + "FOREIGN KEY (task_id) REFERENCES agent_task(task_id) "
-                                            + "ON DELETE SET NULL")),
-                    List.of(
-                            new Index("idx_agent_action_session",
-                                    "CREATE INDEX idx_agent_action_session ON agent_action(session_id, created_at)"),
-                            new Index("idx_agent_action_status",
-                                    "CREATE INDEX idx_agent_action_status ON agent_action(status)"))),
-                // 审批卡上被批准的到底是「权重 20」还是「20% 流量」，事后只能靠这几列回答：
-                // desired_weight 只是换算结果，不能反推用户意图。
-                new Migration(5, "agent action: keep requested value, its unit and traffic percent preview",
-                        List.of(
-                                "ALTER TABLE agent_action ADD COLUMN IF NOT EXISTS requested_value INT",
-                                "ALTER TABLE agent_action ADD COLUMN IF NOT EXISTS requested_unit VARCHAR(24)",
-                                "ALTER TABLE agent_action ADD COLUMN IF NOT EXISTS before_traffic_percent DOUBLE",
-                                "ALTER TABLE agent_action ADD COLUMN IF NOT EXISTS desired_traffic_percent DOUBLE"),
-                        List.of(),
-                        List.of()),
-                new Migration(6, "incident: retain authenticated trigger separately from handler",
-                        List.of("ALTER TABLE agent_incident ADD COLUMN IF NOT EXISTS triggered_by VARCHAR(128)"),
-                        List.of(), List.of()),
-                new Migration(7, "bind action to resource identity and session scope",
-                        List.of("ALTER TABLE agent_action ADD COLUMN IF NOT EXISTS resource_ref_json TEXT",
-                                "ALTER TABLE agent_session ADD COLUMN IF NOT EXISTS scope_json TEXT",
-                                "ALTER TABLE agent_session ADD COLUMN IF NOT EXISTS target_namespace VARCHAR(64)"),
-                        List.of(), List.of()),
-                new Migration(8, "transactional action audit and task event outbox",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_audit (audit_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                                        + "event_kind VARCHAR(128) NOT NULL, aggregate_id VARCHAR(128) NOT NULL, actor VARCHAR(128), "
-                                        + "resource_namespace TEXT, payload_json TEXT NOT NULL, created_at BIGINT NOT NULL)",
-                                "CREATE INDEX IF NOT EXISTS idx_agent_audit_aggregate ON agent_audit(aggregate_id,audit_id)",
-                                "CREATE TABLE IF NOT EXISTS agent_task_outbox (task_id VARCHAR(64) NOT NULL, event_id BIGINT NOT NULL, "
-                                        + "event_type VARCHAR(64) DEFAULT 'SNAPSHOT' NOT NULL, event_json TEXT NOT NULL, created_at BIGINT NOT NULL, PRIMARY KEY(task_id,event_id))",
-                                "CREATE TABLE IF NOT EXISTS agent_task_stream (task_id VARCHAR(64) PRIMARY KEY, event_id BIGINT NOT NULL, analysis_text TEXT NOT NULL, thinking_text TEXT NOT NULL)"),
-                        List.of(), List.of()),
-                new Migration(9, "single Admin durable read jobs and execution budget",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_job (task_id VARCHAR(64) PRIMARY KEY REFERENCES agent_task(task_id) ON DELETE CASCADE, "
-                                        + "job_kind VARCHAR(32) NOT NULL, payload_json TEXT NOT NULL, attempt BIGINT NOT NULL, state VARCHAR(32) NOT NULL, "
-                                        + "budget_json TEXT, not_before BIGINT NOT NULL)",
-                                "CREATE INDEX IF NOT EXISTS idx_agent_job_due ON agent_job(state,not_before)"), List.of(), List.of()),
-                new Migration(10, "durable change timeline and source baselines",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_change_event (resource_namespace VARCHAR(64) NOT NULL, "
-                                        + "event_id VARCHAR(64) NOT NULL, source_id VARCHAR(255) NOT NULL, source_event_id VARCHAR(255) NOT NULL, "
-                                        + "event_kind VARCHAR(64) NOT NULL, range_from BIGINT NOT NULL, range_to BIGINT NOT NULL, observed_at BIGINT NOT NULL, "
-                                        + "route_id VARCHAR(255) NOT NULL, route_prefix VARCHAR(255) NOT NULL, component VARCHAR(255) NOT NULL, "
-                                        + "intent_digest VARCHAR(64) NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY(resource_namespace,event_id), "
-                                        + "UNIQUE(resource_namespace,source_id,source_event_id))",
-                                "CREATE INDEX IF NOT EXISTS idx_change_window ON agent_change_event(resource_namespace,range_from,range_to)",
-                                "CREATE INDEX IF NOT EXISTS idx_change_route ON agent_change_event(resource_namespace,source_id,route_prefix,range_to)",
-                                "CREATE TABLE IF NOT EXISTS agent_change_link (resource_namespace VARCHAR(64) NOT NULL,event_id VARCHAR(64) NOT NULL, "
-                                        + "link_kind VARCHAR(32) NOT NULL,resource_id VARCHAR(255) NOT NULL, PRIMARY KEY(resource_namespace,event_id,link_kind,resource_id), "
-                                        + "FOREIGN KEY(resource_namespace,event_id) REFERENCES agent_change_event(resource_namespace,event_id) ON DELETE CASCADE)",
-                                "CREATE INDEX IF NOT EXISTS idx_change_resource ON agent_change_link(resource_namespace,link_kind,resource_id,event_id)",
-                                "CREATE TABLE IF NOT EXISTS agent_timeline_source (resource_namespace VARCHAR(64) NOT NULL,source_id VARCHAR(255) NOT NULL, "
-                                        + "payload_json TEXT NOT NULL,PRIMARY KEY(resource_namespace,source_id))"), List.of(), List.of()),
-                new Migration(11, "immutable remediation plan versions",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_remediation_plan (plan_id VARCHAR(128) NOT NULL, "
-                                        + "plan_version INT NOT NULL, action_id VARCHAR(64) NOT NULL UNIQUE, "
-                                        + "session_id VARCHAR(64) NOT NULL, plan_hash VARCHAR(64) NOT NULL, "
-                                        + "plan_json TEXT NOT NULL, created_at BIGINT NOT NULL, PRIMARY KEY(plan_id,plan_version))",
-                                "CREATE INDEX IF NOT EXISTS idx_remediation_plan_session ON agent_remediation_plan(session_id,created_at)"),
-                        List.of(), List.of()),
-                new Migration(12, "immutable plan and policy scoped approvals",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_action_approval ("
-                                        + "approval_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                                        + "action_id VARCHAR(64) NOT NULL, approval_stage VARCHAR(16) NOT NULL, "
-                                        + "plan_version INT NOT NULL, plan_hash VARCHAR(64) NOT NULL, "
-                                        + "policy_version VARCHAR(128) NOT NULL, approver VARCHAR(128) NOT NULL, "
-                                        + "approved_at BIGINT NOT NULL, "
-                                        + "CONSTRAINT uq_action_approval UNIQUE(action_id,approval_stage,plan_version,"
-                                        + "plan_hash,policy_version,approver), "
-                                        + "FOREIGN KEY(action_id) REFERENCES agent_action(action_id) ON DELETE CASCADE)"),
-                        List.of(), List.of(new Index("idx_action_approval_lookup",
-                                "CREATE INDEX idx_action_approval_lookup ON agent_action_approval"
-                                        + "(action_id,approval_stage,plan_version,policy_version)"))),
-                new Migration(13, "typed durable action commands by managed target",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_action_command ("
-                                        + "command_id VARCHAR(256) PRIMARY KEY, action_id VARCHAR(64) NOT NULL, "
-                                        + "action_type VARCHAR(64) NOT NULL, phase VARCHAR(16) NOT NULL, "
-                                        + "scope_json TEXT, control_target_id VARCHAR(255) NOT NULL, "
-                                        + "target_namespace VARCHAR(255) NOT NULL, plan_version INT NOT NULL, "
-                                        + "plan_hash VARCHAR(64) NOT NULL, policy_version VARCHAR(128) NOT NULL, "
-                                        + "operation_id VARCHAR(64), actor VARCHAR(128), "
-                                        + "attempt BIGINT NOT NULL, state VARCHAR(16) NOT NULL, not_before BIGINT NOT NULL, "
-                                        + "created_at BIGINT NOT NULL, last_error TEXT, "
-                                        + "FOREIGN KEY(action_id) REFERENCES agent_action(action_id) ON DELETE CASCADE)",
-                                "CREATE INDEX IF NOT EXISTS idx_action_command_due ON agent_action_command(state,not_before,created_at)",
-                                "CREATE INDEX IF NOT EXISTS idx_action_command_target ON agent_action_command(target_namespace,control_target_id,created_at)"),
-                        List.of(), List.of()),
-                new Migration(14, "separate action business effect verification history",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_action_verification ("
-                                        + "action_id VARCHAR(64) NOT NULL, phase VARCHAR(24) NOT NULL, "
-                                        + "plan_version INT NOT NULL, plan_hash VARCHAR(64) NOT NULL, "
-                                        + "state VARCHAR(16) NOT NULL, outcome VARCHAR(32) NOT NULL, "
-                                        + "baseline_at BIGINT NOT NULL, applied_at BIGINT NOT NULL, next_window_at BIGINT NOT NULL, "
-                                        + "deadline_at BIGINT NOT NULL, windows_seen INT NOT NULL, recovered_windows INT NOT NULL, "
-                                        + "payload_json TEXT NOT NULL, version BIGINT NOT NULL, "
-                                        + "PRIMARY KEY(action_id,phase), FOREIGN KEY(action_id) REFERENCES agent_action(action_id) ON DELETE CASCADE)",
-                                "CREATE INDEX IF NOT EXISTS idx_action_verification_due ON agent_action_verification(state,next_window_at,action_id)"),
-                        List.of(), List.of()),
-                new Migration(15, "alert delivery idempotency receipts and active lifecycle",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_alert_delivery ("
-                                        + "source_id VARCHAR(128) NOT NULL, delivery_id VARCHAR(128) NOT NULL, "
-                                        + "alert_key VARCHAR(256) NOT NULL, event_state VARCHAR(16) NOT NULL, "
-                                        + "payload_fingerprint VARCHAR(64) NOT NULL, generation BIGINT NOT NULL, "
-                                        + "session_id VARCHAR(64), incident_id VARCHAR(64), task_id VARCHAR(64), "
-                                        + "accepted_at BIGINT NOT NULL, PRIMARY KEY(source_id,delivery_id))",
-                                "CREATE TABLE IF NOT EXISTS agent_alert_lifecycle ("
-                                        + "source_id VARCHAR(128) NOT NULL, alert_key VARCHAR(256) NOT NULL, "
-                                        + "active BOOLEAN NOT NULL, path VARCHAR(512) NOT NULL, generation BIGINT NOT NULL, "
-                                        + "session_id VARCHAR(64), incident_id VARCHAR(64), task_id VARCHAR(64), "
-                                        + "last_state VARCHAR(16) NOT NULL, last_fingerprint VARCHAR(64), updated_at BIGINT NOT NULL, "
-                                        + "PRIMARY KEY(source_id,alert_key))",
-                                "CREATE INDEX IF NOT EXISTS idx_alert_delivery_accepted ON agent_alert_delivery(accepted_at)"),
-                        List.of(), List.of()),
-                new Migration(16, "versioned narrowly scoped autonomous action policies",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_auto_policy ("
-                                        + "policy_id VARCHAR(64) NOT NULL, policy_version BIGINT NOT NULL, "
-                                        + "target_namespace VARCHAR(128) NOT NULL, enabled BOOLEAN NOT NULL, "
-                                        + "payload_json TEXT NOT NULL, updated_at BIGINT NOT NULL, "
-                                        + "PRIMARY KEY(policy_id,policy_version))",
-                                "CREATE INDEX IF NOT EXISTS idx_agent_auto_policy_target ON agent_auto_policy(target_namespace,enabled,policy_id,policy_version)"),
-                        List.of(), List.of()),
-                new Migration(17, "autonomous route execution lock and rolling impact budget",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_action_budget ("
-                                        + "resource_key VARCHAR(512) PRIMARY KEY, locked_action VARCHAR(64), locked_reservation VARCHAR(128), "
-                                        + "budget_window BIGINT NOT NULL, cooldown_until BIGINT NOT NULL, "
-                                        + "reserved_percent DOUBLE NOT NULL, reserved_cooldown BIGINT NOT NULL, "
-                                        + "reserved_direction INT NOT NULL, reserved_budgeted BOOLEAN NOT NULL)",
-                                "CREATE TABLE IF NOT EXISTS agent_action_budget_event ("
-                                        + "resource_key VARCHAR(512) NOT NULL, action_id VARCHAR(64) NOT NULL, reservation_id VARCHAR(64) NOT NULL, "
-                                        + "event_order BIGINT NOT NULL DEFAULT 0, applied_at BIGINT NOT NULL, impact_percent DOUBLE NOT NULL, direction INT NOT NULL, "
-                                        + "PRIMARY KEY(resource_key,reservation_id), FOREIGN KEY(resource_key) "
-                                        + "REFERENCES agent_action_budget(resource_key) ON DELETE CASCADE)",
-                                "CREATE INDEX IF NOT EXISTS idx_action_budget_recent ON agent_action_budget_event(resource_key,applied_at,event_order)"),
-                        List.of(), List.of()),
-                new Migration(18, "shadow action evidence and versioned certification records",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_action_shadow_run ("
-                                        + "run_id VARCHAR(64) PRIMARY KEY, subject_hash VARCHAR(64) NOT NULL, scope_key VARCHAR(512) NOT NULL, "
-                                        + "observed_at BIGINT NOT NULL, run_order BIGINT NOT NULL DEFAULT 0, payload_json TEXT NOT NULL)",
-                                "CREATE INDEX IF NOT EXISTS idx_shadow_run_subject ON agent_action_shadow_run(subject_hash,observed_at)",
-                                "CREATE INDEX IF NOT EXISTS idx_shadow_run_scope ON agent_action_shadow_run(scope_key,observed_at)",
-                                "CREATE TABLE IF NOT EXISTS agent_action_certification ("
-                                        + "subject_hash VARCHAR(64) NOT NULL, certification_version BIGINT NOT NULL, scope_key VARCHAR(512) NOT NULL, "
-                                        + "updated_at BIGINT NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY(subject_hash,certification_version))",
-                                "CREATE INDEX IF NOT EXISTS idx_action_cert_scope ON agent_action_certification(scope_key,subject_hash,certification_version)"),
-                        List.of(), List.of()),
-                new Migration(19, "durable typed Gateway config action intents and approval state",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_gateway_config_action ("
-                                        + "action_id VARCHAR(64) PRIMARY KEY, session_id VARCHAR(64) NOT NULL, incident_id VARCHAR(64), task_id VARCHAR(64), "
-                                        + "requested_by VARCHAR(128), intent_json TEXT NOT NULL, intent_hash VARCHAR(64) NOT NULL, policy_version VARCHAR(128) NOT NULL, "
-                                        + "approvals_json TEXT NOT NULL, operation_id VARCHAR(128) NOT NULL UNIQUE, status VARCHAR(32) NOT NULL, error_message VARCHAR(1000), "
-                                        + "created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, version BIGINT NOT NULL, "
-                                        + "FOREIGN KEY(session_id) REFERENCES agent_session(session_id) ON DELETE CASCADE)",
-                                "CREATE INDEX IF NOT EXISTS idx_gateway_config_action_session ON agent_gateway_config_action(session_id,created_at)",
-                                "CREATE INDEX IF NOT EXISTS idx_gateway_config_action_status ON agent_gateway_config_action(status,updated_at)"),
-                        List.of(), List.of()),
-                new Migration(20, "approved Gateway config compensation linkage",
-                        List.of("ALTER TABLE agent_gateway_config_action ADD COLUMN IF NOT EXISTS compensates_action_id VARCHAR(64)",
-                                "CREATE UNIQUE INDEX IF NOT EXISTS idx_gateway_config_action_compensates ON agent_gateway_config_action(compensates_action_id)"),
-                        List.of(), List.of()),
-                new Migration(21, "versioned scoped knowledge documents with review and revocation",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_knowledge_document (document_id VARCHAR(64) NOT NULL, document_version INT NOT NULL, "
-                                        + "organization_id VARCHAR(128) NOT NULL, team_id VARCHAR(128) NOT NULL, environment_id VARCHAR(128) NOT NULL, "
-                                        + "status VARCHAR(16) NOT NULL, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, payload_json TEXT NOT NULL, "
-                                        + "PRIMARY KEY(document_id,document_version))",
-                                "CREATE INDEX IF NOT EXISTS idx_knowledge_scope_status ON agent_knowledge_document(organization_id,team_id,environment_id,status,expires_at)"),
-                        List.of(), List.of()),
-                new Migration(22, "auditable human corrections and retraction of resource notes",
-                        List.of("ALTER TABLE resource_note ADD COLUMN IF NOT EXISTS review_status VARCHAR(16) DEFAULT 'AUTOMATIC' NOT NULL",
-                                "ALTER TABLE resource_note ADD COLUMN IF NOT EXISTS correction VARCHAR(1000)",
-                                "ALTER TABLE resource_note ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(128)",
-                                "ALTER TABLE resource_note ADD COLUMN IF NOT EXISTS reviewed_at BIGINT DEFAULT 0 NOT NULL",
-                                "ALTER TABLE resource_note ADD COLUMN IF NOT EXISTS version BIGINT DEFAULT 1 NOT NULL"),
-                        List.of(), List.of()),
-                new Migration(23, "incident-linked reviewed retrospective drafts",
-                        List.of("CREATE TABLE IF NOT EXISTS agent_incident_retrospective (document_id VARCHAR(64) PRIMARY KEY, incident_id VARCHAR(64) NOT NULL, created_by VARCHAR(128) NOT NULL, created_at BIGINT NOT NULL, payload_json TEXT NOT NULL)",
-                                "CREATE UNIQUE INDEX IF NOT EXISTS idx_incident_retrospective_source ON agent_incident_retrospective(incident_id)"),
-                        List.of(), List.of()),
-                new Migration(24, "allow reviewed retrospective revisions per incident",
-                        List.of("DROP INDEX IF EXISTS idx_incident_retrospective_source",
-                                "CREATE INDEX IF NOT EXISTS idx_incident_retrospective_source ON agent_incident_retrospective(incident_id,created_at)"),
-                        List.of(), List.of()),
-                new Migration(25, "add retrospective review queue index",
-                        List.of("CREATE INDEX IF NOT EXISTS idx_knowledge_review_queue ON agent_knowledge_document(organization_id,team_id,environment_id,status,created_at)"),
-                        List.of(), List.of()),
-                new Migration(26, "store task event type for case projection",
-                        List.of("ALTER TABLE agent_task_outbox ADD COLUMN IF NOT EXISTS event_type VARCHAR(64) DEFAULT 'SNAPSHOT' NOT NULL",
-                                taskEventTypeBackfillSql(),
-                                "CREATE INDEX IF NOT EXISTS idx_agent_task_outbox_case ON agent_task_outbox(task_id,event_type,created_at,event_id)"),
-                        List.of(), List.of()));
-
-    private void migrate() throws SQLException {
-        // applied_at 用毫秒时间戳：与业务表同一口径，也不依赖各驱动对 TIMESTAMP 的绑定细节。
-        execute("CREATE TABLE IF NOT EXISTS agent_schema_migrations ("
-                + "version INT PRIMARY KEY, description VARCHAR(255), applied_at BIGINT NOT NULL)");
-        int current = currentVersion();
-        if (current > MIGRATIONS.get(MIGRATIONS.size() - 1).version()) {
-            throw new IllegalStateException("数据库版本高于当前程序，禁止降级启动");
-        }
-        for (Migration migration : MIGRATIONS) {
-            if (migration.version() > current) {
-                applyMigration(migration);
-            }
-        }
-    }
-
-    private static String taskEventTypeBackfillSql() {
-        StringBuilder sql = new StringBuilder("UPDATE agent_task_outbox SET event_type=CASE " );
-        for (com.rover.agent.core.event.TaskEventType type : com.rover.agent.core.event.TaskEventType.values()) {
-            if (type != com.rover.agent.core.event.TaskEventType.SNAPSHOT) {
-                sql.append("WHEN event_json LIKE '%\"type\":\"").append(type.name())
-                        .append("\"%' THEN '").append(type.name()).append("'");
-            }
-        }
-        return sql.append("ELSE event_type END WHERE event_type='SNAPSHOT'").toString();
-    }
-
-    private int currentVersion() throws SQLException {
-        try (Statement statement = connection.createStatement();
-             ResultSet rows = statement.executeQuery("SELECT MAX(version) FROM agent_schema_migrations")) {
-            return rows.next() ? rows.getInt(1) : 0;
-        }
-    }
-
-    private void applyMigration(Migration migration) throws SQLException {
-        boolean autoCommit = connection.getAutoCommit();
-        connection.setAutoCommit(false);
-        try {
-            for (String sql : migration.statements()) {
-                executeMigrationStatement(sql, migration.foreignKeys());
-            }
-            if (dialect.supportsAlterAddConstraint()) {
-                for (ForeignKey key : migration.foreignKeys()) {
-                    if (!hasForeignKey(key.table(), key.name())) {
-                        execute(key.sql());
-                    }
-                }
-            }
-            for (Index index : migration.indexes()) {
-                if (!hasIndex(index.name())) {
-                    execute(index.sql());
-                }
-            }
-            try (PreparedStatement record = connection.prepareStatement(
-                    "INSERT INTO agent_schema_migrations (version, description, applied_at) VALUES (?, ?, ?)")) {
-                record.setInt(1, migration.version());
-                record.setString(2, migration.description());
-                record.setLong(3, System.currentTimeMillis());
-                record.executeUpdate();
-            }
-            connection.commit();
-            log.info("Agent 库迁移已应用: v{} {}", migration.version(), migration.description());
-        } catch (SQLException ex) {
-            connection.rollback();
-            throw new IllegalStateException("应用迁移 v" + migration.version() + " 失败: " + migration.description(),
-                    ex);
-        } finally {
-            connection.setAutoCommit(autoCommit);
-        }
-    }
-
-    /** 将通用迁移语句按当前数据库方言（SQLite / MySQL / PostgreSQL / H2）安全执行。 */
-    private void executeMigrationStatement(String rawSql, List<ForeignKey> foreignKeys) throws SQLException {
-        String trimmed = rawSql.trim();
-        Matcher addColumn = ADD_COLUMN_IF_NOT_EXISTS.matcher(trimmed);
-        if (addColumn.matches()) {
-            SqlSchemaHelper.addColumnIfAbsent(
-                    connection, dialect, addColumn.group(1), addColumn.group(2), addColumn.group(3));
-            return;
-        }
-        Matcher createIndex = CREATE_INDEX_IF_NOT_EXISTS.matcher(trimmed);
-        if (createIndex.matches()) {
-            String unique = createIndex.group(1) == null ? "" : "UNIQUE ";
-            String indexName = createIndex.group(2);
-            String tableName = createIndex.group(3);
-            String columns = createIndex.group(4);
-            if (!SqlSchemaHelper.indexExists(connection, tableName, indexName)) {
-                execute("CREATE " + unique + "INDEX " + indexName + " ON " + tableName + "(" + columns + ")");
-            }
-            return;
-        }
-        if (dialect.type() == DatabaseType.MYSQL && trimmed.toUpperCase(Locale.ROOT).startsWith("DROP INDEX IF EXISTS ")) {
-            String indexName = trimmed.substring("DROP INDEX IF EXISTS ".length()).trim();
-            if (SqlSchemaHelper.indexExists(connection, "agent_incident_retrospective", indexName)) {
-                execute("DROP INDEX " + indexName + " ON agent_incident_retrospective");
-            }
-            return;
-        }
-        String adapted = SqlSchemaHelper.adaptDdl(trimmed, dialect);
-        if (!dialect.supportsAlterAddConstraint() && !foreignKeys.isEmpty()) {
-            adapted = inlineForeignKeysForSqlite(adapted, foreignKeys);
-        }
-        execute(adapted);
-    }
-
-    /** SQLite 不支持 ALTER TABLE ADD CONSTRAINT，将本迁移的外键内联到 CREATE TABLE 以完整保留 ON DELETE CASCADE。 */
-    private static String inlineForeignKeysForSqlite(String ddl, List<ForeignKey> foreignKeys) {
-        Matcher tableMatcher = CREATE_TABLE_NAME.matcher(ddl);
-        if (!tableMatcher.find() || !ddl.endsWith(")")) {
-            return ddl;
-        }
-        String table = tableMatcher.group(1);
-        StringBuilder clauses = new StringBuilder();
-        for (ForeignKey key : foreignKeys) {
-            if (key.table().equalsIgnoreCase(table)) {
-                Matcher fkMatcher = FK_CLAUSE.matcher(key.sql());
-                if (fkMatcher.find()) {
-                    clauses.append(", ").append(fkMatcher.group());
-                }
-            }
-        }
-        if (clauses.isEmpty()) {
-            return ddl;
-        }
-        return ddl.substring(0, ddl.length() - 1) + clauses + ")";
-    }
-
-    /**
-     * 约束是否已经存在。
-     *
-     * 表名按原样与大写各查一次：H2 把未加引号的标识符统一成大写，MySQL 则区分大小写地存库名与表名。
-     * 查不到只是"还没有"，不是错误——JDBC 元数据对不存在的表返回空结果集。
-     */
-    private boolean hasForeignKey(String table, String name) throws SQLException {
-        DatabaseMetaData metadata = connection.getMetaData();
-        String expected = name.toLowerCase(Locale.ROOT);
-        for (String candidate : List.of(table, table.toUpperCase(Locale.ROOT))) {
-            try (ResultSet keys = metadata.getImportedKeys(null, null, candidate)) {
-                while (keys.next()) {
-                    String found = keys.getString("FK_NAME");
-                    if (found != null && found.toLowerCase(Locale.ROOT).equals(expected)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    private boolean hasIndex(String name) throws SQLException {
-        DatabaseMetaData metadata = connection.getMetaData();
-        String expected = name.toLowerCase(Locale.ROOT);
-        Set<String> found = new HashSet<>();
-        for (String table : List.of("agent_message", "agent_incident", "agent_task", "agent_step", "agent_evidence",
-                "agent_checkpoint", "agent_action", "agent_action_approval")) {
-            for (String candidate : List.of(table, table.toUpperCase(Locale.ROOT))) {
-                try (ResultSet indexes = metadata.getIndexInfo(null, null, candidate, false, false)) {
-                    while (indexes.next()) {
-                        String indexName = indexes.getString("INDEX_NAME");
-                        if (indexName != null) {
-                            found.add(indexName.toLowerCase(Locale.ROOT));
-                        }
-                    }
-                }
-            }
-        }
-        return found.contains(expected);
-    }
-
     /**
      * 重启时将 PENDING/RUNNING 任务标记为 INTERRUPTED，保留步骤、证据和恢复点。
      * 等待澄清的任务不受影响。
@@ -2712,117 +2139,37 @@ public final class JdbcAgentStore implements AutoCloseable {
 
     // ---------------------------------------------------------------- JDBC 基础设施
 
-    private interface SqlWork<T> {
-        T run();
+    private <T> T inTransaction(AgentJdbcTemplate.SqlWork<T> work) {
+        return jdbc.inTransaction(work);
     }
 
-    private interface RowMapper<T> {
-        T map(ResultSet rows) throws SQLException;
-    }
-
-    /** 通过显式 JDBC 事务原子保存任务状态、步骤与证据。 */
-    private <T> T inTransaction(SqlWork<T> work) {
-        try {
-            boolean autoCommit = connection.getAutoCommit();
-            if (!autoCommit) { return work.run(); }
-            connection.setAutoCommit(false);
-            try {
-                T result = work.run();
-                connection.commit();
-                return result;
-            } catch (RuntimeException ex) {
-                connection.rollback();
-                throw ex;
-            } finally {
-                connection.setAutoCommit(autoCommit);
-            }
-        } catch (SQLException ex) {
-            throw new IllegalStateException("Agent 库事务失败", ex);
-        }
-    }
-
-    private void execute(String sql) throws SQLException {
-        try (Statement statement = connection.createStatement()) {
-            statement.execute(sql);
-        }
-    }
-
-    /**
-     * 先更新、未命中再插入：H2 与 MySQL 都认的 upsert 写法。
-     *
-     * 不用 H2 的 {@code MERGE INTO ... KEY}，也不用 MySQL 的 {@code ON DUPLICATE KEY}：
-     * 前者是方言，后者会重置自增序号与创建时间，而"消息在会话里的位置"必须稳定。
-     */
     private void upsert(String updateSql, String insertSql, Object[] updateArgs, Object[] insertArgs) {
-        synchronized (this) {
-            if (run(updateSql, updateArgs) == 0) {
-                run(insertSql, insertArgs);
-            }
-        }
+        jdbc.upsert(updateSql, insertSql, updateArgs, insertArgs);
     }
 
     private int run(String sql, Object... args) {
-        synchronized (this) {
-            try (PreparedStatement statement = connection.prepareStatement(sql)) {
-                bind(statement, args);
-                return statement.executeUpdate();
-            } catch (SQLException ex) {
-                throw new IllegalStateException("写入 Agent 库失败: " + sql, ex);
-            }
-        }
+        return jdbc.run(sql, args);
     }
 
-    private <T> List<T> query(String sql, RowMapper<T> mapper, Object... args) {
-        synchronized (this) {
-            try (PreparedStatement statement = connection.prepareStatement(sql)) {
-                bind(statement, args);
-                try (ResultSet rows = statement.executeQuery()) {
-                    List<T> found = new ArrayList<>();
-                    while (rows.next()) {
-                        found.add(mapper.map(rows));
-                    }
-                    return List.copyOf(found);
-                }
-            } catch (SQLException ex) {
-                throw new IllegalStateException("读取 Agent 库失败: " + sql, ex);
-            }
-        }
+    private <T> List<T> query(String sql, AgentJdbcTemplate.RowMapper<T> mapper, Object... args) {
+        return jdbc.query(sql, mapper, args);
     }
 
-    private <T> Optional<T> queryOne(String sql, RowMapper<T> mapper, Object... args) {
-        return query(sql, mapper, args).stream().findFirst();
-    }
-
-    private static void bind(PreparedStatement statement, Object[] args) throws SQLException {
-        for (int i = 0; i < args.length; i++) {
-            if (args[i] == null) {
-                statement.setNull(i + 1, Types.VARCHAR);
-            } else {
-                statement.setObject(i + 1, args[i]);
-            }
-        }
+    private <T> Optional<T> queryOne(String sql, AgentJdbcTemplate.RowMapper<T> mapper, Object... args) {
+        return jdbc.queryOne(sql, mapper, args);
     }
 
     private static Object[] append(Object[] values, Object last) {
-        Object[] result = new Object[values.length + 1];
-        System.arraycopy(values, 0, result, 0, values.length);
-        result[values.length] = last;
-        return result;
+        return AgentJdbcTemplate.append(values, last);
     }
 
-    /** 证据的建单时间只在首次落库时写一次，重写同一条证据不会把它刷新成"刚刚"。 */
     private static Object[] withCreatedAt(Object[] values, Object last) {
-        Object[] result = new Object[values.length + 2];
-        System.arraycopy(values, 0, result, 0, values.length);
-        result[values.length] = System.currentTimeMillis();
-        result[values.length + 1] = last;
-        return result;
+        return AgentJdbcTemplate.withCreatedAt(values, last);
     }
 
     private static String blankToNull(String value) {
-        return value == null || value.isBlank() ? null : value;
+        return AgentJdbcTemplate.blankToNull(value);
     }
-
 
     private static ResourceTarget targetOf(ResourceTarget target) {
         return target == null ? ResourceTarget.unknown() : target;
@@ -2839,42 +2186,22 @@ public final class JdbcAgentStore implements AutoCloseable {
     }
 
     private static <T> List<T> orEmpty(List<T> value) {
-        return value == null ? List.of() : value;
+        return AgentJdbcTemplate.orEmpty(value);
     }
 
-    /** 证据的统计口径：落库时是 JSON，读回来必须是非 null 的 Map，证据描述依赖它。 */
     private static Map<String, String> metadataOf(String json) {
-        Map<String, String> metadata = fromJson(json, METADATA);
-        return metadata == null ? Map.of() : metadata;
+        return AgentJdbcTemplate.metadataOf(json);
     }
 
     private static String toJson(Object value) {
-        try {
-            return JSON.writeValueAsString(value);
-        } catch (Exception ex) {
-            throw new IllegalStateException("序列化任务快照字段失败", ex);
-        }
+        return AgentJdbcTemplate.toJson(value);
     }
 
     private static <T> T fromJson(String json, Class<T> type) {
-        if (json == null || json.isBlank()) {
-            return null;
-        }
-        try {
-            return JSON.readValue(json, type);
-        } catch (Exception ex) {
-            throw new IllegalStateException("解析任务快照字段失败: " + type.getSimpleName(), ex);
-        }
+        return AgentJdbcTemplate.fromJson(json, type);
     }
 
     private static <T> T fromJson(String json, TypeReference<T> type) {
-        if (json == null || json.isBlank()) {
-            return null;
-        }
-        try {
-            return JSON.readValue(json, type);
-        } catch (Exception ex) {
-            throw new IllegalStateException("解析任务快照字段失败", ex);
-        }
+        return AgentJdbcTemplate.fromJson(json, type);
     }
 }
