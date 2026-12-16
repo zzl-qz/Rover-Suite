@@ -6,3 +6,4 @@ com.rover.gateway.core.plugin.builtin.JwtAuthPluginFactory
 com.rover.gateway.core.plugin.builtin.RateLimitPluginFactory
 com.rover.gateway.core.plugin.builtin.HeaderRewritePluginFactory
 com.rover.gateway.core.plugin.builtin.ResponseRewritePluginFactory
+com.rover.gateway.core.plugin.builtin.ExtPluginPreReqFactory

@@ -115,7 +115,7 @@ class RewriteSpiAndBenchmarkTest {
     }
 
     @Test
-    void serviceLoaderDiscoversAllEightBuiltinPluginFactories() {
+    void serviceLoaderDiscoversAllNineBuiltinPluginFactories() {
         Map<String, RoutePluginFactory> discovered = new LinkedHashMap<>();
         for (RoutePluginFactory factory : ServiceLoader.load(RoutePluginFactory.class)) {
             discovered.put(factory.name(), factory);
@@ -126,6 +126,7 @@ class RewriteSpiAndBenchmarkTest {
                 CorsPluginFactory.NAME, 150,
                 KeyAuthPluginFactory.NAME, 200,
                 JwtAuthPluginFactory.NAME, 210,
+                ExtPluginPreReqFactory.NAME, 250,
                 RateLimitPluginFactory.NAME, 300,
                 HeaderRewritePluginFactory.NAME, 400,
                 ResponseRewritePluginFactory.NAME, 450);
