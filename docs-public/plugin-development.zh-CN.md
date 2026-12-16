@@ -1,21 +1,47 @@
 # 插件开发与接入
 
-Rover Gateway 的插件运行在 Gateway 进程内，目前提供两个可插拔扩展点：用户 Filter 插件和负载均衡策略插件。插件不是独立服务，也不是 Admin 插件。它会直接参与 Gateway 请求链路，所以建议和当前 Rover-Suite 版本保持一致。
+[English](./plugin-development.md) · [路由级插件使用指南](./ROUTE_PLUGINS.zh-CN.md) · [跨语言外部 Runner](../ext-runners/README.md) · [文档索引](./README.md)
 
-这篇指南帮助你从零做一个可加载的插件。你会看到如何创建 JAR、声明 SPI、放入 Gateway、配置并验证效果。发布插件前，建议先在目标环境一致的 JDK 和 Rover-Suite 版本上验证。
+Rover Gateway 提供 **3 类进程内可插拔 Java 扩展点** 与 **1 套跨语言外部插件 Runner**：
+
+1. **路由级插件（首选：`RoutePluginFactory` SPI）**：按路由声明式挂载，内置 **12 个预编译插件**（`mock-response`、`ip-restriction`、`waf`、`cors`、`fault-injection`、`key-auth`、`jwt-auth`、`ext-plugin-pre-req`、`rate-limit`、`header-rewrite`、`response-rewrite`、`traffic-mirror`），支持 `pluginConfigs` 模板复用、Admin 可视化编排以及 `/_manage/routes/plugins` 原子热更新与回滚；业务自定义插件同样可以通过 `plugins/` 外挂 JAR SPI 或 Java 编程注册接入。详见 [路由级插件使用指南](./ROUTE_PLUGINS.zh-CN.md)。
+2. **全局 `Filter` 插件（`Filter` SPI）**：作用于全局四段式过滤器链，适合跨路由的底层统一拦截或与 `ConfigurablePlugin` 配合动态调参。
+3. **负载均衡策略插件（`LoadBalancer` SPI）**：作为 `UpstreamSelectFilter` / `ProxyForwardFilter` 共享 `UpstreamSelector` 的策略插槽，从候选健康实例中选择上游。
+4. **跨语言外部插件 Runner（`ext-plugin-pre-req`，RVRP v1）**：无需编写 Java 代码，通过二进制帧协议（支持 Rust 与 Python 的 UDS / TCP）将路由请求上下文交由独立外部进程处理，源码与快速上手见 [`ext-runners/README.md`](../ext-runners/README.md)。
+
+进程内 Java 插件直接参与 Gateway 请求链路，不属于独立服务或 Admin 插件，建议始终与当前 Rover-Suite 版本保持一致。这篇指南帮助你从零创建、声明 SPI、打包、配置并验证可加载的 Gateway 插件；发布前建议在与目标环境一致的 JDK（17+）和 Rover-Suite 版本上验证。
 
 ## 扩展点与加载路径总览
 
-当前可以直接把 JAR 放入 Gateway `plugins` 目录的插件扩展点有 **2 类**：用户 Filter 插件和负载均衡策略插件。每类插件都支持 **SPI 自动发现** 和 **显式配置** 两种装配方式，所以共有 4 条接入路径。这里统计的是接入路径，不是 4 类插件。
+当前可以直接把 JAR 放入 Gateway `plugins` 目录（`rover.gateway.filters.pluginDir`）的 Java 插件扩展点有 **3 类**，并可搭配跨语言外部 Runner 使用：
 
-| 扩展点 | SPI 自动发现 | 显式类名加载 |
-| --- | --- | --- |
-| 用户 Filter 插件 | `META-INF/services/com.rover.common.spi.filter.Filter`，加载后按 `getOrder()` 组装过滤器链 | `rover.gateway.filters.classes` 填 Filter 全限定类名 |
-| 负载均衡策略插件 | `META-INF/services/com.rover.common.spi.loadbalance.LoadBalancer`，通过 `name()` 配置选择 | `rover.gateway.loadbalance.strategy` 直接填写实现类全限定名 |
+| 扩展点 / 形态 | 作用域与热更新能力 | SPI 自动发现 | 显式配置 / 其他接入方式 |
+| --- | --- | --- | --- |
+| **路由级插件 `RoutePluginFactory`（首选）** | 按路由编排、支持 `pluginConfigs` 模板复用与 `/_manage/routes/plugins` 原子热更新/回滚 | `META-INF/services/com.rover.common.spi.plugin.RoutePluginFactory`，加载后按 `name()` 在路由 YAML 或管理 API 中引用 | 嵌入式 Java 可通过 `GatewayHttpServer.builder().registerPlugin(...)` 或 `RoutePluginFactory.of` / `stateless` 注册 |
+| **全局 `Filter` 插件** | 全局四段式过滤器链（所有请求） | `META-INF/services/com.rover.common.spi.filter.Filter`，加载后按 `getOrder()` 组装过滤器链 | `rover.gateway.filters.classes` 填 Filter 全限定类名 |
+| **负载均衡策略 `LoadBalancer`** | `UpstreamSelector` 上游选点插槽 | `META-INF/services/com.rover.common.spi.loadbalance.LoadBalancer`，通过 `name()` 配置选择 | `rover.gateway.loadbalance.strategy` 直接填写实现类全限定名 |
+| **外部插件 Runner（`ext-plugin-pre-req`）** | 独立进程（Rust / Python 等），按路由经 RVRP v1（UDS / TCP）调用 | 无需 Java JAR；由内置 `ext-plugin-pre-req` 路由插件驱动 | 在路由 `plugins.ext-plugin-pre-req` 中配置 `socket`（`unix://...` 或 `tcp://...`）与 `conf`，详见 [`ext-runners/README.md`](../ext-runners/README.md) |
 
-这两类插件共用同一个 `pluginDir` 和 `URLClassLoader`。负载均衡策略不会作为独立 `Filter` 节点出现。它是固定终端环节 `RouteAndProxyFilter` 中的策略插槽。`ServiceDiscovery`、注册传输适配器和 Nacos 当前属于源码级扩展，不会通过 `plugins` 目录直接挂载。EventBus 的 `ServiceLoader` 也不是本目录插件机制。
+三类 Java 进程内插件共用同一个 `pluginDir` 目录扫描机制（`PluginSpiLoader`）。Gateway 使用清晰的**四段式过滤器链**（见 `GatewayFilterAssembler`）：
 
-### Filter 的两种方式如何选择
+```text
+AccessLogFilter (MIN+100) → MetricsFilter (MIN+200)
+  → 1.   RouteMatchFilter (MIN+250)       路由匹配前置，挂上 RouteConfig
+  → 1.5  RoutePluginFilter (MIN+275)      按路由执行预编译 RoutePlugin 链（含内置 12 插件与自定义 SPI / ext-plugin-pre-req）
+  → 2.   RateLimitFilter / 外部 Filter (MIN+300~)  全局治理与用户 Filter 插件（命中路由级 rate-limit 时跳过全局限流）
+  → 3.   UpstreamSelectFilter (MAX-100)   灰度版本 + 服务发现 + 隔离/熔断 + LoadBalancer 选点
+  → 4.   ProxyForwardFilter (MAX)         流式转发 + 失败换台重试 + 响应头改写
+```
+
+负载均衡策略不是独立 `Filter` 节点，而是第 3、4 段共享的 `UpstreamSelector` 中的策略插槽。`ServiceDiscovery`、注册传输适配器和 Nacos 适配器当前属于源码级扩展，不会通过 `plugins` 目录直接挂载。EventBus 的 `ServiceLoader` 也不是本目录插件机制。
+
+### 路由级插件 vs 全局 Filter 如何选择
+
+- **日常业务治理（鉴权、WAF、限流、IP 限制、CORS、请求/响应改写、Mock、故障注入、流量镜像）**：优先直接使用内置 12 个路由级插件，或编写 `RoutePluginFactory` SPI 插件。它只在配置了该插件的路由上执行，支持 `pluginConfigs` 模板复用、`_priority` 调整、`_disabled` 一键止血以及 `/_manage/routes/plugins` 原子热更新。
+- **跨语言团队（Rust / Python / Go / C++）**：直接使用 `ext-plugin-pre-req` + [`ext-runners/`](../ext-runners/README.md)（RVRP v1 二进制协议），零 Java 代码即可编写路由前置插件，且支持 `allowDegradation: true` 故障降级。
+- **全局横切能力（对全网关生效的统一上下文、自定义审计或配合 `ConfigurablePlugin` 热调参）**：实现全局 `Filter` SPI。
+
+### 全局 Filter 的两种装配方式如何选择
 
 | 方式 | 使用体验 | 适用场景 |
 | --- | --- | --- |
@@ -28,10 +54,12 @@ SPI 更省事，但登记的 Filter 都会被加载。显式类名更灵活，�
 
 | 扩展点 | 用途 | 接入方式 |
 | --- | --- | --- |
-| `com.rover.common.spi.filter.Filter` | 在请求转发前后做鉴权、灰度标记、审计、业务限流等轻量处理 | SPI 自动发现，或在 `filters.classes` 中填写全限定类名 |
-| `com.rover.common.spi.loadbalance.LoadBalancer` | 固定转发环节中的上游选择策略，从健康实例列表中选择一个上游实例 | SPI `name()` 选择，或直接填写实现类全限定名 |
+| `com.rover.common.spi.plugin.RoutePluginFactory`（首选） | 按路由预编译执行的业务治理插件，支持模板复用与热更新/回滚 | SPI 自动发现（`plugins/` JAR），或在嵌入式网关中调用 `registerPlugin(...)` |
+| `com.rover.common.spi.filter.Filter` | 全局请求链路中做统一鉴权、灰度标记、审计、自定义分布式限流等 | SPI 自动发现，或在 `filters.classes` 中填写全限定类名 |
+| `com.rover.common.spi.loadbalance.LoadBalancer` | `UpstreamSelector` 上游选点策略，从健康候选实例中选择目标 | SPI `name()` 选择，或直接填写实现类全限定名 |
+| `ext-plugin-pre-req`（RVRP v1 外部 Runner） | 使用 Rust / Python 等非 Java 语言编写路由前置插件 | 启动 `ext-runners/` 进程，并在路由 `plugins.ext-plugin-pre-req` 配置 `socket` 与 `conf` |
 
-Filter 的 `getOrder()` 越小越早执行。过滤器要继续执行后续链路时，需要调用 `chain.doFilter(context)`。读取鉴权头时可以使用 `context.requestHeader(name)`。拒绝请求时可以使用 `context.reject(status, body)`，然后返回已完成的 Future。Gateway 自带的本地限流可通过 `rover.gateway.rateLimit` 开启。按用户、租户或共享全局维度限流时，建议关闭内置限流，并实现自己的 Filter。进程内熔断走 `rover.gateway.circuitBreaker`，挂在选点和转发收尾，不是独立 Filter。连不上换台走 `rover.gateway.retry.enabled`，也不是独立 Filter。
+无论 `RoutePlugin` 还是 `Filter`，放行后续链路都需要调用 `chain.doFilter(context)`。读取请求头可使用 `context.requestHeader(name)`，改写请求头/URI 可使用 `setRequestHeader` / `addRequestHeader` / `removeRequestHeader` / `setRequestUri`，改写响应头可调用 `addResponseHeaderOp(...)`，拒绝或短路请求可直接调用 `context.reject(status, body)` 或 `context.writeResponse(status, contentType, headers, body)` 并返回 `CompletableFuture.completedFuture(null)`。Filter 的 `getOrder()` 越小越早执行；路由级插件则按 `defaultPriority()`（或路由配置中的 `_priority`）升序执行。Gateway 全局本地限流通过 `rover.gateway.rateLimit` 控制（当路由已启用路由级 `rate-limit` 插件时自动跳过全局限流）；进程内熔断走 `rover.gateway.circuitBreaker`，失败换台重试走 `rover.gateway.retry.enabled`，二者均集成在 `UpstreamSelectFilter` / `ProxyForwardFilter` 中，不是独立 Filter。
 
 ## 2. 创建最小 Maven 插件项目
 
@@ -50,7 +78,63 @@ Filter 的 `getOrder()` 越小越早执行。过滤器要继续执行后续链�
 
 ## 3. 实现插件类
 
-### Filter 示例
+### 路由级插件 `RoutePluginFactory` 示例（首选）
+
+`RoutePluginFactory` 在启动或路由热更新时把路由配置预编译为不可变的 `RoutePlugin` 实例，避免热路径重复解析配置。完整 12 个内置插件、YAML `pluginConfigs` 模板与管理口热更新示例见 [路由级插件使用指南](./ROUTE_PLUGINS.zh-CN.md)。
+
+```java
+package com.example.rover;
+
+import com.rover.common.spi.plugin.PluginConfigReader;
+import com.rover.common.spi.plugin.RoutePlugin;
+import com.rover.common.spi.plugin.RoutePluginFactory;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+
+public final class TenantGuardPluginFactory implements RoutePluginFactory {
+    @Override
+    public String name() {
+        return "tenant-guard";
+    }
+
+    @Override
+    public int defaultPriority() {
+        return 220;
+    }
+
+    @Override
+    public RoutePlugin create(Map<String, Object> config) {
+        String expected = PluginConfigReader.requiredString(config, "tenant");
+        return (ctx, chain) -> {
+            if (!expected.equals(ctx.requestHeader("X-Tenant-Id"))) {
+                ctx.reject(403, "Tenant mismatch");
+                return CompletableFuture.completedFuture(null);
+            }
+            return chain.doFilter(ctx);
+        };
+    }
+}
+```
+
+### 跨语言外部插件 Runner（`ext-plugin-pre-req`，RVRP v1）
+
+若希望使用 **Rust** 或 **Python** 编写路由前置插件，无需编译 Java JAR：直接运行 [`ext-runners/`](../ext-runners/README.md) 中的 Rust（UDS/TCP）或 Python（UDS/TCP）Runner，并在路由中挂载内置 `ext-plugin-pre-req` 插件：
+
+```yaml
+plugins:
+  ext-plugin-pre-req:
+    socket: unix:///tmp/rover-rust.sock   # 或 tcp://127.0.0.1:19900
+    timeoutMillis: 300
+    poolSize: 8
+    allowDegradation: false
+    conf:
+      - name: rust-guard
+        value:
+          header: X-Api-Token
+          token: secret-token
+```
+
+### 全局 Filter 示例
 
 ```java
 package com.example.rover;
@@ -176,14 +260,19 @@ public final class RequestTagFilter implements Filter, ConfigurablePlugin {
 
 ## 4. 声明 SPI
 
-在插件项目中创建以下文件之一（或同时创建两个）：
+在插件项目中创建以下文件之一（或按需同时创建）：
 
 ```text
+src/main/resources/META-INF/services/com.rover.common.spi.plugin.RoutePluginFactory
 src/main/resources/META-INF/services/com.rover.common.spi.filter.Filter
 src/main/resources/META-INF/services/com.rover.common.spi.loadbalance.LoadBalancer
 ```
 
 每个文件每行写一个实现类的全限定名。这里填写类名，不填写 `.class` 或 JAR 路径。例如：
+
+```text
+com.example.rover.TenantGuardPluginFactory
+```
 
 ```text
 com.example.rover.RequestTagFilter
@@ -193,7 +282,7 @@ com.example.rover.RequestTagFilter
 com.example.rover.FirstHealthyLoadBalancer
 ```
 
-文件名、包名和大小写需要完全匹配。你也可以不使用 SPI，而是在 `filters.classes` 中显式配置 Filter 的全限定类名。LoadBalancer 可以把 `gateway.loadbalance.strategy` 直接设为实现类全限定名。
+文件名、包名和大小写需要完全匹配。路由级 `RoutePluginFactory` 发现后，可在 `rover-gateway.yml` 的 `routes[].plugins`、`pluginConfigs` 或 `/_manage/routes/plugins` 中按 `name()` 挂载，并通过 `GET /_manage/plugins` 查看元数据。全局 `Filter` 也可以不使用 SPI，而在 `filters.classes` 中显式配置全限定类名；`LoadBalancer` 可以把 `gateway.loadbalance.strategy` 直接设为实现类全限定名。
 
 若选择显式类名方式，可以不提供 SPI 文件。配置示例如下：
 
@@ -241,7 +330,7 @@ rover:
 
 ## 6. 验证是否接入成功
 
-1. 启动 Gateway，检查日志中的 `Loaded ... plugin jar(s)`、`Discovered plugin filter via SPI` 或 `Gateway filter chain ready`。
+1. 启动 Gateway，检查日志中的 `Loaded ... route plugin jar(s)`、`Discovered route plugin: name=...`、`Loaded ... plugin jar(s)`、`Discovered plugin filter via SPI` 或 `Gateway filter chain ready`；对路由级插件可直接调用 `GET /_manage/plugins` 确认已注册元数据及 `source`（`BUILTIN` / `SPI`）。
 2. `gateway.loadbalance.strategy` 控制 Gateway 当前使用哪一个负载均衡策略。它可以填写内置策略、LoadBalancer SPI `name()` 或实现类全限定名。该项属于启动/插件装配配置，不在 Admin 中修改。Admin 仪表盘只展示当前运行状态。
 3. 多个策略可以共存，但一次只能选中一个全局策略。SPI 名称重复时，Gateway 会启动失败。这里的重复也包括和内置策略同名。
 4. 对匹配路由发起一次请求，在请求追踪或业务日志中确认 Filter 已执行。对 LoadBalancer，可以观察请求是否按自定义策略选择实例。

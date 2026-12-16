@@ -52,8 +52,8 @@ npm run dev
    ```
 4. 启动前端：`npm run dev`
 5. 本页点「GET /api/hello」；成功会在下方「最新响应」出 JSON，统计区会记端口。
-5. 若要在 Admin「请求追踪」看到这些请求：把 `gateway.trace.sampleRate` 调到 `1`（默认 `0` 只记慢请求）。
-6. 点击测试按钮，观察端口分布变化。
+6. 若要在 Admin「请求追踪」看到这些请求：把 `gateway.trace.sampleRate` 调到 `1`（默认 `0` 只记慢请求）。
+7. 点击测试按钮，观察端口分布变化。
 
 ## 构建
 

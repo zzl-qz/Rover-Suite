@@ -11,8 +11,10 @@ Agent 的双版本故障、真实流量、告警窗口与网关回执专项，�
 
 ```text
 rover-gateway-test/
-├── backend/    # Spring Boot 测试服务，已接入 Rover Starter
-├── frontend/   # Vue 3 测试面板
+├── backend/      # Spring Boot 测试服务，已接入 Rover Starter
+├── frontend/     # Vue 3 测试面板
+├── replay/       # S0-06 Agent 故障回放场景定义（scenarios.json）
+├── stream-lab/   # SSE / WebSocket 长连接治理实验场（隔离真实进程，Node mock + 真实网关 JAR）
 └── README.md
 ```
 
@@ -93,8 +95,21 @@ npm run dev
 - 并发请求与响应耗时。
 - 上游延迟、404 与模拟错误。
 
+## 6. 长连接治理实验场（`stream-lab/`）
+
+[`stream-lab/`](./stream-lab/README.md) 提供完全隔离的真实进程测试环境（工作目录 `stream-lab/run/`，不碰仓库根目录 `config/`），使用 Node 18+ Mock 后端（SSE + WebSocket Echo + 控制接口，端口 `19001`）与真实 Gateway JAR（端口 `18080`），覆盖 `per-ip`、`trusted-xff`、`rate`、`breaker`、`drain`、`shutdown`、`leak` 共 7 个长连接治理场景：
+
+```bash
+cd rover-gateway-test/stream-lab
+node lab.mjs --build        # 先重新打包网关 JAR，再运行全部场景
+node lab.mjs per-ip rate    # 仅运行指定场景
+node lab.mjs up             # 拉起环境供手工 curl（Ctrl+C 退出）
+```
+
+详细场景说明与后端控制接口见 [`stream-lab/README.md`](./stream-lab/README.md)。
+
 ## 注意事项
 
 - 本测试使用本地空 token 配置，不是生产安全示例。
-- 如果 YAML 路由修改不生效，检查 `config/routes.overlay.json` 是否在覆盖路由列表。
+- 如果 YAML 路由修改不生效，检查 Gateway 路由事务库 `config/routes.overlay.json.state.db`（或旧迁移文件 `config/routes.overlay.json`）是否在覆盖路由列表。
 - 完整生产配置、鉴权和部署边界见[使用指南](../docs-public/user-guide.zh-CN.md)。

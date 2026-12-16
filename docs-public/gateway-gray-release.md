@@ -170,8 +170,7 @@ An unknown commit outcome requires reconciliation with the original operation ID
 
 ### Persistence
 
-Routes and receipts share a transaction in `config/routes.overlay.json.state.mv.db`,
-with a separate generation/high-water witness. The old `routes.overlay.json` is
+Routes and receipts share a transaction in the Gateway route state store: embedded single-file SQLite `config/routes.overlay.json.state.db` by default (`DELETE` journal + `FULL` sync, zero configuration), or `mysql` / `postgresql` (alias `pg`) / legacy `h2` via `rover.gateway.storage.*`, paired with a generation/high-water witness. The old `routes.overlay.json` is
 only an initial migration input; an existing transaction store never falls back
 to stale JSON/YAML. See [receipt retention and recovery](gateway-operation-receipts.zh-CN.md).
 
@@ -295,5 +294,5 @@ show P95. See the [Admin guide](./admin-guide.md) for cumulative rejects, empty 
 - No Gateway-side automatic guardrail beyond the primitive above.
 - No separate Nameserver "pause / resume serving" state; version routing is
   achieved through `group`.
-- Gateway operation history is bounded and held in memory; Admin persists Agent change records when its record store is configured.
+- Gateway route changes and operation receipts are persisted transactionally in the Gateway route state store (embedded SQLite `config/routes.overlay.json.state.db` by default, or MySQL / PostgreSQL / H2, with 30-day receipt retention; only the in-memory fast rollback snapshot window is bounded to the latest `5` applied snapshots). Admin also persists Agent change records and job history by default in SQLite WAL (`./rover-logs/rover.db`, or MySQL / PostgreSQL / H2).
 - Release operations use the route editor and Agent approval flow; there is no separate release console.

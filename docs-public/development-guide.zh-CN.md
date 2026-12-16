@@ -1,10 +1,10 @@
 # 二次开发指南
 
-[English](./development-guide.md) · [文档索引](./README.md)
+[English](./development-guide.md) · [源码导览](./CODEBASE_TOUR.zh-CN.md) · [路由级插件](./ROUTE_PLUGINS.zh-CN.md) · [文档索引](./README.md)
 
-这份指南适合需要扩展 Rover-Suite 或维护私有分支的团队。Rover-Suite 倾向使用显式的 Java 扩展点和尽可能小的部署面，优先选择能解决问题的最小扩展方式。欢迎提交 Issue、讨论和聚焦明确的 Pull Request；大型设计变更建议先提交 Issue 对齐方案。
+这份指南适合需要扩展 Rover-Suite 或维护私有分支的团队。Rover-Suite 倾向使用显式的扩展点和尽可能小的部署面，优先选择能解决问题的最小扩展方式。欢迎提交 Issue、讨论和聚焦明确的 Pull Request；大型设计变更建议先提交 Issue 对齐方案。
 
-面向普通使用者的插件创建、打包、配置和验证流程，请看[插件开发与接入](./plugin-development.zh-CN.md)。
+面向普通使用者的插件创建、打包、配置和验证流程，请看[插件开发与接入](./plugin-development.zh-CN.md)；快速定位全仓代码结构与核心数据面类，请看[源码导览（CODEBASE_TOUR）](./CODEBASE_TOUR.zh-CN.md)。
 
 ## 1. 本地开发
 
@@ -12,11 +12,15 @@
 
 - JDK 17+
 - Maven 3.6+
-- 只有修改对应 HTTP Registrar 示例时才需要其他语言运行时
+- 可选多语言运行时：仅在改动对应组件时需要 Rust 1.70+（`roverctl`、`ext-runners/rust-runner`）、Python 3（`clients/python`、`ext-runners/python-runner`）、Node.js 18+（`clients/node`、Admin 前端 JS 测试、`rover-gateway-test/stream-lab`）、Go 1.21+（`clients/go`）或 PHP / CMake（`examples/http-registration`）
 
-构建并运行全部 Java 测试：
+构建、Checkstyle 门禁并运行全部 Java 测试：
 
 ```bash
+# 代码可读性与规范门禁（0 违规，已绑定 validate 阶段）
+mvn -o checkstyle:check
+
+# 全量编译与单元测试
 mvn clean verify
 ```
 
@@ -38,40 +42,56 @@ mvn clean install -DskipTests
 
 ## 2. 模块地图
 
+仓库根 [`pom.xml`](../pom.xml) 包含 **12 个 Maven 子模块**，并配套 3 个多语言独立目录（`roverctl/`、`ext-runners/`、`clients/`）：
+
+### 12 个 Maven 子模块
+
 | 模块 | 职责 |
 | :--- | :--- |
-| [`rover-common`](../rover-common/) | 公共模型、协议原语、JSON/配置工具与公开 SPI 契约 |
-| [`rover-nameserver-core`](../rover-nameserver-core/) | 注册表、owner、健康过期、推送、TCP listener、HTTP/管理适配层 |
+| [`rover-common`](../rover-common/) | 公共模型、协议原语、SQLite/MySQL/PG/H2 数据源抽象、JSON/配置工具与公开 SPI 契约（含 `RoutePluginFactory`、`Filter`、`LoadBalancer`、`ServiceDiscovery`） |
+| [`rover-nameserver-core`](../rover-nameserver-core/) | 注册表、owner、健康过期、推送、TCP listener、HTTP Client API（含 `GET /v1/client/instances` ETag 304 发现）与管理适配层 |
 | [`rover-nameserver-bootstrap`](../rover-nameserver-bootstrap/) | Nameserver YAML 映射与可执行进程装配 |
 | [`rover-nameserver-client`](../rover-nameserver-client/) | Java TCP 客户端、重连/恢复、缓存、查询、订阅 |
 | [`rover-nameserver-starter`](../rover-nameserver-starter/) | Spring Boot 自动配置与服务提供方生命周期 |
-| [`rover-gateway-core`](../rover-gateway-core/) | Netty Server、路由、Filter、代理、发现、负载均衡、运行时状态 |
+| [`rover-gateway-core`](../rover-gateway-core/) | Netty Server（原生 TLS/SNI/h2/h2c）、Radix 多维路由、12 个路由级预编译插件、四段式过滤器链、HTTP/HTTPS/WSS/HTTP2/gRPC 代理、主动健康检查、W3C/OTLP、发现、负载均衡与持久化路由事务库 |
 | [`rover-gateway-bootstrap`](../rover-gateway-bootstrap/) | Gateway YAML 映射与可执行进程装配 |
-| [`rover-admin`](../rover-admin/) | 可选 UI/Server，通过 HTTP 调用管理 API，不依赖两个 core 模块 |
+| [`rover-gateway-adapter-nacos`](../rover-gateway-adapter-nacos/) | 可选 Nacos 服务发现适配器 |
 | [`rover-agent-core`](../rover-agent-core/) | Ops Agent 领域与规则层：领域对象、只读端口、中立快照与诊断规则，不依赖 Spring / Jackson |
 | [`rover-agent-runtime`](../rover-agent-runtime/) | Ops Agent 运行层：Spring AI + StateGraph 编排、任务生命周期、模型解读；由 `rover-admin` 装配 |
-| [`rover-gateway-adapter-nacos`](../rover-gateway-adapter-nacos/) | 可选 Nacos 服务发现适配器 |
-| [`rover-gateway-test/backend`](../rover-gateway-test/backend/) | Spring Boot Starter 接入示例 |
+| [`rover-admin`](../rover-admin/) | 可选 UI/Server（默认 SQLite WAL，可切 MySQL/PG/H2），通过 HTTP 调用管理 API，不依赖两个 core 模块 |
+| [`rover-gateway-test/backend`](../rover-gateway-test/backend/) | Spring Boot Starter 接入示例与网关功能验证后端 |
 
-运行时链路与依赖方向见[架构说明](./architecture.zh-CN.md)。
+### 多语言与运维配套目录
+
+| 目录 | 职责 |
+| :--- | :--- |
+| [`roverctl/`](../roverctl/) | 零第三方依赖 Rust 单二进制运维与压测 CLI（`diff` / `apply` / `doctor` / `bench`），详见 [ROVERCTL.zh-CN.md](./ROVERCTL.zh-CN.md) |
+| [`ext-runners/`](../ext-runners/README.md) | 零依赖跨语言外部插件 Runner（RVRP v1 二进制协议，含 `rust-runner` 与 `python-runner`，支持 UDS / TCP） |
+| [`clients/`](../clients/README.md) | 零依赖多语言 Nameserver HTTP SDK（Python / Node.js / Go），支持注册、心跳、注销与 ETag 304 服务发现 |
+
+运行时链路、依赖方向与核心数据面类索引见[架构说明](./architecture.zh-CN.md)与[源码导览](./CODEBASE_TOUR.zh-CN.md)。
 
 ## 3. 先选择扩展方式
 
 | 需求 | 推荐扩展方式 |
 | :--- | :--- |
-| 增加服务提供方语言 | 按 OpenAPI 实现 HTTP Registrar 状态机，无需改服务端 |
-| 检查、补充、拒绝或短路 Gateway 请求 | `Filter` 插件 JAR |
+| 按路由挂载鉴权、WAF、限流、CORS、改写、Mock、故障注入、流量镜像 | 内置 12 路由级插件或自定义 [`RoutePluginFactory`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePluginFactory.java) SPI（支持 `pluginConfigs` 模板与热更新），详见 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) |
+| 使用 Rust / Python 等非 Java 语言写网关路由前置插件 | 内置 `ext-plugin-pre-req` + [`ext-runners/`](../ext-runners/README.md)（RVRP v1 外部 Runner） |
+| 非 Java 服务注册与发现 | 优先复用 [`clients/`](../clients/README.md)（Python / Node.js / Go 零依赖 SDK）；其他语言按 OpenAPI 实现 HTTP Client API，无需改服务端 |
+| 全网关统一拦截、跨路由审计或配合 `ConfigurablePlugin` 动态调参 | 全局 `Filter` 插件 JAR |
 | 增加上游选择算法 | `LoadBalancer` 插件 JAR |
 | 接入外部发现源 | 源码级 `ServiceDiscovery` 适配与 Gateway 装配 |
 | 增加服务提供方传输协议 | 调用 `RegistrationService` 的源码适配层 |
 | 改变租约存储、revision 或 owner 语义 | 修改 core，并增加并发与兼容测试 |
 | 增加可热更的运行时配置 | Runtime key + manager + applier + 线程安全应用 |
 
-Filter 和 LoadBalancer 支持 ServiceLoader JAR。ServiceDiscovery 当前只提供源码契约，不会从 `plugins/` 目录加载。三者的扩展方式不同，不能都按“丢进 JAR 即可”的插件理解。
+`RoutePluginFactory`、`Filter` 和 `LoadBalancer` 三类 SPI 均支持 `plugins/` 目录 ServiceLoader JAR；`ServiceDiscovery` 当前只提供源码契约，不会从 `plugins/` 目录加载。
 
-## 4. Filter 插件
+## 4. 路由级 `RoutePluginFactory` 与全局 `Filter` 插件
 
-实现 [`Filter`](../rover-common/src/main/java/com/rover/common/spi/filter/Filter.java)：
+日常业务治理优先使用**路由级插件** [`RoutePluginFactory`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePluginFactory.java)（位于四段式过滤器链第 1.5 段 `RoutePluginFilter`）：在 `create(Map<String, Object> config)` 编译期完成参数校验与结构预编译，热路径直接执行不可变 [`RoutePlugin`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePlugin.java)，并通过 `META-INF/services/com.rover.common.spi.plugin.RoutePluginFactory` 自动发现（也支持在嵌入式网关通过 `RoutePluginFactory.of(...)` / `stateless(...)` 注册）。完整示例见 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) 与 [插件开发与接入](./plugin-development.zh-CN.md)。
+
+需要作用于全部请求的全局过滤器时，实现 [`Filter`](../rover-common/src/main/java/com/rover/common/spi/filter/Filter.java)：
 
 ```java
 package example.rover;
@@ -89,7 +109,12 @@ public final class TenantContextFilter implements Filter {
 
     @Override
     public CompletableFuture<Void> doFilter(RequestContext context, FilterChain chain) {
-        context.setAttribute("tenant", "default");
+        String tenant = context.requestHeader("X-Tenant-Id");
+        if (tenant == null || tenant.isBlank()) {
+            context.reject(400, "Missing X-Tenant-Id");
+            return CompletableFuture.completedFuture(null);
+        }
+        context.setAttribute("tenant", tenant);
         return chain.doFilter(context);
     }
 }
@@ -110,11 +135,10 @@ example.rover.TenantContextFilter
 将 JAR 放到 `filters.pluginDir`（默认 `plugins`），或在 `filters.classes` 中填入带 public 无参构造器的类。
 `getOrder()` 越小越先执行。避免阻塞 Netty 线程，需要返回 `CompletableFuture`；插件实例要线程安全，最好无状态。
 
-`RequestContext` 可以传递属性并放行链路。当前短路回写响应需要转为
-[`GatewayRequestContext`](../rover-gateway-core/src/main/java/com/rover/gateway/core/filter/GatewayRequestContext.java)
-并调用 `writeText`，所以该类插件会额外耦合 `rover-gateway-core`。对宿主 API 使用 `provided` 依赖，并与宿主版本保持一致。
+[`RequestContext`](../rover-common/src/main/java/com/rover/common/spi/filter/RequestContext.java) 已直接暴露请求与响应操作能力，包括读写属性、读取请求方法/路径/URI/IP/Query/请求头、修改上游请求头与 URI、登记响应头改写（`addResponseHeaderOp`），以及**直接短路回写响应**：`context.reject(status, body)`（纯文本响应）与 `context.writeResponse(status, contentType, headers, body)`（自定义状态码、Content-Type 与响应头）。无需强转内部 `GatewayRequestContext`，插件只需 `provided` 依赖 `rover-common` 并与宿主版本保持一致即可。
 
-当前没有插件目录 watcher。Filter 只在过滤器链初始组装/重新组装时扫描 JAR；替换 JAR 后重启 Gateway 是最可预期的发布方式。实现见
+当前没有插件目录 watcher。外挂 JAR 在启动或过滤器链重建时扫描；新增或替换 JAR 后重启 Gateway 是最可预期的发布方式（而路由级插件的配置挂载与调整可通过 `/_manage/routes/plugins` 原子热更新）。实现见
+[`RoutePluginRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/plugin/RoutePluginRegistry.java) 与
 [`GatewayFilterAssembler`](../rover-gateway-core/src/main/java/com/rover/gateway/core/filter/GatewayFilterAssembler.java)。
 
 ## 5. LoadBalancer 插件
@@ -262,12 +286,12 @@ flowchart TB
 
 ## 8. 运行时配置扩展
 
-启动配置顺序是 `./config/*.yml > classpath YAML > 代码默认值`。运行时 overlay 只支持已注册的键。当前热更范围有意保持在小集合：
+启动配置顺序是 `./config/*.yml > classpath YAML > 代码默认值`。运行时 overlay 只支持已注册的热更键。当前热更范围有意保持在受控集合（详见 [`GatewayRuntimeConfigManager`](../rover-gateway-core/src/main/java/com/rover/gateway/core/config/GatewayRuntimeConfigManager.java)）：
 
-- Gateway：负载均衡策略、代理请求超时、metrics、Filter 开关、trace。
+- Gateway：代理请求超时（`gateway.request.timeoutMillis`）、metrics（`metrics.*`）、Filter 总开关（`filter.enabled`）、全局本地限流（`rateLimit.*`）、进程内熔断（`circuitBreaker.*`）、连接失败重试（`retry.enabled`）、请求链路追踪（`trace.*`）以及实现 `ConfigurablePlugin` 的插件配置（`gateway.plugin.<namespace>.<key>`）。
 - Nameserver：健康扫描周期、心跳超时、实例过期、push 开关。
 
-端口、绑定地址、token、发现类型、插件路径/类、Client API 开关和 CORS 需要重启。路由 overlay 会整体替代 YAML 路由。
+`gateway.loadbalance.strategy` 属于启动/插件装配配置，不在运行时热更新范围内（直接调用更新会抛出 `UnsupportedOperationException`），需在 `rover-gateway.yml` 中修改并重启 Gateway。此外，端口、绑定地址、TLS 证书与出站客户端（`proxy.outbound` / `server.ioTransport`）、主动健康检查、存储引擎（`storage.*`）、token、发现类型、插件路径/类、Client API 开关和全局 CORS 均需要重启生效。路由表与路由级插件/模板支持通过 `/_manage/routes`、`/_manage/routes/plugins`、`/_manage/plugin-configs` 原子热更新（路由 overlay 整体替代 YAML 路由）。
 
 增加热配置键时：
 
@@ -292,7 +316,41 @@ flowchart TB
 
 ## 10. 验证与变更检查
 
-Registrar 检查：
+Java Checkstyle 门禁与核心测试：
+
+```bash
+# 0 违规门禁（已绑定 validate 阶段）
+mvn -o checkstyle:check
+
+# 全量构建与单元测试
+mvn clean verify
+```
+
+Admin 前端 JS 单元测试（Node 18+）：
+
+```bash
+node --test rover-admin/src/test/js/*.test.cjs
+```
+
+多语言 CLI、外部 Runner 与客户端 SDK 测试：
+
+```bash
+# Rust: roverctl 与 rust-runner（离线零依赖）
+(cd roverctl && cargo test --offline)
+(cd ext-runners/rust-runner && cargo test --offline)
+
+# Python: clients SDK 与 python-runner
+python3 -m unittest clients/python/test_rover_nameserver.py
+python3 -m unittest ext-runners/python-runner/test_runner.py
+
+# Node.js: clients SDK
+node --test clients/node/rover-nameserver.test.mjs
+
+# Go: clients SDK
+(cd clients/go && go test ./...)
+```
+
+历史 HTTP Registrar 示例检查（`examples/http-registration/`）：
 
 ```bash
 node --test examples/http-registration/node/rover_registrar.test.js

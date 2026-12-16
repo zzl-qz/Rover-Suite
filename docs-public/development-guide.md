@@ -1,13 +1,10 @@
 # Development Guide
 
-[简体中文](./development-guide.zh-CN.md) · [Documentation index](./README.md)
+[简体中文](./development-guide.zh-CN.md) · [Codebase Tour (zh-CN)](./CODEBASE_TOUR.zh-CN.md) · [Route Plugins (zh-CN)](./ROUTE_PLUGINS.zh-CN.md) · [Documentation index](./README.md)
 
-This guide is for project maintainers and teams maintaining a private fork. Rover-Suite favors explicit Java
-extension points and a small deployment surface; choose the narrowest extension that solves the problem. The public
-The repository welcomes Issues, discussions, and focused pull requests; large
-design changes should start with an Issue.
+This guide is for project maintainers and teams maintaining a private fork. Rover-Suite favors explicit extension points and a small deployment surface; choose the narrowest extension that solves the problem. The public repository welcomes Issues, discussions, and focused pull requests; large design changes should start with an Issue.
 
-For an end-user, step-by-step plugin workflow, see [Plugin Development and Integration](./plugin-development.md).
+For an end-user, step-by-step plugin workflow, see [Plugin Development and Integration](./plugin-development.md); for a repository-wide code map and data-plane class index, see [Codebase Tour](./CODEBASE_TOUR.zh-CN.md).
 
 ## 1. Local development
 
@@ -15,11 +12,15 @@ Requirements:
 
 - JDK 17+
 - Maven 3.6+
-- Optional language runtimes only when changing the corresponding HTTP Registrar example
+- Optional language runtimes only when changing the corresponding components: Rust 1.70+ (`roverctl`, `ext-runners/rust-runner`), Python 3 (`clients/python`, `ext-runners/python-runner`), Node.js 18+ (`clients/node`, Admin frontend JS tests, `rover-gateway-test/stream-lab`), Go 1.21+ (`clients/go`), or PHP / CMake (`examples/http-registration`)
 
-Build and run all Java tests:
+Run the Checkstyle gate and all Java tests:
 
 ```bash
+# Code style & readability gate (0 violations; bound to the validate phase)
+mvn -o checkstyle:check
+
+# Full build and unit tests
 mvn clean verify
 ```
 
@@ -41,41 +42,56 @@ See [Quick Start](./quick-start.md) for the runnable end-to-end path.
 
 ## 2. Module map
 
+The root [`pom.xml`](../pom.xml) declares **12 Maven submodules**, accompanied by 3 standalone polyglot directories (`roverctl/`, `ext-runners/`, `clients/`):
+
+### 12 Maven submodules
+
 | Module | Responsibility |
 | :--- | :--- |
-| [`rover-common`](../rover-common/) | Shared models, protocol primitives, JSON/config utilities, and public SPI contracts |
-| [`rover-nameserver-core`](../rover-nameserver-core/) | Registry, ownership, health expiry, push, TCP listeners, HTTP/management adapters |
+| [`rover-common`](../rover-common/) | Shared models, protocol primitives, SQLite/MySQL/PG/H2 datasource abstractions, JSON/config utilities, and public SPI contracts (`RoutePluginFactory`, `Filter`, `LoadBalancer`, `ServiceDiscovery`) |
+| [`rover-nameserver-core`](../rover-nameserver-core/) | Registry, ownership, health expiry, push, TCP listeners, HTTP Client API (including `GET /v1/client/instances` with ETag 304 discovery), and management adapters |
 | [`rover-nameserver-bootstrap`](../rover-nameserver-bootstrap/) | Nameserver YAML mapping and executable assembly |
 | [`rover-nameserver-client`](../rover-nameserver-client/) | Java TCP client, reconnect/recovery, cache, query, subscription |
 | [`rover-nameserver-starter`](../rover-nameserver-starter/) | Spring Boot auto-configuration and provider lifecycle |
-| [`rover-gateway-core`](../rover-gateway-core/) | Netty server, routes, filters, proxy, discovery, load balancing, runtime state |
+| [`rover-gateway-core`](../rover-gateway-core/) | Netty server (native TLS/SNI/h2/h2c), Radix multi-dimensional router, 12 pre-compiled route plugins, 4-stage filter chain, HTTP/HTTPS/WSS/HTTP2/gRPC proxy, active health check, W3C/OTLP, discovery, load balancing, and persistent route state store |
 | [`rover-gateway-bootstrap`](../rover-gateway-bootstrap/) | Gateway YAML mapping and executable assembly |
-| [`rover-admin`](../rover-admin/) | Optional UI/server that calls management APIs over HTTP; it does not depend on either core module |
+| [`rover-gateway-adapter-nacos`](../rover-gateway-adapter-nacos/) | Optional Nacos service-discovery adapter |
 | [`rover-agent-core`](../rover-agent-core/) | Ops Agent domain and rules layer: domain objects, read-only ports, neutral snapshots, diagnosis rules; no Spring / Jackson |
 | [`rover-agent-runtime`](../rover-agent-runtime/) | Ops Agent runtime: Spring AI + StateGraph orchestration, task lifecycle, model interpretation; wired by `rover-admin` |
-| [`rover-gateway-adapter-nacos`](../rover-gateway-adapter-nacos/) | Optional Nacos service-discovery adapter |
-| [`rover-gateway-test/backend`](../rover-gateway-test/backend/) | Spring Boot Starter integration example |
+| [`rover-admin`](../rover-admin/) | Optional UI/server (SQLite WAL by default; switchable to MySQL/PG/H2) calling management APIs over HTTP; does not depend on either core module |
+| [`rover-gateway-test/backend`](../rover-gateway-test/backend/) | Spring Boot Starter integration example and Gateway test backend |
 
-The [Architecture](./architecture.md) describes runtime flows and dependency direction.
+### Polyglot & ops companion directories
+
+| Directory | Responsibility |
+| :--- | :--- |
+| [`roverctl/`](../roverctl/) | Zero-dependency Rust single-binary ops & benchmark CLI (`diff` / `apply` / `doctor` / `bench`); see [ROVERCTL.zh-CN.md](./ROVERCTL.zh-CN.md) |
+| [`ext-runners/`](../ext-runners/README.md) | Zero-dependency external plugin runners (RVRP v1 binary protocol: `rust-runner` and `python-runner`, UDS / TCP) |
+| [`clients/`](../clients/README.md) | Zero-dependency polyglot Nameserver HTTP SDKs (Python / Node.js / Go) with register, heartbeat, unregister, and ETag 304 discovery |
+
+See [Architecture](./architecture.md) and [Codebase Tour](./CODEBASE_TOUR.zh-CN.md) for runtime flows, dependency direction, and key data-plane classes.
 
 ## 3. Choose an extension route
 
 | Need | Preferred extension |
 | :--- | :--- |
-| Add another provider language | Implement the HTTP Registrar state machine from the OpenAPI contract; no server change |
-| Inspect, enrich, reject, or short-circuit Gateway requests | `Filter` plugin JAR |
+| Per-route auth, WAF, rate limit, CORS, rewrite, mock, fault injection, or traffic mirror | 12 built-in route plugins or custom [`RoutePluginFactory`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePluginFactory.java) SPI (supports `pluginConfigs` templates & hot reload); see [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) |
+| Write per-route pre-request plugins in Rust / Python without Java | Built-in `ext-plugin-pre-req` + [`ext-runners/`](../ext-runners/README.md) (RVRP v1 external runner) |
+| Non-Java service registration & discovery | Reuse [`clients/`](../clients/README.md) (zero-dependency Python / Node.js / Go SDKs), or implement the HTTP Client API from OpenAPI for other languages with no server change |
+| Gateway-wide cross-cutting interception, global audit, or dynamic settings via `ConfigurablePlugin` | Global `Filter` plugin JAR |
 | Add an upstream selection algorithm | `LoadBalancer` plugin JAR |
 | Integrate another service registry | Source-level `ServiceDiscovery` adapter and Gateway wiring |
 | Add another provider transport | Source adapter that calls `RegistrationService` |
 | Change lease storage, revision, or ownership semantics | Core fork with concurrency and compatibility tests |
 | Add a runtime-updatable setting | Runtime key + manager + applier + thread-safe runtime change |
 
-Filter and LoadBalancer support ServiceLoader JARs. ServiceDiscovery currently exposes a source contract but is
-not loaded from `plugins/`; do not describe all three as drop-in plugins.
+`RoutePluginFactory`, `Filter`, and `LoadBalancer` all support `plugins/` ServiceLoader JARs; `ServiceDiscovery` exposes a source contract only and is not loaded from `plugins/`.
 
-## 4. Filter plugin
+## 4. Route-level `RoutePluginFactory` and global `Filter` plugins
 
-Implement [`Filter`](../rover-common/src/main/java/com/rover/common/spi/filter/Filter.java):
+Prefer **route-level plugins** via [`RoutePluginFactory`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePluginFactory.java) (stage 1.5 `RoutePluginFilter` in the 4-stage filter chain): validate and pre-compile configuration once inside `create(Map<String, Object> config)`, return an immutable [`RoutePlugin`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePlugin.java) for the hot path, and register via `META-INF/services/com.rover.common.spi.plugin.RoutePluginFactory` (or programmatically via `RoutePluginFactory.of(...)` / `stateless(...)` in embedded mode). See [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) and [Plugin Development](./plugin-development.md).
+
+When you need a global filter across every request, implement [`Filter`](../rover-common/src/main/java/com/rover/common/spi/filter/Filter.java):
 
 ```java
 package example.rover;
@@ -93,7 +109,12 @@ public final class TenantContextFilter implements Filter {
 
     @Override
     public CompletableFuture<Void> doFilter(RequestContext context, FilterChain chain) {
-        context.setAttribute("tenant", "default");
+        String tenant = context.requestHeader("X-Tenant-Id");
+        if (tenant == null || tenant.isBlank()) {
+            context.reject(400, "Missing X-Tenant-Id");
+            return CompletableFuture.completedFuture(null);
+        }
+        context.setAttribute("tenant", tenant);
         return chain.doFilter(context);
     }
 }
@@ -115,14 +136,10 @@ Put the JAR in the configured `filters.pluginDir` (default `plugins`) or list a 
 `filters.classes`. Lower `getOrder()` values run earlier. Return the `CompletableFuture`; do not block a Netty
 thread. Keep plugin instances thread-safe and preferably stateless.
 
-`RequestContext` can pass attributes and continue the chain. Writing a short-circuit response currently requires
-casting to
-[`GatewayRequestContext`](../rover-gateway-core/src/main/java/com/rover/gateway/core/filter/GatewayRequestContext.java)
-and calling `writeText`, which couples that plugin to `rover-gateway-core`. Use `provided` scope for host APIs and
-match the host version.
+[`RequestContext`](../rover-common/src/main/java/com/rover/common/spi/filter/RequestContext.java) directly provides request/response operations—shared attributes, request method/path/URI/IP/query/header accessors, outbound header & URI mutation, response header rewrite registration (`addResponseHeaderOp`), and **direct short-circuit responses** via `context.reject(status, body)` (plain text) or `context.writeResponse(status, contentType, headers, body)` (custom status, content type, and headers). You do **not** need to cast to internal `GatewayRequestContext`; depend only on `rover-common` with `provided` scope matching the host version.
 
-There is no plugin-directory watcher. Filter JARs are scanned when the filter chain is assembled/reassembled;
-restarting Gateway is the predictable deployment path after replacing a JAR. Relevant loader:
+There is no plugin-directory watcher. External JARs are scanned at startup or when the filter chain is assembled/reassembled, so restarting Gateway is the predictable deployment path after replacing a JAR (while route-level plugin attachment and config changes hot-reload atomically via `/_manage/routes/plugins`). Relevant loaders:
+[`RoutePluginRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/plugin/RoutePluginRegistry.java) and
 [`GatewayFilterAssembler`](../rover-gateway-core/src/main/java/com/rover/gateway/core/filter/GatewayFilterAssembler.java).
 
 ## 5. LoadBalancer plugin
@@ -281,13 +298,12 @@ of scope.
 ## 8. Runtime configuration extension
 
 Startup configuration follows `./config/*.yml > classpath YAML > code defaults`. Runtime overlays support only
-registered keys. Current hot-update areas are intentionally limited:
+registered hot keys. Current hot-update areas are intentionally bounded (see [`GatewayRuntimeConfigManager`](../rover-gateway-core/src/main/java/com/rover/gateway/core/config/GatewayRuntimeConfigManager.java)):
 
-- Gateway: load-balancing strategy, proxy request timeout, metrics, filter enablement, and tracing.
+- Gateway: proxy request timeout (`gateway.request.timeoutMillis`), metrics (`metrics.*`), filter enablement (`filter.enabled`), global local rate limiting (`rateLimit.*`), process-local circuit breaker (`circuitBreaker.*`), connect-fail retry (`retry.enabled`), request tracing (`trace.*`), and `ConfigurablePlugin` settings (`gateway.plugin.<namespace>.<key>`).
 - Nameserver: health scan interval, heartbeat timeout, instance expiry, and push enablement.
 
-Ports, bind hosts, tokens, discovery type, plugin paths/classes, Client API enablement, and CORS require restart.
-Route overlays replace the full YAML route list.
+`gateway.loadbalance.strategy` is a startup/plugin-mounting setting and is **not** hot-updatable (attempting to update it at runtime throws `UnsupportedOperationException`); change it in `rover-gateway.yml` and restart Gateway. Ports, bind hosts, TLS certificates and outbound/transport selection (`proxy.outbound` / `server.ioTransport`), active health checks, storage backends (`storage.*`), tokens, discovery type, plugin paths/classes, Client API enablement, and global CORS also require a restart. Route tables, per-route plugins, and `pluginConfigs` templates hot-reload atomically via `/_manage/routes`, `/_manage/routes/plugins`, and `/_manage/plugin-configs` (route overlays replace the full YAML route list).
 
 To add a hot key:
 
@@ -313,7 +329,41 @@ The project is currently `1.0.0-SNAPSHOT`; do not assume stable binary compatibi
 
 ## 10. Validation and change checklist
 
-Registrar checks:
+Java Checkstyle gate and core tests:
+
+```bash
+# 0-violation Checkstyle gate (bound to the validate phase)
+mvn -o checkstyle:check
+
+# Full build and unit tests
+mvn clean verify
+```
+
+Admin frontend JS unit tests (Node 18+):
+
+```bash
+node --test rover-admin/src/test/js/*.test.cjs
+```
+
+Polyglot CLI, external runners, and client SDK tests:
+
+```bash
+# Rust: roverctl and rust-runner (offline, zero external crates)
+(cd roverctl && cargo test --offline)
+(cd ext-runners/rust-runner && cargo test --offline)
+
+# Python: clients SDK and python-runner
+python3 -m unittest clients/python/test_rover_nameserver.py
+python3 -m unittest ext-runners/python-runner/test_runner.py
+
+# Node.js: clients SDK
+node --test clients/node/rover-nameserver.test.mjs
+
+# Go: clients SDK
+(cd clients/go && go test ./...)
+```
+
+Legacy HTTP Registrar example checks (`examples/http-registration/`):
 
 ```bash
 node --test examples/http-registration/node/rover_registrar.test.js
@@ -347,5 +397,4 @@ Before merging into a maintained branch:
 - Update OpenAPI, examples, both root READMEs, and public guides when their contract changes.
 - Record behavior changes, compatibility impact, verification commands, and known runtime limitations.
 
-Use Issues for public feedback. External pull requests are not accepted. Private-fork changes should still remain
-focused so a small team can review, revert, and maintain them.
+Public feedback can be submitted via Issues, discussions, or focused pull requests. Private-fork changes should also remain focused so a small team can review, revert, and maintain them.

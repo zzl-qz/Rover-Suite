@@ -133,7 +133,7 @@ upper = SCALE × 累计权重 / 总权重                              // 第 k 
 
 ### 落盘
 
-路由和回执同事务写入 `config/routes.overlay.json.state.mv.db`，配套见证文件检查代次和高水位。
+路由和回执同事务写入 Gateway 路由事务库：默认内置 SQLite 单文件 `config/routes.overlay.json.state.db`（`DELETE` 日志模式 + `FULL` 同步，零配置开箱即用），亦可通过 `rover.gateway.storage.*` 切换为 `mysql`、`postgresql`（别名 `pg`）或历史兼容的 `h2`，配套见证文件检查代次和高水位。
 旧 `config/routes.overlay.json` 仅用于首次迁移；事务库存在后不回退旧 JSON/YAML。
 备份、30 天回执期限与故障恢复边界见[持久操作回执](gateway-operation-receipts.zh-CN.md)。
 
@@ -217,5 +217,5 @@ Admin 侧栏「指标诊断」或路由行的「诊断」入口可直接查看�
 - 不做多节点逐节点生效确认；Admin 当前只面向单个 `gatewayUrl`。
 - 除上述原语外，网关侧不做自动护栏（按 5xx 率自动降权重）。
 - Nameserver 不提供独立的「暂停接流 / 恢复接流」状态；版本分流靠 `group` 已可实现。
-- Gateway 操作记录保存在有界内存中；Admin 配置记录库后会持久化 Agent 变更记录。
+- Gateway 路由变更与操作回执已同事务持久化到 Gateway 路由事务库（默认 SQLite `config/routes.overlay.json.state.db`，可配 MySQL / PostgreSQL / H2，完整回执默认保留 30 天；仅内存中用于一键回滚的历史快照窗口保留最近 `5` 次）；Admin 侧亦默认通过 SQLite WAL（`./rover-logs/rover.db`，可配 MySQL / PostgreSQL / H2）持久化 Agent 变更记录与作业状态。
 - 发布操作使用现有路由编辑和 Agent 审批入口，没有独立的发布控制台。

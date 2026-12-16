@@ -1,21 +1,47 @@
 # Plugin Development and Integration
 
-Rover Gateway plugins run inside the Gateway process. Rover currently exposes two pluggable extension points: user `Filter` plugins and load-balancing strategy plugins. They are not standalone services and are not Admin plugins: they participate directly in the Gateway request path and must match the Rover-Suite version.
+[简体中文](./plugin-development.zh-CN.md) · [Route-Level Plugins Guide (zh-CN)](./ROUTE_PLUGINS.zh-CN.md) · [External Runners](../ext-runners/README.md) · [Documentation Index](./README.md)
 
-This guide covers creating a JAR, declaring SPI metadata, placing it in Gateway, configuring it, and verifying it. A complete compilable demo can be maintained separately; before publishing a plugin, validate it with the same JDK and Rover-Suite version as the target deployment.
+Rover Gateway provides **3 in-process pluggable Java extension points** plus **1 cross-language external plugin runner**:
+
+1. **Route-level plugins (preferred: `RoutePluginFactory` SPI)**: declarative, per-route plugins with **12 built-in pre-compiled plugins** (`mock-response`, `ip-restriction`, `waf`, `cors`, `fault-injection`, `key-auth`, `jwt-auth`, `ext-plugin-pre-req`, `rate-limit`, `header-rewrite`, `response-rewrite`, `traffic-mirror`), reusable `pluginConfigs` templates, Admin UI orchestration, and atomic hot updates/rollbacks via `/_manage/routes/plugins`. Custom route plugins can also be mounted as `plugins/` SPI JARs or registered programmatically in Java. See [Route-Level Plugins Guide](./ROUTE_PLUGINS.zh-CN.md).
+2. **Global `Filter` plugins (`Filter` SPI)**: run in the global 4-stage filter chain for cross-route interception or dynamic settings via `ConfigurablePlugin`.
+3. **Load-balancing strategy plugins (`LoadBalancer` SPI)**: act as the upstream selection slot inside `UpstreamSelector` shared by `UpstreamSelectFilter` and `ProxyForwardFilter`.
+4. **Cross-language external plugin runners (`ext-plugin-pre-req`, RVRP v1)**: write pre-request route plugins in **Rust** or **Python** (over UDS or TCP) with zero Java code. See [`ext-runners/README.md`](../ext-runners/README.md).
+
+In-process Java plugins participate directly in the Gateway request path—they are not standalone services and not Admin plugins, and must match the Rover-Suite version. This guide covers creating a JAR, declaring SPI metadata, placing it in Gateway, configuring it, and verifying it; validate with the same JDK (17+) and Rover-Suite version as your target deployment before publishing.
 
 ## Extension points and loading paths at a glance
 
-There are **2 directly mountable extension points**. Each extension point supports SPI discovery and explicit configuration, so there are up to **4 operational loading paths**; these are not four plugin categories.
+There are **3 directly mountable Java extension points** under Gateway's `plugins` directory (`rover.gateway.filters.pluginDir`), complemented by cross-language external runners:
 
-| Extension point | SPI auto-discovery | Explicit class loading |
-| --- | --- | --- |
-| User `Filter` plugin | `META-INF/services/com.rover.common.spi.filter.Filter`, then ordered by `getOrder()` | Put the Filter FQCN in `rover.gateway.filters.classes` |
-| Load-balancing strategy plugin | `META-INF/services/com.rover.common.spi.loadbalance.LoadBalancer`, selected by `name()` | Put the implementation FQCN in `rover.gateway.loadbalance.strategy` |
+| Extension point / mode | Scope & hot-reload behavior | SPI auto-discovery | Explicit config / alternative registration |
+| --- | --- | --- | --- |
+| **Route-level `RoutePluginFactory` (preferred)** | Per-route execution, reusable `pluginConfigs` templates, atomic hot reload & rollback via `/_manage/routes/plugins` | `META-INF/services/com.rover.common.spi.plugin.RoutePluginFactory`, referenced by `name()` in route YAML or management APIs | Embedded Java via `GatewayHttpServer.builder().registerPlugin(...)` or `RoutePluginFactory.of` / `stateless` |
+| **Global `Filter` plugin** | Global 4-stage filter chain (all requests) | `META-INF/services/com.rover.common.spi.filter.Filter`, ordered by `getOrder()` | Put the Filter FQCN in `rover.gateway.filters.classes` |
+| **Load-balancing strategy `LoadBalancer`** | `UpstreamSelector` selection slot | `META-INF/services/com.rover.common.spi.loadbalance.LoadBalancer`, selected by `name()` | Put the implementation FQCN in `rover.gateway.loadbalance.strategy` |
+| **External plugin runner (`ext-plugin-pre-req`)** | Out-of-process (Rust / Python / etc.) invoked per route via RVRP v1 (UDS / TCP) | No Java JAR required; driven by built-in `ext-plugin-pre-req` route plugin | Configure `socket` (`unix://...` or `tcp://...`) and `conf` under route `plugins.ext-plugin-pre-req`; see [`ext-runners/README.md`](../ext-runners/README.md) |
 
-Both extension points share the same `pluginDir` and `URLClassLoader`. A `LoadBalancer` is not inserted as a separate `Filter` node; it is the strategy slot inside the fixed terminal `RouteAndProxyFilter` stage. `ServiceDiscovery`, registration transport adapters, and Nacos are source-level extensions today and are not mounted from `plugins`; the EventBus `ServiceLoader` is also a separate classpath mechanism, not a `plugins`-directory plugin.
+All three Java extension points share the same `pluginDir` scanning mechanism (`PluginSpiLoader`). Gateway assembles a clear **4-stage filter chain** (see `GatewayFilterAssembler`):
 
-### Choosing a Filter mounting method
+```text
+AccessLogFilter (MIN+100) → MetricsFilter (MIN+200)
+  → 1.   RouteMatchFilter (MIN+250)       Match RouteConfig up front
+  → 1.5  RoutePluginFilter (MIN+275)      Run pre-compiled per-route RoutePlugin[] (12 built-ins, custom SPI, ext-plugin-pre-req)
+  → 2.   RateLimitFilter / External Filters (MIN+300~)  Global governance & user Filter plugins (skipped when route rate-limit is active)
+  → 3.   UpstreamSelectFilter (MAX-100)   Canary version + discovery + isolation/circuit breaker + LoadBalancer selection
+  → 4.   ProxyForwardFilter (MAX)         Streaming proxy + connect-fail retry + response header rewrite
+```
+
+A `LoadBalancer` is not inserted as a separate `Filter` node; it is the strategy slot inside `UpstreamSelector` shared by stages 3 and 4. `ServiceDiscovery`, registration transport adapters, and the Nacos adapter are source-level extensions today and are not mounted from `plugins`; the EventBus `ServiceLoader` is also a separate classpath mechanism, not a `plugins`-directory plugin.
+
+### Choosing between Route-Level Plugins, External Runners, and Global Filters
+
+- **Per-route business governance (auth, WAF, rate limiting, IP restriction, CORS, header/URI/response rewrite, mock, fault injection, traffic mirror)**: prefer the 12 built-in route plugins or write a custom `RoutePluginFactory` SPI. It executes only on routes that attach it, supports `pluginConfigs` templates, `_priority` overrides, `_disabled` kill switches, and atomic hot reload via `/_manage/routes/plugins`.
+- **Polyglot teams (Rust / Python / Go / C++)**: use `ext-plugin-pre-req` with [`ext-runners/`](../ext-runners/README.md) (RVRP v1 binary protocol) to author pre-request route plugins without Java, including optional `allowDegradation: true` fail-open protection.
+- **Gateway-wide cross-cutting behavior (global request context, custom audit, or dynamic settings via `ConfigurablePlugin`)**: implement the global `Filter` SPI.
+
+### Choosing a global Filter mounting method
 
 | Method | Operator experience | Best fit |
 | --- | --- | --- |
@@ -29,10 +55,12 @@ renaming a Filter also requires a configuration change and a Gateway restart.
 
 | Extension point | Use | Integration |
 | --- | --- | --- |
-| `com.rover.common.spi.filter.Filter` | Lightweight auth, traffic labels, audit, business rate limiting, and request policy | Auto-discovered through SPI, or listed by FQCN in `filters.classes` |
-| `com.rover.common.spi.loadbalance.LoadBalancer` | Upstream selection strategy used by the fixed proxy stage | Select by SPI `name()`, or configure the implementation FQCN |
+| `com.rover.common.spi.plugin.RoutePluginFactory` (preferred) | Pre-compiled per-route governance plugins with template reuse and hot reload/rollback | Auto-discovered through SPI (`plugins/` JAR), or `registerPlugin(...)` in embedded Gateway |
+| `com.rover.common.spi.filter.Filter` | Global auth, traffic labels, audit, custom distributed rate limiting, and request policy | Auto-discovered through SPI, or listed by FQCN in `filters.classes` |
+| `com.rover.common.spi.loadbalance.LoadBalancer` | Upstream selection strategy inside `UpstreamSelector` | Select by SPI `name()`, or configure the implementation FQCN |
+| `ext-plugin-pre-req` (RVRP v1 external runner) | Write per-route pre-request plugins in Rust / Python without Java | Run a runner from `ext-runners/` and configure `socket` + `conf` under route `plugins.ext-plugin-pre-req` |
 
-Lower `Filter.getOrder()` values run earlier. A filter must call `chain.doFilter(context)` to continue. Use `context.requestHeader(name)` to read an authentication header and `context.reject(status, body)` to short-circuit a request, then return an already-completed future. Gateway's built-in local limiter is enabled with `rover.gateway.rateLimit`; disable it and implement a custom Filter when limits must use user, tenant, or shared global state. The process-local circuit breaker is `rover.gateway.circuitBreaker`; it hooks pick and proxy completion, and is not a separate Filter. Connect-fail retry is `rover.gateway.retry.enabled`, also not a separate Filter.
+Both `RoutePlugin` and `Filter` must call `chain.doFilter(context)` to continue. Use `context.requestHeader(name)` to read headers, `setRequestHeader` / `addRequestHeader` / `removeRequestHeader` / `setRequestUri` to mutate outbound request metadata, `addResponseHeaderOp(...)` to modify response headers, and `context.reject(status, body)` or `context.writeResponse(status, contentType, headers, body)` to short-circuit a request and return `CompletableFuture.completedFuture(null)`. Lower `Filter.getOrder()` values run earlier, while route plugins run in ascending `defaultPriority()` (or per-route `_priority`) order. Gateway's built-in global local limiter is controlled by `rover.gateway.rateLimit` (and is automatically bypassed on routes that enable the route-level `rate-limit` plugin). The process-local circuit breaker (`rover.gateway.circuitBreaker`) and connect-fail retry (`rover.gateway.retry.enabled`) are wired into `UpstreamSelectFilter` / `ProxyForwardFilter`, not separate Filters.
 
 ## 2. Create a minimal Maven plugin project
 
@@ -51,7 +79,63 @@ If this snapshot is not available from a Maven repository, run `mvn -DskipTests 
 
 ## 3. Implement the plugin
 
-### Filter example
+### Route-level `RoutePluginFactory` example (preferred)
+
+`RoutePluginFactory` pre-compiles per-route configuration into an immutable `RoutePlugin` instance at startup or route hot reload so the hot path performs zero config parsing. For the 12 built-in plugins, reusable `pluginConfigs` templates, and hot-reload API examples, see [Route-Level Plugins Guide](./ROUTE_PLUGINS.zh-CN.md).
+
+```java
+package com.example.rover;
+
+import com.rover.common.spi.plugin.PluginConfigReader;
+import com.rover.common.spi.plugin.RoutePlugin;
+import com.rover.common.spi.plugin.RoutePluginFactory;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+
+public final class TenantGuardPluginFactory implements RoutePluginFactory {
+    @Override
+    public String name() {
+        return "tenant-guard";
+    }
+
+    @Override
+    public int defaultPriority() {
+        return 220;
+    }
+
+    @Override
+    public RoutePlugin create(Map<String, Object> config) {
+        String expected = PluginConfigReader.requiredString(config, "tenant");
+        return (ctx, chain) -> {
+            if (!expected.equals(ctx.requestHeader("X-Tenant-Id"))) {
+                ctx.reject(403, "Tenant mismatch");
+                return CompletableFuture.completedFuture(null);
+            }
+            return chain.doFilter(ctx);
+        };
+    }
+}
+```
+
+### Cross-language external plugin runner (`ext-plugin-pre-req`, RVRP v1)
+
+To write pre-request route plugins in **Rust** or **Python** with zero Java code, run a runner from [`ext-runners/`](../ext-runners/README.md) (UDS or TCP) and attach the built-in `ext-plugin-pre-req` plugin on a route:
+
+```yaml
+plugins:
+  ext-plugin-pre-req:
+    socket: unix:///tmp/rover-rust.sock   # or tcp://127.0.0.1:19900
+    timeoutMillis: 300
+    poolSize: 8
+    allowDegradation: false
+    conf:
+      - name: rust-guard
+        value:
+          header: X-Api-Token
+          token: secret-token
+```
+
+### Global Filter example
 
 ```java
 package com.example.rover;
@@ -185,14 +269,19 @@ still requires a Gateway restart.
 
 ## 4. Declare SPI metadata
 
-Create one or both of these files in the plugin project:
+Create one or more of these files in the plugin project as needed:
 
 ```text
+src/main/resources/META-INF/services/com.rover.common.spi.plugin.RoutePluginFactory
 src/main/resources/META-INF/services/com.rover.common.spi.filter.Filter
 src/main/resources/META-INF/services/com.rover.common.spi.loadbalance.LoadBalancer
 ```
 
 Each file contains one implementation FQCN per line, without `.class` or a JAR path:
+
+```text
+com.example.rover.TenantGuardPluginFactory
+```
 
 ```text
 com.example.rover.RequestTagFilter
@@ -202,7 +291,7 @@ com.example.rover.RequestTagFilter
 com.example.rover.FirstHealthyLoadBalancer
 ```
 
-File names, packages, and case must match exactly. SPI is optional for filters: you can instead list a filter FQCN in `filters.classes`. For a LoadBalancer, set `gateway.loadbalance.strategy` to the SPI `name()` or directly to an implementation FQCN.
+File names, packages, and case must match exactly. Once a `RoutePluginFactory` is discovered, reference it by `name()` in `routes[].plugins`, `pluginConfigs`, or `/_manage/routes/plugins`, and inspect registered plugins via `GET /_manage/plugins`. SPI is optional for global filters (list the FQCN in `filters.classes`) and for LoadBalancers (set `gateway.loadbalance.strategy` to the SPI `name()` or an implementation FQCN).
 
 For explicit Filter loading, do not include the Filter SPI file and configure the FQCN instead:
 
@@ -252,7 +341,7 @@ rover:
 
 ## 6. Verify the integration
 
-1. Start Gateway and check for `Loaded ... plugin jar(s)`, `Discovered plugin filter via SPI`, or `Gateway filter chain ready` in the logs.
+1. Start Gateway and check for `Loaded ... route plugin jar(s)`, `Discovered route plugin: name=...`, `Loaded ... plugin jar(s)`, `Discovered plugin filter via SPI`, or `Gateway filter chain ready` in the logs. For route-level plugins, call `GET /_manage/plugins` to confirm the registered metadata and `source` (`BUILTIN` / `SPI`).
 2. Configure `gateway.loadbalance.strategy` in `rover-gateway.yml` with a built-in strategy, a LoadBalancer SPI `name()`, or an implementation FQCN. This is a startup/plugin-mounting setting and is not edited from Admin; the Admin dashboard only shows the running state. Multiple strategies may coexist, but only one global strategy is active at a time; duplicate SPI names, including a built-in name, fail Gateway startup. A plugin implementing `ConfigurablePlugin` appears with the Gateway settings.
 3. Send a request through a matching route and confirm the filter in tracing or application logs; for a LoadBalancer, observe that requests follow the custom selection policy.
 4. Restart Gateway after changing a plugin JAR, SPI file, or class path. Whether a configuration-only change is hot-applied depends on that configuration item; do not rely on hot reload for adding or replacing JARs.
