@@ -4,9 +4,13 @@ import com.rover.common.spi.filter.Filter;
 import com.rover.common.spi.filter.FilterChain;
 import com.rover.common.spi.filter.RequestContext;
 import com.rover.gateway.core.route.RouteConfig;
+import com.rover.gateway.core.route.RouteMatchRequest;
+import com.rover.gateway.core.route.RouteMatchResult;
 import com.rover.gateway.core.route.RouteMatcher;
 import com.rover.gateway.core.trace.TracePhase;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -47,18 +51,29 @@ public class RouteMatchFilter implements Filter {
         }
 
         String requestPath = gatewayContext.getRequestPath();
+        RouteMatchRequest matchRequest = new RouteMatchRequest(
+                requestPath,
+                gatewayContext.requestMethod(),
+                gatewayContext.requestHeader(HttpHeaderNames.HOST.toString()),
+                gatewayContext::requestHeader,
+                gatewayContext::queryParam);
         long routeStartNanos = System.nanoTime();
-        RouteConfig route = routeMatcher.match(requestPath);
+        RouteMatchResult matchResult = routeMatcher.match(matchRequest);
         gatewayContext.markPhase(TracePhase.ROUTE.phaseName(), System.nanoTime() - routeStartNanos);
 
-        if (route == null) {
+        if (matchResult == null) {
             gatewayContext.writeText(
                     HttpResponseStatus.NOT_FOUND, "No route matched: " + requestPath, "ROUTE_UNMATCHED");
             return CompletableFuture.completedFuture(null);
         }
 
         // 路由一旦命中立即挂到上下文，确保后续限流、熔断与无上游拒绝都能准确归因到 routeId。
-        gatewayContext.setRoute(route);
+        gatewayContext.setRoute(matchResult.route());
+        Map<String, String> pathParams = matchResult.pathParams();
+        if (!pathParams.isEmpty()) {
+            gatewayContext.setPathParams(pathParams);
+            gatewayContext.setAttribute(GatewayContextKeys.PATH_PARAMS, pathParams);
+        }
         return chain.doFilter(context);
     }
 }

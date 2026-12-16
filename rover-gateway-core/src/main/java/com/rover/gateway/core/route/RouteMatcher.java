@@ -9,46 +9,57 @@ import java.util.Map;
 /**
  * Author: Daylight
  * Created: 2026-08-08 13:06:00
- * Description: 路由表匹配引擎：按业务前缀匹配请求路径，长前缀优先
+ * Description: 路由表匹配引擎：基于压缩段基数树（{@link RadixRouteTree}）实现 O(段深度) 多维路由匹配
  */
 public class RouteMatcher {
 
-    /** 当前生效的路由列表，长前缀排在前面。 */
+    /** 当前生效的路由列表（按优先级与路径长度降序排列，供管理口展示）。 */
     private final List<RouteConfig> routes;
     private final Map<String, RouteConfig> routesByUid;
+    private final RadixRouteTree radixTree;
 
     /** 空路由表构造。 */
     public RouteMatcher() {
         this(List.of());
     }
 
-    /** 按 businessPrefix 长度降序构造路由匹配器，长前缀优先命中。 */
+    /** 构建基于压缩基数树的路由匹配器。 */
     public RouteMatcher(List<RouteConfig> routes) {
-        this.routes = new ArrayList<>(routes);
-        // 更长的路径优先，避免 /api/** 抢在 /api/user/** 前面命中。
-        this.routes.sort(Comparator.comparingInt(this::pathLength).reversed());
+        List<RouteConfig> source = routes == null ? List.of() : routes;
+        this.routes = new ArrayList<>(source);
+        // 保留按显式 priority 与路径长度降序排列，便于管理口阅读
+        this.routes.sort(Comparator.comparingInt(RouteMatcher::routePriority)
+                .thenComparingInt(RouteMatcher::pathLength)
+                .reversed());
         Map<String, RouteConfig> byUid = new HashMap<>();
-        for (RouteConfig route : routes) {
-            if (route.getResourceUid() != null) {
+        for (RouteConfig route : source) {
+            if (route != null && route.getResourceUid() != null) {
                 byUid.put(route.getResourceUid(), route);
             }
         }
-        routesByUid = Map.copyOf(byUid);
+        this.routesByUid = Map.copyOf(byUid);
+        this.radixTree = RadixRouteTree.build(source);
     }
 
     /**
-     * 根据请求路径匹配业务前缀，业务前缀越长优先级越高。
+     * 根据请求路径匹配路由（兼容旧版纯路径调用：仅命中未限制 Host/Method/Condition 的路由）。
      *
      * @param path 请求路径（不含 query）
      * @return 命中的路由；无匹配时 null
      */
     public RouteConfig match(String path) {
-        for (RouteConfig route : routes) {
-            if (matches(route.getBusinessPrefix(), path)) {
-                return route;
-            }
-        }
-        return null;
+        RouteMatchResult result = radixTree.match(RouteMatchRequest.ofPath(path));
+        return result == null ? null : result.route();
+    }
+
+    /**
+     * 按路径、HTTP 方法、Host 与请求头/查询参数条件进行完整多维路由匹配。
+     *
+     * @param request 多维路由匹配请求
+     * @return 命中的路由与路径参数；无匹配时 null
+     */
+    public RouteMatchResult match(RouteMatchRequest request) {
+        return radixTree.match(request);
     }
 
     /** 返回当前路由表只读副本，供管理口展示。 */
@@ -61,27 +72,17 @@ public class RouteMatcher {
         return routesByUid.get(uid);
     }
 
-    /** 判断 path 是否等于 pattern 或以 pattern/ 开头。 */
-    private boolean matches(String pattern, String path) {
-        if (path == null || path.isBlank()) {
-            return false;
-        }
-        pattern = RouteConfig.normalizePrefix(pattern);
-        if (pattern == null) {
-            return false;
-        }
-        if ("/".equals(pattern)) {
-            return path.startsWith("/");
-        }
-        return path.equals(pattern) || path.startsWith(pattern + "/");
-    }
-
-    /** 取 businessPrefix 长度，用于排序。 */
-    private int pathLength(RouteConfig route) {
-        String businessPrefix = route.getBusinessPrefix();
-        if (businessPrefix == null) {
+    private static int routePriority(RouteConfig route) {
+        if (route == null || route.getPriority() == null) {
             return 0;
         }
-        return businessPrefix.length();
+        return route.getPriority();
+    }
+
+    private static int pathLength(RouteConfig route) {
+        if (route == null || route.getBusinessPrefix() == null) {
+            return 0;
+        }
+        return route.getBusinessPrefix().length();
     }
 }

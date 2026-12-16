@@ -229,6 +229,10 @@ public class GatewayRequestContext implements RequestContext {
     @Getter(AccessLevel.NONE)
     private Map<String, List<String>> queryParams;
 
+    /** 懒分配的路径参数映射（:param / *wildcard）；无参数时保持 null，热路径零分配。 */
+    @Getter(AccessLevel.NONE)
+    private Map<String, String> pathParams;
+
     /** 构造：记录通道、请求与请求路径，并启动耗时计时。 */
     public GatewayRequestContext(
             ChannelHandlerContext channelContext,
@@ -372,6 +376,16 @@ public class GatewayRequestContext implements RequestContext {
             responseHeaderOps = new ArrayList<>(INITIAL_HEADER_OPS_CAPACITY);
         }
         responseHeaderOps.add(op);
+    }
+
+    /** 返回路由路径参数（只读）；无参数时零分配返回 {@link Map#of()}。 */
+    public Map<String, String> getPathParams() {
+        return pathParams == null || pathParams.isEmpty() ? Map.of() : pathParams;
+    }
+
+    /** 设置路由路径参数；空映射时保持 null 以避免热路径多余引用。 */
+    public void setPathParams(Map<String, String> params) {
+        this.pathParams = params == null || params.isEmpty() ? null : Collections.unmodifiableMap(params);
     }
 
     /** 返回已登记的响应头改写操作列表；未登记时零分配返回 {@link List#of()}。 */
