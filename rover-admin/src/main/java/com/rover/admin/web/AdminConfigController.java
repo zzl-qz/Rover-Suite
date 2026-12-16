@@ -1,14 +1,21 @@
 package com.rover.admin.web;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.rover.admin.security.AgentSecurityService;
 import com.rover.admin.service.AdminConfigService;
 import com.rover.admin.service.ConfigUpdateResult;
+import com.rover.agent.core.port.AgentAccess;
 import com.rover.common.constants.ManageApiPaths;
+import com.rover.common.util.Checks;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -16,10 +23,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.security.core.Authentication;
-import com.rover.admin.security.AgentSecurityService;
 import org.springframework.web.bind.annotation.RestController;
-import lombok.extern.slf4j.Slf4j;
 
 /**
  * Author: Daylight
@@ -74,9 +78,9 @@ public class AdminConfigController {
     public JsonNode routeMetrics(
             @RequestParam(name = ManageApiPaths.PARAM_ROUTE_ID, required = false) String routeId,
             @RequestParam(name = ManageApiPaths.PARAM_RANGE, required = false) String range) {
-        if (routeId == null || routeId.isBlank()) {
-            throw new IllegalArgumentException("routeId 不能为空");
-        }
+        Checks.isTrue(
+                routeId != null && !routeId.isBlank(),
+                () -> new IllegalArgumentException("routeId 不能为空"));
         return safeMetrics(() -> configService.loadRouteUpstreams(
                 routeId, ManageApiPaths.clampLiveRange(range)));
     }
@@ -114,8 +118,9 @@ public class AdminConfigController {
 
     /** 按 businessPrefix 删除路由，需要带读到时的 revision。 */
     @DeleteMapping(AdminApiPaths.ROUTES)
-    public Map<String, Object> deleteRoute(@RequestParam(ManageApiPaths.PARAM_BUSINESS_PREFIX) String businessPrefix,
-                                          @RequestParam(ManageApiPaths.PARAM_REVISION) int revision) {
+    public Map<String, Object> deleteRoute(
+            @RequestParam(ManageApiPaths.PARAM_BUSINESS_PREFIX) String businessPrefix,
+            @RequestParam(ManageApiPaths.PARAM_REVISION) int revision) {
         return configService.deleteRoute(businessPrefix, revision);
     }
 
@@ -133,29 +138,43 @@ public class AdminConfigController {
 
     /** 列出 Gateway 持久实例隔离状态（到期项目显示为待核验，不自动恢复流量）。 */
     @GetMapping(AdminApiPaths.ROUTE_INSTANCE_ISOLATIONS)
-    public Map<String,Object> routeInstanceIsolations() { return configService.routeInstanceIsolations(); }
+    public Map<String, Object> routeInstanceIsolations() {
+        return configService.routeInstanceIsolations();
+    }
 
     /** 隔离或核验后恢复单个路由实例。 */
     @PostMapping(AdminApiPaths.ROUTE_INSTANCE_ISOLATIONS)
-    public Map<String,Object> changeRouteInstanceIsolation(@RequestBody Map<String,Object> body, Authentication actor) {
+    public Map<String, Object> changeRouteInstanceIsolation(
+            @RequestBody Map<String, Object> body,
+            Authentication actor) {
         return changeRouteInstanceIsolation(body, actor, false);
     }
 
     @GetMapping(AdminApiPaths.AGENT_ROUTE_INSTANCE_ISOLATIONS)
-    public Map<String,Object> agentRouteInstanceIsolations() { return configService.routeInstanceIsolations(); }
+    public Map<String, Object> agentRouteInstanceIsolations() {
+        return configService.routeInstanceIsolations();
+    }
 
     @PostMapping(AdminApiPaths.AGENT_ROUTE_INSTANCE_ISOLATIONS)
-    public Map<String,Object> agentChangeRouteInstanceIsolation(@RequestBody Map<String,Object> body, Authentication actor) {
+    public Map<String, Object> agentChangeRouteInstanceIsolation(
+            @RequestBody Map<String, Object> body,
+            Authentication actor) {
         return changeRouteInstanceIsolation(body, actor, true);
     }
 
-    private Map<String,Object> changeRouteInstanceIsolation(Map<String,Object> body, Authentication actor, boolean automated) {
+    private Map<String, Object> changeRouteInstanceIsolation(
+            Map<String, Object> body,
+            Authentication actor,
+            boolean automated) {
         security.requireInstanceIsolationManager(actor.getName());
-        var permit = security.acquireWritePermit(actor.getName(), automated);
-        if (permit == null) { throw new com.rover.agent.core.port.AgentAccess.Denied("生产写入已暂停或持久存储不可用"); }
+        var permit = Checks.isNotNull(
+                security.acquireWritePermit(actor.getName(), automated),
+                () -> new AgentAccess.Denied("生产写入已暂停或持久存储不可用"));
         try (permit) {
             body.put("requestedBy", actor.getName());
-            if (automated) { body.put("source", "AGENT"); }
+            if (automated) {
+                body.put("source", "AGENT");
+            }
             return configService.changeRouteInstanceIsolation(body);
         }
     }
@@ -175,7 +194,7 @@ public class AdminConfigController {
     /** Nameserver 指标快照（注册概况 + 生命周期计数 + TCP 连接 + JVM）。 */
     @GetMapping(AdminApiPaths.NAMESERVER_METRICS)
     public JsonNode nameserverMetrics() {
-        return safeMetrics(() -> configService.loadNameserverMetrics());
+        return safeMetrics(configService::loadNameserverMetrics);
     }
 
     /** Nameserver 最近事件列表。 */
@@ -197,9 +216,10 @@ public class AdminConfigController {
 
     /** Gateway 请求链路时间线，支持 traceId/path/slow 过滤。 */
     @GetMapping(AdminApiPaths.TRACES)
-    public JsonNode traces(@RequestParam(required = false) String traceId,
-                           @RequestParam(required = false) String path,
-                           @RequestParam(required = false) String slow) {
+    public JsonNode traces(
+            @RequestParam(required = false) String traceId,
+            @RequestParam(required = false) String path,
+            @RequestParam(required = false) String slow) {
         return safeMetrics(() -> configService.loadTraces(Map.of(
                 "traceId", nullToEmpty(traceId),
                 "path", nullToEmpty(path),
@@ -230,13 +250,12 @@ public class AdminConfigController {
     }
 
     /** 包装指标读取：网关旧版本可能没有 metrics 端点，返回结构化错误而非抛异常。 */
-    private JsonNode safeMetrics(java.util.function.Supplier<JsonNode> supplier) {
+    private JsonNode safeMetrics(Supplier<JsonNode> supplier) {
         try {
             return supplier.get();
         } catch (Exception ex) {
             log.warn("Admin 指标聚合读取失败", ex);
-            return com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
-                    .put("error", "读取失败");
+            return JsonNodeFactory.instance.objectNode().put("error", "读取失败");
         }
     }
 
