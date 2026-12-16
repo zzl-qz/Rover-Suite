@@ -199,6 +199,18 @@ final class EventLoopChannelPool {
             ChannelFuture future,
             Consumer<Channel> onSuccess,
             Consumer<Throwable> onFailure) {
+        if (!loop.inEventLoop()) {
+            try {
+                loop.execute(() -> onConnectComplete(future, onSuccess, onFailure));
+            } catch (RejectedExecutionException err) {
+                if (future.isSuccess()) {
+                    closeQuietly(future.channel());
+                }
+                Throwable cause = future.cause();
+                onFailure.accept(cause != null ? cause : err);
+            }
+            return;
+        }
         if (!future.isSuccess()) {
             inUse = Math.max(0, inUse - 1);
             Throwable cause = future.cause();

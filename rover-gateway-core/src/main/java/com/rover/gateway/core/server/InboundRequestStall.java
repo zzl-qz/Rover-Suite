@@ -114,10 +114,17 @@ final class InboundRequestStall {
     private static void sweepLoop() {
         while (true) {
             LockSupport.parkNanos(SWEEP_INTERVAL_NANOS);
+            if (Thread.interrupted()) {
+                continue;
+            }
             if (ACTIVE_WATCHES.isEmpty()) {
                 continue;
             }
-            sweepOnce(System.nanoTime());
+            try {
+                sweepOnce(System.nanoTime());
+            } catch (Throwable err) {
+                log.warn("Inbound request stall sweep failed", err);
+            }
         }
     }
 

@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.net.ConnectException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -457,7 +458,11 @@ final class NettyUpstreamClient {
         if (loop.inEventLoop()) {
             abort.run();
         } else {
-            loop.execute(abort);
+            try {
+                loop.execute(abort);
+            } catch (RejectedExecutionException alreadyTerminated) {
+                abort.run();
+            }
         }
     }
 
