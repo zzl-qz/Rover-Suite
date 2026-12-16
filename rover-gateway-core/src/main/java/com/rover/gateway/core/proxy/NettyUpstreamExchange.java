@@ -2,9 +2,8 @@ package com.rover.gateway.core.proxy;
 
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.pool.ChannelPool;
 import io.netty.handler.codec.http.HttpRequest;
-import io.netty.util.concurrent.ScheduledFuture;
+import io.netty.util.Timeout;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -13,7 +12,7 @@ final class NettyUpstreamExchange {
 
     volatile NettyStreamBackpressureHandler backpressureHandler;
     final ChannelHandlerContext clientCtx;
-    final ChannelPool pool;
+    final EventLoopChannelPool pool;
     final Channel upstream;
     final CompletableFuture<HttpProxyClient.ProxyResult> result;
     final long startNanos;
@@ -21,8 +20,8 @@ final class NettyUpstreamExchange {
     final InboundBodyPipe body;
     final AtomicBoolean done = new AtomicBoolean();
     final AtomicBoolean streamReserved = new AtomicBoolean();
-    volatile ScheduledFuture<?> timeout;
-    volatile ScheduledFuture<?> streamIdleTimeout;
+    volatile Timeout timeout;
+    volatile Timeout streamIdleTimeout;
     volatile int statusCode = 502;
     volatile boolean keepAlive = true;
     volatile boolean eventStream;
@@ -42,7 +41,7 @@ final class NettyUpstreamExchange {
 
     NettyUpstreamExchange(
             ChannelHandlerContext clientCtx,
-            ChannelPool pool,
+            EventLoopChannelPool pool,
             Channel upstream,
             CompletableFuture<HttpProxyClient.ProxyResult> result,
             long startNanos,
@@ -59,13 +58,13 @@ final class NettyUpstreamExchange {
 
     /** 在请求或流结束后取消尚未触发的请求超时与流空闲超时任务。 */
     void cancelTimeouts() {
-        ScheduledFuture<?> currentTimeout = timeout;
+        Timeout currentTimeout = timeout;
         if (currentTimeout != null) {
-            currentTimeout.cancel(false);
+            currentTimeout.cancel();
         }
-        ScheduledFuture<?> currentIdleTimeout = streamIdleTimeout;
+        Timeout currentIdleTimeout = streamIdleTimeout;
         if (currentIdleTimeout != null) {
-            currentIdleTimeout.cancel(false);
+            currentIdleTimeout.cancel();
         }
     }
 }

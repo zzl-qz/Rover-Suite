@@ -8,6 +8,7 @@ import com.rover.gateway.core.trace.W3cTraceContext;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoop;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.DefaultHttpRequest;
@@ -53,6 +54,16 @@ public final class ProxyHeaderSupport {
     private ProxyHeaderSupport() {
     }
 
+    /** 判断入站请求是否为无体请求（非 chunked 且未声明正数 Content-Length）。 */
+    static boolean isEmptyBodyRequest(HttpRequest inbound) {
+        String contentLength = inbound.headers().get(HttpHeaderNames.CONTENT_LENGTH);
+        if (contentLength != null) {
+            return "0".equals(contentLength)
+                    || inbound.headers().getInt(HttpHeaderNames.CONTENT_LENGTH, -1) == 0;
+        }
+        return !inbound.headers().contains(HttpHeaderNames.TRANSFER_ENCODING);
+    }
+
     /** 复制可透传请求头，并补齐 Host、长度和转发链路信息（Netty 出站）。 */
     static DefaultHttpRequest buildOutboundRequest(
             ChannelHandlerContext clientCtx,
@@ -73,6 +84,62 @@ public final class ProxyHeaderSupport {
                 HttpVersion.HTTP_1_1,
                 inbound.method(),
                 requestUri(uri));
+        populateOutboundRequest(clientCtx, inbound, outbound, hostHeader(uri.getHost(), port), requestContext, false);
+        return outbound;
+    }
+
+    /** 基于已解析目标构造流式出站请求，避免重复解析 URI。 */
+    static DefaultHttpRequest buildOutboundRequest(
+            ChannelHandlerContext clientCtx,
+            HttpRequest inbound,
+            ParsedTarget target,
+            GatewayRequestContext requestContext) {
+        DefaultHttpRequest outbound = new DefaultHttpRequest(
+                HttpVersion.HTTP_1_1,
+                inbound.method(),
+                target.requestUri());
+        populateOutboundRequest(clientCtx, inbound, outbound, target.hostHeader(), requestContext, false);
+        return outbound;
+    }
+
+    /** 一步构建空体 FullHttpRequest（GET/HEAD/Content-Length:0），避免先建 DefaultHttpRequest 再二次拷贝头。 */
+    public static DefaultFullHttpRequest buildEmptyOutboundRequest(
+            ChannelHandlerContext clientCtx,
+            HttpRequest inbound,
+            URI uri,
+            int port,
+            GatewayRequestContext requestContext) {
+        DefaultFullHttpRequest outbound = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                inbound.method(),
+                requestUri(uri),
+                Unpooled.EMPTY_BUFFER);
+        populateOutboundRequest(clientCtx, inbound, outbound, hostHeader(uri.getHost(), port), requestContext, true);
+        return outbound;
+    }
+
+    /** 基于已解析目标一步构建空体 FullHttpRequest，零二次头拷贝且不经过 URI 构造。 */
+    static DefaultFullHttpRequest buildEmptyOutboundRequest(
+            ChannelHandlerContext clientCtx,
+            HttpRequest inbound,
+            ParsedTarget target,
+            GatewayRequestContext requestContext) {
+        DefaultFullHttpRequest outbound = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1,
+                inbound.method(),
+                target.requestUri(),
+                Unpooled.EMPTY_BUFFER);
+        populateOutboundRequest(clientCtx, inbound, outbound, target.hostHeader(), requestContext, true);
+        return outbound;
+    }
+
+    private static void populateOutboundRequest(
+            ChannelHandlerContext clientCtx,
+            HttpRequest inbound,
+            HttpRequest outbound,
+            String hostHeaderValue,
+            GatewayRequestContext requestContext,
+            boolean emptyBody) {
         for (Map.Entry<String, String> header : inbound.headers()) {
             String name = header.getKey();
             if (HopByHopHeaders.isHopByHop(name)
@@ -84,17 +151,20 @@ public final class ProxyHeaderSupport {
         }
         addForwardedHeaders(clientCtx, inbound, outbound);
         applyW3cTraceHeaders(requestContext, outbound);
-        outbound.headers().set(HttpHeaderNames.HOST, hostHeader(uri.getHost(), port));
-        String contentLength = inbound.headers().get(HttpHeaderNames.CONTENT_LENGTH);
-        if (contentLength != null) {
-            outbound.headers().set(HttpHeaderNames.CONTENT_LENGTH, contentLength);
-        } else if (inbound.headers().contains(HttpHeaderNames.TRANSFER_ENCODING)) {
-            HttpUtil.setTransferEncodingChunked(outbound, true);
-        } else {
+        outbound.headers().set(HttpHeaderNames.HOST, hostHeaderValue);
+        if (emptyBody) {
             outbound.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0);
+        } else {
+            String contentLength = inbound.headers().get(HttpHeaderNames.CONTENT_LENGTH);
+            if (contentLength != null) {
+                outbound.headers().set(HttpHeaderNames.CONTENT_LENGTH, contentLength);
+            } else if (inbound.headers().contains(HttpHeaderNames.TRANSFER_ENCODING)) {
+                HttpUtil.setTransferEncodingChunked(outbound, true);
+            } else {
+                outbound.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0);
+            }
         }
         HttpUtil.setKeepAlive(outbound, true);
-        return outbound;
     }
 
     /**
