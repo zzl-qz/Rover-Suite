@@ -16,7 +16,7 @@
 | **网关数据面** | `rover-gateway-core` | Netty 异步 HTTP/SSE/WebSocket 代理、四段式过滤器链、灰度/熔断/限流/隔离、路由热更新与管理 API |
 | | `rover-gateway-bootstrap` | Gateway 启动器，将 `YAML > -D > 默认值` 收敛为不可变 `GatewayOptions` |
 | | `rover-gateway-adapter-nacos` | 可选 Nacos 服务发现适配器 |
-| | `rover-gateway-test` | 网关端到端集成与回归测试 |
+| | `rover-gateway-test/backend` | 网关端到端演示服务与回归测试（`rover-demo`） |
 | **运维 Agent** | `rover-agent-core` | 零框架依赖的纯领域层：会话/任务/事件/计划/动作/时间线模型与读写端口（`port`） |
 | | `rover-agent-runtime` | Agent 编排引擎：调查循环、规则证据门控、受控权重/配置动作状态机、变更时间线与 JDBC 持久化 |
 | **控制台** | `rover-admin` | Spring Boot 控制台：静态 SPA API、RBAC 与双人恢复写停控制、遥测采集、大模型网关、Agent 端口适配器 |
@@ -34,19 +34,20 @@
   │
   ▼
 [2] GatewayHttpServer             (rover-gateway-core/.../server)
-      启动 Netty Boss/Worker/Biz 线程组，挂载 HttpServerCodec → IdleCloser → Cors → Handler
+      启动 Netty Boss/Worker/Biz 线程组，委托 GatewayRuntimeConfigSeeder 播种运行态配置，
+      挂载 HttpServerCodec → InboundIdleCloser → CorsHandler → GatewayHttpServerHandler
   │
   ▼
 [3] GatewayHttpServerHandler      (rover-gateway-core/.../server)
       ① 占连接锁、检查 /_manage/** 管理口分流
       ② 申请整机在途许可（Semaphore），创建 GatewayRequestContext + InboundBodyPipe
       ③ 登记显式 onStreamStarted 回调（SSE 首包即提前归还许可）
-      ④ 交给 DefaultFilterChain 推进异步过滤器链
+      ④ 交给 DefaultFilterChain 推进异步过滤器链（链路追踪委托 GatewayRequestTracer，响应写出委托 InboundResponseWriter）
   │
   ▼
 [4] 四段式过滤器链                 (rover-gateway-core/.../filter)
       AccessLogFilter        (MIN+100)  完成时打 debug 访问日志
-      MetricsFilter          (MIN+200)  完成时汇总 QPS / 状态码 / P95 / P99
+      MetricsFilter          (MIN+200)  完成时写入 MetricsRegistry（内部拆分为 MetricsTimeRing + RouteVersionMetricsAggregator）
       ── 第 1 段 ──
       RouteMatchFilter       (MIN+250)  路由匹配前置，挂上 RouteConfig，未命中即 404
       ── 第 2 段 ──
@@ -59,10 +60,13 @@
   │
   ▼
 [5] HttpProxyClient               (rover-gateway-core/.../proxy)
-      按请求协议与配置分派：
-      - 普通 HTTP / SSE   → NettyUpstreamClient（与入站共 EventLoop，零整包拷贝）
-      - WebSocket Upgrade → WebSocketProxyClient（独立非池化双向中继）
-      - outbound=jdk      → JDK HttpClient（HTTPS 上游回退路径）
+      共享 ProxyHeaderSupport 处理逐跳/透传头，按请求协议与配置分派：
+      - 普通 HTTP / SSE   → NettyUpstreamClient（与入站共 EventLoop，零整包拷贝；
+                            内部拆分为 NettyUpstreamExchange / NettyStreamBackpressureHandler /
+                            NettyUpstreamResponseHandler / NettyUpstreamPoolHandler）
+      - WebSocket Upgrade → WebSocketProxyClient（独立非池化双向中继；
+                            内部拆分为 WebSocketRelaySession / WebSocketRelayHandler / WebSocketUpstreamHandshakeHandler）
+      - outbound=jdk      → JDK HttpClient + JdkStreamingResponseSubscriber（HTTPS 上游回退路径）
 ```
 
 ---
@@ -74,7 +78,11 @@ PUT / POST / DELETE /_manage/routes
   │
   ▼
 GatewayManageApi                  (rover-gateway-core/.../manage)
-  鉴权、解析 revision + operationId
+  路由分发门面 + ManageRequestSupport 鉴权/参数解析，按域委托给：
+  - ManageRouteHandler        路由查询 / 热更新 / 回滚 / 预检
+  - ManageRuntimeHandler      status / live / metrics / traces / instances / configs
+  - ManageIsolationHandler    路由代次级实例隔离与恢复
+  - ManageConfigActionHandler 受控配置动作与幂等回执查询
   │
   ▼
 GatewayRuntime                    (rover-gateway-core/.../runtime)
@@ -134,14 +142,28 @@ rover-admin (com.rover.admin.agent.*)
   GatewayConfigActionController / AutoExecutionPolicyController / ChangeTimelineController
   │
   ▼
+rover-agent-core (com.rover.agent.core.*)
+  ├─ model/ + port/             零框架依赖的纯领域记录与只读/受控写端口契约
+  └─ capability/                CapabilityExecutor（门面）→ CapabilityEvidenceSupport +
+                                GatewayTopologyCapabilityReader / ObservabilityCapabilityReader /
+                                HistoryAndTelemetryCapabilityReader
+  │
+  ▼
 rover-agent-runtime (com.rover.agent.runtime.*)
   ├─ AgentOrchestrator          会话与调查任务入口，维护单会话互斥与 SSE 事件流
-  ├─ task/ + llm/ + tool/       异步 Worker、模型弹性调用（ProviderIsolation）、只读运维工具集
-  ├─ action/                    AgentActionService（灰度权重变更）/ GatewayConfigActionService（受限配置动作）
-  │                             —— 预检 → 生成不可变 RemediationPlan → 人工审批/预授权 → 执行 → 业务效果核验/补偿
+  ├─ task/ + llm/ + tool/       异步 Worker、模型弹性调用（ProviderIsolation）、只读运维工具集（OpsTools）
+  ├─ action/                    AgentActionService（灰度权重变更门面，拆分为 ActionAccessSupport /
+  │                             ActionProposalCoordinator / ActionApprovalCoordinator /
+  │                             ActionExecutionCoordinator / ActionCertificationCoordinator）
+  │                             与 GatewayConfigActionService（受限配置动作）
+  │                             —— 预检 → 不可变 RemediationPlan → 人工审批/预授权 → 执行 → 业务效果核验/补偿
   ├─ timeline/                  ChangeTimelineService + JdbcChangeTimeline（聚合路由/实例/配置/发布变更时间线）
   ├─ knowledge/ + journal/      版本化知识库草稿审批、事件复盘与资源历史结论
-  └─ repository/                AgentStore → JdbcAgentStore（v1..v26 跨库 schema 迁移与事务持久化）
+  └─ repository/                AgentStore → JdbcAgentStore（门面）+ AgentJdbcTemplate +
+                                AgentSchemaMigrations / AgentSchemaGovernanceMigrations（v1..v26 跨库迁移）+
+                                分域仓储（JdbcSessionRepositories / JdbcTaskRepositories / JdbcActionRepositories /
+                                JdbcGatewayConfigActionRepository / JdbcGovernanceRepositories /
+                                JdbcKnowledgeRepositories / JdbcDurableJobSupport / JdbcCaseQuerySupport）
   │
   ▼ (通过 rover-agent-core/.../port 定义的纯接口反向回调)
 rover-admin (com.rover.admin.agent.adapter.*)
@@ -202,8 +224,8 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 ```
 
 各组件持久化落点：
-- **Gateway**：`RouteOperationStore`（路由快照与幂等回执）、`RouteInstanceIsolationStore`（持久实例隔离）、`GatewayConfigActionStore`（配置动作回执）；
-- **Admin / Agent**：`JdbcAgentStore`（Agent 会话/任务/计划/动作/时间线/知识库/审计）、`JdbcRecordStore`（遥测与操作记录）、`AdminUserStore`（控制台账号）、`SecurityJdbcSupport`（写停开关/双人审批/机器令牌）。
+- **Gateway**：`RouteOperationStore`（路由快照与幂等回执）、`RouteInstanceIsolationStore` + `RouteIsolationCodec`（持久实例隔离）、`GatewayConfigActionStore`（配置动作回执）；
+- **Admin / Agent**：`JdbcAgentStore`（委托 `AgentJdbcTemplate`、`AgentSchemaMigrations`/`AgentSchemaGovernanceMigrations` 与分域仓储持久化会话/任务/计划/动作/时间线/知识库/审计）、`JdbcRecordStore`（遥测与操作记录）、`AdminUserStore`（控制台账号）、`SecurityJdbcSupport`（写停开关/双人审批/机器令牌）。
 
 > 生产切换 MySQL / PostgreSQL 示例见 [`deploy/`](../deploy/) 与 [`configuration-reference.zh-CN.md`](./configuration-reference.zh-CN.md)。
 
@@ -224,7 +246,9 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 | **加一个网关过滤器 / 治理插件** | `rover-common/.../spi/filter/Filter.java`、`GatewayFilterAssembler.java` |
 | **改路由匹配规则（前缀/域名/方法/Header）** | `RouteConfig.java`、`RouteMatcher.java`、`RouteMatchFilter.java` |
 | **改灰度分流 / 负载均衡 / 熔断 / 隔离** | `UpstreamSelector.java`、`UpstreamSelectFilter.java`、`WeightedTargetRouter.java` |
-| **改转发逻辑 / URL 改写 / 重试条件** | `ProxyForwardFilter.java`、`ProxyOptions.java`、`NettyUpstreamClient.java` |
+| **改转发逻辑 / 请求头清洗 / 重试条件** | `ProxyForwardFilter.java`、`ProxyHeaderSupport.java`、`NettyUpstreamClient.java`、`HttpProxyClient.java`、`WebSocketProxyClient.java` |
+| **改网关管理口 `/_manage/**` 端点** | `GatewayManageApi.java` → `ManageRouteHandler` / `ManageRuntimeHandler` / `ManageIsolationHandler` / `ManageConfigActionHandler` |
+| **改网关指标聚合与时间窗口** | `MetricsRegistry.java`、`MetricsTimeRing.java`、`RouteVersionMetricsAggregator.java`、`MetricsExporter.java` |
 | **改路由热更新 / 版本回滚 / 幂等回执** | `RouteTableManager.java`、`RouteOperationStore.java`、`RouteOverlayStore.java` |
 | **改 SSE / WebSocket 排空与发现对账** | `StreamLifecycleCoordinator.java`、`LongLivedRegistry.java`、`StreamAdmission.java` |
 | **加一个网关启动期配置项** | `GatewayDefaults.java` → `GatewayOptions.java` → `GatewayConfig.java` |
@@ -233,7 +257,9 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 | **改多数据库方言或连接池初始化** | `rover-common/.../db/RoverDataSource.java`、`SqlDialect.java`、`SqlSchemaHelper.java` |
 | **复用通用前置参数校验** | `rover-common/.../util/Checks.java` |
 | **改 Admin 权限过滤、写停或机器令牌** | `rover-admin/.../security/AgentSecurityFilters.java`、`AgentSecurityService.java`、`WriteStopControl.java`、`MachineTokenStore.java` |
-| **改 Admin 仪表盘聚合或管理口代理** | `rover-admin/.../web/AdminConfigController.java`、`service/AdminConfigService.java`、`service/AdminObservabilityReader.java` |
+| **改 Admin 仪表盘聚合或管理口代理** | `rover-admin/.../web/AdminConfigController.java`、`service/AdminConfigService.java`、`service/AdminObservabilityReader.java`、`service/AdminAuditLogger.java` |
 | **改 Admin 遥测采样或变更时间线采集** | `rover-admin/.../log/TelemetryCollector.java`、`log/TimelineObservationCollector.java` |
 | **改大模型协议适配或主/快模型路由** | `rover-admin/.../agent/model/AdminChatModelGateway.java`、`AdminModelConfigService.java`、`ModelConfigStore.java` |
-| **改 Ops Agent 调查编排与审批执行** | `rover-agent-core`（模型/端口）→ `rover-agent-runtime`（`AgentOrchestrator` / `AgentActionService` / `JdbcAgentStore`）→ `rover-admin/.../agent/` |
+| **改 Ops Agent 只读取数能力** | `rover-agent-core/.../capability/CapabilityExecutor.java` → `GatewayTopologyCapabilityReader` / `ObservabilityCapabilityReader` / `HistoryAndTelemetryCapabilityReader` |
+| **改 Ops Agent 受控变更审批与执行** | `rover-agent-runtime/.../action/AgentActionService.java` → `ActionProposalCoordinator` / `ActionApprovalCoordinator` / `ActionExecutionCoordinator` / `ActionCertificationCoordinator` |
+| **改 Ops Agent JDBC 持久化或迁移** | `rover-agent-runtime/.../repository/JdbcAgentStore.java`、`AgentJdbcTemplate.java`、`AgentSchemaMigrations.java`、`AgentSchemaGovernanceMigrations.java` |
