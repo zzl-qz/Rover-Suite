@@ -531,10 +531,10 @@
                     <div v-if="!routes.length && !routesError" class="empty">还没有路由，点右上角加一条。</div>
                     <div v-else-if="routes.length && !filteredRoutes.length" class="empty slim">没有匹配「{{ routeSearch }}」的路由。</div>
                     <div v-if="filteredRoutes.length" class="table-wrap">
-                    <table class="table">
+                    <table class="table routes-table">
                         <thead><tr>
                             <th>ID</th><th>前缀</th><th>转发到（服务 → 分组 · 权重 · 占比）</th>
-                            <th>stripPrefix</th><th>插件编排</th><th class="w-actions"></th>
+                            <th>stripPrefix</th><th>插件编排</th><th class="w-actions">操作</th>
                         </tr></thead>
                         <tbody>
                         <tr v-for="r in filteredRoutes" :key="r.businessPrefix + r.id">
@@ -560,7 +560,7 @@
                             </td>
                             <td v-else>
                                 <div class="route-service"><span class="badge comp">静态地址</span></div>
-                                <div class="route-targets">
+                                <div class="route-targets static">
                                     <div class="route-target" v-for="t in routeStaticRows(r)" :key="t.url">
                                         <code>{{ t.url }}</code>
                                         <span class="route-target-weight">权重 {{ t.weight }}<template v-if="t.isDefault">（默认）</template></span>
@@ -1767,7 +1767,7 @@
             <section v-if="page === 'configs'" class="page">
                 <div v-if="configsError" class="banner warn">{{ configsError }}</div>
                 <div class="filter-bar config-filter-bar">
-                    <input v-model="configSearch" class="filter-input" aria-label="按配置键或说明筛选" placeholder="按配置键或说明筛选（如 sampleRate、timeout）">
+                    <input v-model="configSearch" class="filter-input" aria-label="按配置键或说明筛选" placeholder="筛选配置键或说明（如 sampleRate）">
                     <button v-if="configSearch" type="button" class="btn mini ghost" @click="configSearch = ''">清空筛选</button>
                     <span v-if="configSearch" class="card-hint">
                         匹配 {{ configGroups.reduce((n, g) => n + g.items.length, 0) }} / {{ configs.length }} 项
