@@ -2,6 +2,7 @@ package com.rover.gateway.bootstrap;
 
 import com.rover.gateway.bootstrap.config.GatewayConfig;
 import com.rover.gateway.bootstrap.config.GatewayConfigLoader;
+import com.rover.gateway.bootstrap.config.GatewayConfigMapper;
 import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.route.RouteConfig;
@@ -83,6 +84,7 @@ public class GatewayApplication {
                 .traceSlowThresholdMillis(config.getTraceSlowThresholdMillisOrDefault())
                 .traceSampleRate(config.getTraceSampleRateOrDefault())
                 .dispatchOnEventLoop(options.dispatchOnEventLoop())
+                .pluginConfigs(GatewayConfigMapper.toPluginConfigs(config))
                 .options(options)
                 .build();
 

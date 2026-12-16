@@ -11,6 +11,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
+import com.rover.gateway.core.plugin.RoutePluginCompiler;
+import com.rover.gateway.core.plugin.RoutePluginRegistry;
+import com.rover.gateway.core.plugin.RoutePluginSnapshot;
 import com.rover.gateway.core.route.RouteConfig;
 import java.math.BigInteger;
 import java.nio.file.Files;
@@ -111,6 +114,10 @@ class GatewayConfigPluginTest {
         RouteConfig healthRoute = routes.get(1);
         assertNull(healthRoute.getPluginConfigId());
         assertTrue(healthRoute.getPlugins().isEmpty());
+
+        // 验证 toGatewayOptions() 也已注入 YAML pluginConfigs
+        assertEquals(1, config.toGatewayOptions().pluginConfigs().size());
+        assertTrue(config.toGatewayOptions().pluginConfigs().containsKey("standard-api"));
     }
 
     @Test
@@ -258,7 +265,17 @@ class GatewayConfigPluginTest {
         assertTrue(Files.exists(examplePath), "production example YAML should exist");
         GatewayConfig config = YAML_MAPPER.readValue(examplePath.toFile(), GatewayConfig.class);
         assertDoesNotThrow(config::validate);
-        assertTrue(!config.toRouteConfigs().isEmpty());
+        List<RouteConfig> routes = config.toRouteConfigs();
+        assertTrue(!routes.isEmpty());
+        try (RoutePluginRegistry registry = new RoutePluginRegistry()) {
+            RoutePluginSnapshot snapshot = new RoutePluginCompiler(registry)
+                    .compile(routes, config.toGatewayOptions().pluginConfigs());
+            try {
+                assertTrue(snapshot.pluginsFor(routes.get(0)).length >= 5);
+            } finally {
+                snapshot.closeAll();
+            }
+        }
     }
 
     private static GatewayConfig staticConfigWithRoute(String prefix) {

@@ -152,6 +152,7 @@ public class GatewayConfig {
             builder.trustedProxies(trusted);
         }
         builder.storage(toStorageConfig());
+        builder.pluginConfigs(GatewayConfigMapper.toPluginConfigs(this));
         return builder.build();
     }
 
