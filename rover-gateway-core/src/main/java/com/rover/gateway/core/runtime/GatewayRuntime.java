@@ -98,7 +98,7 @@ public class GatewayRuntime {
     /** 过滤器链组装器。 */
     private final GatewayFilterAssembler assembler = new GatewayFilterAssembler();
 
-    /** 进程内熔断器，关着时不塞进 RouteAndProxyFilter。 */
+    /** 进程内熔断器，关着时不传入 UpstreamSelector / ProxyForwardFilter。 */
     private final InstanceCircuitBreaker circuitBreaker;
 
     /** 运行时配置管理器。 */
@@ -873,8 +873,7 @@ public class GatewayRuntime {
      * 把它提前，落盘之后就不再有会失败的动作。
      */
     private List<Filter> assembleFilters(RouteMatcher matcher) {
-        return assembler.assemble(
-                filterSettings,
+        return assembler.assemble(filterSettings, new GatewayFilterAssembler.Dependencies(
                 matcher,
                 proxyClient,
                 discoveryType,
@@ -882,7 +881,7 @@ public class GatewayRuntime {
                 loadBalancer.get(),
                 metricsRegistry,
                 filterSettings.getCircuitBreaker().isEnabled() ? circuitBreaker : null,
-                instanceIsolationStore);
+                instanceIsolationStore));
     }
 
     /** 按当前路由、发现、LB、Filter 配置重新组装过滤器链并原子替换。 */

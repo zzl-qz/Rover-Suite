@@ -6,6 +6,8 @@ import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.proxy.InboundBodyPipe;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
+import com.rover.gateway.core.trace.RequestTrace;
+import com.rover.gateway.core.trace.ResponseObservation;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
@@ -84,11 +86,10 @@ public class GatewayRequestContext implements RequestContext {
     }
 
     /** 阶段耗时列表（毫秒，供时间线组装）。 */
-    public List<com.rover.gateway.core.trace.RequestTrace.Phase> phaseCostsMillis() {
-        List<com.rover.gateway.core.trace.RequestTrace.Phase> result = new java.util.ArrayList<>();
+    public List<RequestTrace.Phase> phaseCostsMillis() {
+        List<RequestTrace.Phase> result = new ArrayList<>();
         for (Phase phase : phases) {
-            result.add(new com.rover.gateway.core.trace.RequestTrace.Phase(
-                    phase.name, phase.costNanos / 1_000_000));
+            result.add(new RequestTrace.Phase(phase.name, phase.costNanos / 1_000_000));
         }
         return result;
     }
@@ -106,13 +107,16 @@ public class GatewayRequestContext implements RequestContext {
 
     /** 命中的路由规则，路由匹配后才会有值。 */
     private RouteConfig route;
+    /** 上游选择过滤器选出的目标实例，供 ProxyForwardFilter 转发。 */
+    @Setter
+    private ChosenUpstream chosenUpstream;
     private String routeUid;
     private long routeGeneration;
     private String responseOrigin = "UNKNOWN";
     private String failurePhase = "UNKNOWN";
     private String rejectReason;
     private boolean responseComplete = true;
-    private final java.util.List<com.rover.gateway.core.trace.ResponseObservation.Attempt> attempts = new ArrayList<>();
+    private final List<ResponseObservation.Attempt> attempts = new ArrayList<>();
     private final AtomicBoolean metricsRecorded = new AtomicBoolean();
     private final AtomicBoolean streamStartedNotified = new AtomicBoolean();
     private Runnable onStreamStarted;
