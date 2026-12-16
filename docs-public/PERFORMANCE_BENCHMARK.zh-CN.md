@@ -120,7 +120,7 @@ rover:
       idleTimeoutSeconds: 60
       requestIdleTimeoutSeconds: 30
     proxy:
-      # 强制 HTTP/HTTPS/WSS 上游全部走 Netty 异步流式出站池（相对 JDK HttpClient 小包吞吐提升 ~3 倍，已原生支持出站 TLS/SNI/自定义 CA 信任）
+      # 强制 HTTP/HTTPS/WSS/HTTP2(h2/h2c)/gRPC(grpc/grpcs) 上游全部走 Netty 异步流式出站（已原生支持出站 TLS/SNI、ALPN h2、多路复用与 gRPC 双向流/Trailers）
       outbound: netty
       # 按「每条 EventLoop × 每个后端 host:port」建池，默认 64。高并发少上游场景可调至 128~256，注意同时放开 OS ulimit -n
       maxConnectionsPerEventLoop: 128

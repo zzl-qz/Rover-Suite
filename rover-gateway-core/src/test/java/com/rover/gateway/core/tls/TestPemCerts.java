@@ -19,7 +19,7 @@ import javax.net.ssl.TrustManagerFactory;
 /**
  * 测试专用真实 X.509 PEM 证书与 PKCS#8 私钥生成器（仅依赖 JDK 17 自带 keytool，无外部依赖）。
  */
-final class TestPemCerts {
+public final class TestPemCerts {
 
     private static final String STORE_PASSWORD = "changeit";
     private static final String ALIAS = "server";
@@ -27,13 +27,13 @@ final class TestPemCerts {
     private TestPemCerts() {
     }
 
-    record Material(Path certPem, Path keyPem, Path pkcs12, X509Certificate certificate) {
-        TlsSettings.CertPair toCertPair() {
+    public record Material(Path certPem, Path keyPem, Path pkcs12, X509Certificate certificate) {
+        public TlsSettings.CertPair toCertPair() {
             return TlsSettings.CertPair.of(certPem, keyPem);
         }
     }
 
-    static Material generate(Path dir, String name, String commonName, String san) throws Exception {
+    public static Material generate(Path dir, String name, String commonName, String san) throws Exception {
         Files.createDirectories(dir);
         Path pkcs12 = dir.resolve(name + ".p12");
         Path certPem = dir.resolve(name + ".crt");
