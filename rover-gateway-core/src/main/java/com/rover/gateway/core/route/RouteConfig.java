@@ -22,8 +22,20 @@ public class RouteConfig {
 
     private long generation;
 
-    /** 网关入口前缀，如 /api/user，请求路径以此开头即命中 */
+    /** 网关入口路径模式：支持传统前缀(/api/order)、精确(=/api/health)、参数(/api/users/:id)与通配(/static/*filepath)。 */
     private String businessPrefix;
+
+    /** 可选：匹配的 Host 列表（精确 api.example.com 或通配 *.example.com，大小写不敏感）；为空表示匹配任意 Host。 */
+    private List<String> hosts = new ArrayList<>();
+
+    /** 可选：匹配的 HTTP 方法列表（GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS 等，大小写不敏感）；为空表示匹配所有方法。 */
+    private List<String> methods = new ArrayList<>();
+
+    /** 可选：显式路由优先级，值越大越优先；null 表示默认优先级 0。 */
+    private Integer priority;
+
+    /** 可选：请求头/查询参数匹配条件列表（全部满足才命中，语义对标 APISIX vars）。 */
+    private List<RouteCondition> conditions = new ArrayList<>();
 
     /** 静态单上游（兼容旧配置），可与 targetUrls 一起用 */
     private String targetUrl;
@@ -66,7 +78,7 @@ public class RouteConfig {
     /** 流空闲超时上限：一天。 */
     public static final int MAX_STREAM_IDLE_TIMEOUT_SECONDS = 86_400;
 
-    /** 除根路径外去掉尾斜杠，避免 /api 和 /api/ 当成两条规则。 */
+    /** 除根路径外去掉尾斜杠，避免 /api 和 /api/ 当成两条规则；保留可选的前导精确标记 '='。 */
     public static String normalizePrefix(String value) {
         if (value == null) {
             return null;
@@ -75,9 +87,14 @@ public class RouteConfig {
         if (normalized.isEmpty()) {
             return null;
         }
-        while (normalized.length() > 1 && normalized.endsWith("/")) {
-            normalized = normalized.substring(0, normalized.length() - 1);
+        boolean exact = normalized.charAt(0) == RoutePathPattern.EXACT_MARKER;
+        String path = exact ? normalized.substring(1).trim() : normalized;
+        if (path.isEmpty()) {
+            return exact ? String.valueOf(RoutePathPattern.EXACT_MARKER) : null;
         }
-        return normalized;
+        while (path.length() > 1 && path.endsWith("/")) {
+            path = path.substring(0, path.length() - 1);
+        }
+        return exact ? RoutePathPattern.EXACT_MARKER + path : path;
     }
 }
