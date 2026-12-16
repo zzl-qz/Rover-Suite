@@ -4,6 +4,7 @@ import com.rover.admin.web.AdminApiPaths;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.Authentication;
@@ -18,21 +19,34 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping(AdminApiPaths.PREFIX)
 public class AdminAuthController {
+
     private final AgentSecurityService security;
 
-    public AdminAuthController(AgentSecurityService security) { this.security = security; }
+    public AdminAuthController(AgentSecurityService security) {
+        this.security = security;
+    }
 
     /** 当前登录态。匿名令牌不算已登录。 */
     @GetMapping(AdminApiPaths.AUTH_STATUS)
-    public Map<String, Object> status(Authentication authentication, HttpServletRequest request, CsrfToken csrfToken) {
-        boolean loggedIn = authentication != null && authentication.isAuthenticated()
+    public Map<String, Object> status(
+            Authentication authentication,
+            HttpServletRequest request,
+            CsrfToken csrfToken) {
+        boolean loggedIn = authentication != null
+                && authentication.isAuthenticated()
                 && !(authentication instanceof AnonymousAuthenticationToken);
+        List<String> permissions = loggedIn
+                ? security.permissions(authentication.getName()).stream()
+                        .map(Enum::name)
+                        .sorted()
+                        .toList()
+                : List.of();
+
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("authEnabled", true);
         body.put("authenticated", loggedIn);
         body.put("username", loggedIn ? authentication.getName() : "");
-        body.put("permissions", loggedIn ? security.permissions(authentication.getName()).stream()
-                .map(Enum::name).sorted().toList() : java.util.List.of());
+        body.put("permissions", permissions);
         body.put("writesStopped", security.writesStopped());
         body.put("csrfToken", csrfToken == null ? "" : csrfToken.getToken());
         body.put("csrfHeaderName", csrfToken == null ? "X-XSRF-TOKEN" : csrfToken.getHeaderName());
