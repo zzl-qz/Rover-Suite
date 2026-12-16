@@ -4,7 +4,7 @@
 
 ---
 
-## 0. 全景模块地图（12 个 Maven 模块）
+## 0. 全景模块地图（12 个 Maven 模块 + 多语言工具链）
 
 | 层次 | 模块 | 核心职责 |
 | :--- | :--- | :--- |
@@ -13,13 +13,15 @@
 | | `rover-nameserver-bootstrap` | Nameserver 独立启动器与 YAML 配置装配 |
 | | `rover-nameserver-client` | Java TCP 客户端（注册、心跳、重连、订阅与状态重放） |
 | | `rover-nameserver-starter` | Spring Boot 自动注册 Starter |
-| **网关数据面** | `rover-gateway-core` | Netty 异步 HTTP/SSE/WebSocket 代理、四段式过滤器链、路由级插件引擎（8 大内置插件 + 零分配快照）、灰度/熔断/限流/隔离、路由热更新与管理 API |
-| | `rover-gateway-bootstrap` | Gateway 启动器，将 `YAML > -D > 默认值` 收敛为不可变 `GatewayOptions` |
+| **网关数据面** | `rover-gateway-core` | Netty 异步 HTTP/HTTPS/HTTP2/SSE/WebSocket 代理、TLS/SNI 热重载、Radix Tree 多维路由、12 大内置路由级插件（含抗 ReDoS WAF / 故障注入 / 流量镜像 / 外部插件）、主动上游健康检查与 K8s `/healthz` `/readyz` 探针、W3C `traceparent` + 异步 OTLP 导出、灰度/熔断/限流/隔离与管理 API |
+| | `rover-gateway-bootstrap` | Gateway 启动器，将 `YAML > -D > 默认值` 收敛为不可变 `GatewayOptions` 及 `TlsSettings`/`HealthCheckSettings`/`OtlpSettings` |
 | | `rover-gateway-adapter-nacos` | 可选 Nacos 服务发现适配器 |
 | | `rover-gateway-test/backend` | 网关端到端演示服务与回归测试（`rover-demo`） |
 | **运维 Agent** | `rover-agent-core` | 零框架依赖的纯领域层：会话/任务/事件/计划/动作/时间线模型与读写端口（`port`） |
 | | `rover-agent-runtime` | Agent 编排引擎：调查循环、规则证据门控、受控权重/配置动作状态机、变更时间线与 JDBC 持久化 |
-| **控制台** | `rover-admin` | Spring Boot 控制台：静态 SPA API、RBAC 与双人恢复写停控制、遥测采集、大模型网关、Agent 端口适配器 |
+| **控制台** | `rover-admin` | Spring Boot 控制台：可视化路由与插件中心（`js/pages/plugins.js`）、模块化 Ops Workbench（`js/pages/workbench/`）、RBAC 与双人恢复写停控制、遥测采集、大模型网关、Agent 端口适配器 |
+| **运维 CLI 与多语言插件** | `roverctl/` | 零三方依赖 Rust 运维 CLI（`diff` / `apply` / `doctor` / `bench`，详见 [`ROVERCTL.zh-CN.md`](./ROVERCTL.zh-CN.md)） |
+| | `ext-runners/` | 零三方依赖 Rust & Python 外部路由插件 Runner（对接 `ext-plugin-pre-req`，详见 [`ext-runners/README.md`](../ext-runners/README.md)） |
 
 ---
 
@@ -30,45 +32,47 @@
   │
   ▼
 [1] GatewayApplication            (rover-gateway-bootstrap)
-      读取 YAML → 合并成不可变 GatewayOptions → GatewayHttpServer.builder(...).build()
+      读取 YAML → 合并成不可变 GatewayOptions + TlsSettings + HealthCheckSettings + OtlpSettings
+      → GatewayHttpServer.builder(...).tls(...).healthCheck(...).otlp(...).build()
   │
   ▼
-[2] GatewayHttpServer             (rover-gateway-core/.../server)
-      启动 Netty Boss/Worker/Biz 线程组，委托 GatewayRuntimeConfigSeeder 播种运行态配置，
-      挂载 HttpServerCodec → InboundIdleCloser → CorsHandler → GatewayHttpServerHandler
+[2] GatewayHttpServer             (rover-gateway-core/.../server & .../tls)
+      启动 Netty Boss/Worker/Biz 线程组，委托 GatewayRuntimeConfigSeeder 播种运行态配置；
+      启用 TLS 时自动挂载 SniCertRegistry（支持 reloadTls 零停机热换证）→ GatewayAlpnHandler（协商 h2 / http/1.1），
+      未启用 TLS 时保持零开销明文管道：HttpServerCodec → InboundIdleCloser → CorsHandler → GatewayHttpServerHandler
   │
   ▼
 [3] GatewayHttpServerHandler      (rover-gateway-core/.../server)
-      ① 占连接锁、检查 /_manage/** 管理口分流
+      ① 占连接锁、优先零鉴权响应 K8s 探针 GET /healthz（UP/DOWN）与 /readyz（READY / drain 后 503 DRAINING），检查 /_manage/** 管理口分流
       ② 申请整机在途许可（Semaphore），创建 GatewayRequestContext + InboundBodyPipe
-      ③ 登记显式 onStreamStarted 回调（SSE 首包即提前归还许可）
-      ④ 交给 DefaultFilterChain 推进异步过滤器链（链路追踪委托 GatewayRequestTracer，响应写出委托 InboundResponseWriter）
+      ③ 入口解析/生成 W3C traceparent/tracestate（GatewayRequestTracer），登记显式 onStreamStarted 回调（SSE 首包提前归还许可）
+      ④ 交给 DefaultFilterChain 推进异步过滤器链；请求结束采样落本地 TraceBuffer 并可选异步投递 OtlpTraceExporter（OTLP/HTTP JSON）
   │
   ▼
 [4] 四段式过滤器链                 (rover-gateway-core/.../filter)
       AccessLogFilter        (MIN+100)  完成时打 debug 访问日志
       MetricsFilter          (MIN+200)  完成时写入 MetricsRegistry（内部拆分为 MetricsTimeRing + RouteVersionMetricsAggregator）
       ── 第 1 段 ──
-      RouteMatchFilter       (MIN+250)  路由匹配前置，挂上 RouteConfig，未命中即 404
+      RouteMatchFilter       (MIN+250)  RadixRouteTree 多维路由匹配（精确/参数 :id/通配 *path/前缀 + Host/Method/Header/Query/优先级），未命中即 404
       ── 第 2 段 ──
-      RoutePluginFilter      (MIN+275)  路由级插件引擎（详见 ROUTE_PLUGINS.zh-CN.md）：按优先级执行预编译
+      RoutePluginFilter      (MIN+275)  路由级插件引擎（详见 ROUTE_PLUGINS.zh-CN.md）：按优先级执行 12 大内置/SPI/外部预编译
                                         CompiledPlugin[]（无插件零分配直通；启用路由级 rate-limit 时跳过全局限流）
       RateLimitFilter        (MIN+300)  本地限流（令牌桶 / 滑动窗口）
-      [外部 SPI / 配置插件]   (默认 0)    全局 Filter 扩展（此时已可直接读取命中的 RouteConfig）
+      [外部 SPI / 配置插件]   (默认 0)    全局 Filter 扩展（此时已可直接读取命中的 RouteConfig 与路径参数）
       ── 第 3 段 ──
-      UpstreamSelectFilter   (MAX-100)  灰度选版本 → 服务发现 → 路由级隔离 → 熔断过滤 → LB 选点
+      UpstreamSelectFilter   (MAX-100)  灰度选版本 → 服务发现 → 路由级隔离 → 主动健康检查（InstanceHealthTracker）→ 熔断过滤 → LB 选点
       ── 第 4 段 ──
-      ProxyForwardFilter     (MAX)      拼接目标 URL → 流式转发 → 连接失败同版本换台重试 → 提交结果
+      ProxyForwardFilter     (MAX)      拼接目标 URL → 透传 W3C traceparent → 流式转发 → 连接失败同版本换台重试 → 提交结果
   │
   ▼
 [5] HttpProxyClient               (rover-gateway-core/.../proxy)
-      共享 ProxyHeaderSupport 处理逐跳/透传头，按请求协议与配置分派：
-      - 普通 HTTP / SSE   → NettyUpstreamClient（与入站共 EventLoop，零整包拷贝；
-                            内部拆分为 NettyUpstreamExchange / NettyStreamBackpressureHandler /
-                            NettyUpstreamResponseHandler / NettyUpstreamPoolHandler）
-      - WebSocket Upgrade → WebSocketProxyClient（独立非池化双向中继；
-                            内部拆分为 WebSocketRelaySession / WebSocketRelayHandler / WebSocketUpstreamHandshakeHandler）
-      - outbound=jdk      → JDK HttpClient + JdkStreamingResponseSubscriber（HTTPS 上游回退路径）
+      共享 ProxyHeaderSupport 处理逐跳/透传头与 W3C traceparent/tracestate 传播，按请求协议与配置分派：
+      - 普通 HTTP/HTTPS/SSE → NettyUpstreamClient（与入站共 EventLoop，原生支持 HTTPS 出站 TLS/SNI 校验与零整包拷贝；
+                              内部拆分为 NettyUpstreamExchange / NettyStreamBackpressureHandler /
+                              NettyUpstreamResponseHandler / NettyUpstreamPoolHandler）
+      - WebSocket (WS/WSS)  → WebSocketProxyClient（独立非池化双向中继，原生支持 WSS 出站；
+                              内部拆分为 WebSocketRelaySession / WebSocketRelayHandler / WebSocketUpstreamHandshakeHandler）
+      - outbound=jdk        → JDK HttpClient + JdkStreamingResponseSubscriber（历史回退路径）
 ```
 
 ---
@@ -213,6 +217,11 @@ HTTP Request
 - `AdminModelController` → `AdminModelConfigService` → `ModelConfigStore` + `SecretCipher`（AES-GCM 加密保存 `model.properties`）；
 - `AdminChatModelGateway` 实现 `ChatModelGateway`：按请求用途区分主模型（允许深度思考）与轻量/快速模型（禁用深度思考、收紧超时并按超时秒数缓存客户端），支持智谱 / DeepSeek（解析 `reasoning_content`）与 OpenAI 兼容协议（Ollama / vLLM 等）。
 
+### 5.4 前端模块化 SPA（`rover-admin/src/main/resources/static/js/pages/`）
+
+- **可视化插件中心与路由插件编排**：`pages/plugins.js` + `pages/routes.js` 提供 12 大内置插件一键预设、模板管理与前端 JSON 实时校验；
+- **模块化 Ops Workbench**：原 2,000 行巨石 `workbench.js` 已拆分为 6 个独立内聚模块（`pages/workbench/{helpers,stream,sessions,timeline,approvals,operations}.js`）+ 轻量编排入口 `pages/workbench.js`，经 `index.html` 按序挂载到 `window.RoverAdminWorkbenchParts`，并由 `rover-admin/src/test/js/*.test.cjs` 守护。
+
 ---
 
 ## 6. 统一多数据库存储层（SQLite 默认，可切换 MySQL / PostgreSQL / H2）
@@ -247,12 +256,18 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 | 我想改什么 | 直接打开这些文件 |
 | :--- | :--- |
 | **加一个全局网关过滤器** | `rover-common/.../spi/filter/Filter.java`、`GatewayFilterAssembler.java` |
-| **配置或扩展路由级插件（推荐）** | `rover-common/.../spi/plugin/RoutePluginFactory.java`、`RoutePluginFilter.java`、`RoutePluginCompiler.java`、[`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
-| **改路由匹配规则（前缀/域名/方法/Header）** | `RouteConfig.java`、`RouteMatcher.java`、`RouteMatchFilter.java` |
+| **配置或扩展路由级插件（推荐）** | `rover-common/.../spi/plugin/RoutePluginFactory.java`、`RoutePluginFilter.java`、`RoutePluginCompiler.java`、`plugin/builtin/*`、`plugin/waf/*`、`plugin/ext/*`、[`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
+| **改路由匹配规则（Radix/前缀/参数/域名/方法/Header）** | `RouteConfig.java`、`RadixRouteTree.java`、`RoutePathPattern.java`、`RouteCondition.java`、`RouteMatcher.java`、`RouteMatchFilter.java` |
+| **改原生 TLS/SNI 热重载与 HTTP/2 ALPN** | `core/tls/TlsSettings.java`、`SniCertRegistry.java`、`TlsContextFactory.java`、`GatewayAlpnHandler.java`、`OutboundTlsSupport.java` |
+| **改主动健康检查与 K8s `/healthz` `/readyz` 探针** | `core/health/HealthCheckSettings.java`、`InstanceHealthTracker.java`、`ActiveHealthChecker.java`、`GatewayRuntime.java`、`GatewayHttpServerHandler.java` |
+| **改 W3C `traceparent` 与 OTLP/HTTP 异步导出** | `core/trace/W3cTraceContext.java`、`OtlpSettings.java`、`OtlpTraceExporter.java`、`GatewayRequestTracer.java`、`ProxyHeaderSupport.java` |
 | **改灰度分流 / 负载均衡 / 熔断 / 隔离** | `UpstreamSelector.java`、`UpstreamSelectFilter.java`、`WeightedTargetRouter.java` |
 | **改转发逻辑 / 请求头清洗 / 重试条件** | `ProxyForwardFilter.java`、`ProxyHeaderSupport.java`、`NettyUpstreamClient.java`、`HttpProxyClient.java`、`WebSocketProxyClient.java` |
 | **改网关管理口 `/_manage/**` 端点** | `GatewayManageApi.java` → `ManageRouteHandler` / `ManagePluginHandler` / `ManageRuntimeHandler` / `ManageIsolationHandler` / `ManageConfigActionHandler` |
 | **改网关指标聚合与时间窗口** | `MetricsRegistry.java`、`MetricsTimeRing.java`、`RouteVersionMetricsAggregator.java`、`MetricsExporter.java` |
+| **运行真实数据面性能压测与看调优报告** | `rover-gateway-core/src/test/.../perf/GatewayDataPlaneBenchmarkTest.java`、[`PERFORMANCE_BENCHMARK.zh-CN.md`](./PERFORMANCE_BENCHMARK.zh-CN.md) |
+| **用 Rust CLI 做声明式路由 diff / apply / doctor / bench** | `roverctl/`、[`ROVERCTL.zh-CN.md`](./ROVERCTL.zh-CN.md) |
+| **用 Rust / Python 编写外部路由插件** | `ext-runners/rust-runner/`、`ext-runners/python-runner/`、[`ext-runners/README.md`](../ext-runners/README.md) |
 | **改路由热更新 / 版本回滚 / 幂等回执** | `RouteTableManager.java`、`RouteOperationStore.java`、`RouteOverlayStore.java` |
 | **改 SSE / WebSocket 排空与发现对账** | `StreamLifecycleCoordinator.java`、`LongLivedRegistry.java`、`StreamAdmission.java` |
 | **加一个网关启动期配置项** | `GatewayDefaults.java` → `GatewayOptions.java` → `GatewayConfig.java` |
