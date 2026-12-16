@@ -505,6 +505,14 @@ public class GatewayConfig {
     public static class RouteProperties {
         private String id;
         private String businessPrefix;
+        /** 可选：匹配的 Host 列表（精确 api.example.com 或通配 *.example.com）。 */
+        private List<String> hosts = new ArrayList<>();
+        /** 可选：匹配的 HTTP 方法列表（GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS 等）。 */
+        private List<String> methods = new ArrayList<>();
+        /** 可选：显式路由优先级，值越大越优先；不写默认 0。 */
+        private Integer priority;
+        /** 可选：请求头/查询参数匹配条件列表（全部满足才命中）。 */
+        private List<RouteConditionProperties> conditions = new ArrayList<>();
         private String targetUrl;
         /** 静态多上游，元素可写 http://host:port|weight */
         private List<String> targetUrls = new ArrayList<>();
@@ -521,6 +529,21 @@ public class GatewayConfig {
         private String pluginConfigId;
         /** 路由级插件编排配置：key 为插件名，value 为该插件参数表；与 pluginConfigId 合并时以内联配置优先。 */
         private Map<String, Map<String, Object>> plugins = new LinkedHashMap<>();
+    }
+
+    /** 路由的多维匹配条件（YAML 绑定形态，对应 {@link com.rover.gateway.core.route.RouteCondition}）。 */
+    @Data
+    public static class RouteConditionProperties {
+        /** 条件来源：header 或 query。 */
+        private String source;
+        /** 请求头名或查询参数名。 */
+        private String name;
+        /** 操作符：== / != / ~= / in / exists。 */
+        private String operator;
+        /** 单值或正则表达式（用于 == / != / ~=）。 */
+        private String value;
+        /** 候选值集合（用于 in）。 */
+        private List<String> values = new ArrayList<>();
     }
 
     /** 路由的一个版本目标：注册中心里的某个服务 + 分组，以及它在该路由上的权重。 */

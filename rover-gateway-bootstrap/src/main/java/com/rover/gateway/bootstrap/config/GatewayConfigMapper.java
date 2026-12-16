@@ -7,6 +7,7 @@ import com.rover.gateway.bootstrap.config.GatewayConfig.NameserverProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NacosProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.CircuitBreakerProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RateLimitProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.RouteConditionProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteTargetProperties;
 import com.rover.gateway.core.config.GatewayDefaults;
@@ -16,6 +17,7 @@ import com.rover.gateway.core.filter.FilterSettings;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
+import com.rover.gateway.core.route.RouteCondition;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.server.CorsSettings;
@@ -24,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -120,6 +123,10 @@ public final class GatewayConfigMapper {
             RouteConfig routeConfig = new RouteConfig();
             routeConfig.setId(route.getId());
             routeConfig.setBusinessPrefix(route.getBusinessPrefix());
+            routeConfig.setHosts(copyHosts(route.getHosts()));
+            routeConfig.setMethods(copyMethods(route.getMethods()));
+            routeConfig.setPriority(route.getPriority());
+            routeConfig.setConditions(toConditions(route.getConditions()));
             routeConfig.setTargetUrl(route.getTargetUrl());
             routeConfig.setTargetUrls(copyTargetUrls(route.getTargetUrls()));
             routeConfig.setTargets(targets);
@@ -208,6 +215,51 @@ public final class GatewayConfigMapper {
 
     static boolean hasStaticUpstream(RouteProperties route) {
         return StaticUpstreamCluster.hasRawTargets(route.getTargetUrl(), route.getTargetUrls());
+    }
+
+    static List<String> copyHosts(List<String> source) {
+        if (source == null || source.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<String> copy = new ArrayList<>(source.size());
+        for (String raw : source) {
+            if (raw != null && !raw.isBlank()) {
+                copy.add(raw.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        return copy;
+    }
+
+    static List<String> copyMethods(List<String> source) {
+        if (source == null || source.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<String> copy = new ArrayList<>(source.size());
+        for (String raw : source) {
+            if (raw != null && !raw.isBlank()) {
+                copy.add(raw.trim().toUpperCase(Locale.ROOT));
+            }
+        }
+        return copy;
+    }
+
+    static List<RouteCondition> toConditions(List<RouteConditionProperties> source) {
+        if (source == null || source.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<RouteCondition> result = new ArrayList<>(source.size());
+        for (RouteConditionProperties item : source) {
+            if (item == null) {
+                continue;
+            }
+            result.add(new RouteCondition(
+                    item.getSource(),
+                    item.getName(),
+                    item.getOperator(),
+                    item.getValue(),
+                    item.getValues()));
+        }
+        return result;
     }
 
     static List<String> copyTargetUrls(List<String> source) {

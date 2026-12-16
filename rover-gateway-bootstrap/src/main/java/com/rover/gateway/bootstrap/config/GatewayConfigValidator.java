@@ -9,6 +9,7 @@ import com.rover.gateway.bootstrap.config.GatewayConfig.NameserverProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NacosProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.CircuitBreakerProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RateLimitProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.RouteConditionProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteTargetProperties;
 import com.rover.gateway.core.config.GatewaySystemProperties;
@@ -16,10 +17,14 @@ import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
+import com.rover.gateway.core.route.RouteCondition;
+import com.rover.gateway.core.route.RoutePathPattern;
+import com.rover.gateway.core.route.RouteValidator;
 
 import java.math.BigInteger;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -233,11 +238,21 @@ final class GatewayConfigValidator {
         if (route.getBusinessPrefix() == null || route.getBusinessPrefix().isBlank()) {
             throw new IllegalStateException("Gateway 路由 businessPrefix 不能为空，routeId=" + route.getId());
         }
-        if (!route.getBusinessPrefix().startsWith("/")) {
+        String rawPath = RoutePathPattern.stripExactMarker(route.getBusinessPrefix());
+        if (rawPath == null || !rawPath.startsWith("/")) {
             throw new IllegalStateException("Gateway 路由 businessPrefix 必须以 / 开头："
                     + route.getBusinessPrefix());
         }
-        if (!businessPrefixes.add(route.getBusinessPrefix())) {
+        RoutePathPattern.parse(route.getBusinessPrefix());
+        String label = routeLabel(route);
+        RouteValidator.validateHosts(route.getHosts(), label);
+        RouteValidator.validateMethods(route.getMethods(), label);
+        List<RouteCondition> mappedConditions = mapRawConditionsForValidation(route.getConditions(), label);
+        RouteValidator.validateConditions(mappedConditions, label);
+
+        String signature = RouteValidator.routeSignature(
+                route.getBusinessPrefix(), route.getHosts(), route.getMethods(), mappedConditions);
+        if (!businessPrefixes.add(signature)) {
             throw new IllegalStateException("Gateway 路由 businessPrefix 重复："
                     + route.getBusinessPrefix());
         }
@@ -411,6 +426,26 @@ final class GatewayConfigValidator {
         }
     }
 
+    private static List<RouteCondition> mapRawConditionsForValidation(
+            List<RouteConditionProperties> rawConditions, String routeLabel) {
+        if (rawConditions == null || rawConditions.isEmpty()) {
+            return List.of();
+        }
+        List<RouteCondition> result = new ArrayList<>(rawConditions.size());
+        for (RouteConditionProperties item : rawConditions) {
+            if (item == null) {
+                throw new IllegalArgumentException("路由 '" + routeLabel + "' 的 conditions 不能包含空元素");
+            }
+            result.add(new RouteCondition(
+                    item.getSource(),
+                    item.getName(),
+                    item.getOperator(),
+                    item.getValue(),
+                    item.getValues()));
+        }
+        return result;
+    }
+
     private static void validateStripPrefix(String stripPrefix, String businessPrefix) {
         if (stripPrefix == null || stripPrefix.isBlank()) {
             return;
@@ -418,7 +453,8 @@ final class GatewayConfigValidator {
         if (!stripPrefix.startsWith("/")) {
             throw new IllegalStateException("Gateway 路由 stripPrefix 必须以 / 开头：" + stripPrefix);
         }
-        if (!businessPrefix.equals(stripPrefix) && !businessPrefix.startsWith(stripPrefix + "/")) {
+        String effectivePrefix = RoutePathPattern.stripExactMarker(businessPrefix);
+        if (!effectivePrefix.equals(stripPrefix) && !effectivePrefix.startsWith(stripPrefix + "/")) {
             throw new IllegalStateException("Gateway 路由 stripPrefix 必须是 businessPrefix 的前缀："
                     + stripPrefix + " -> " + businessPrefix);
         }
