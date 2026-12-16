@@ -2,7 +2,6 @@ package com.rover.agent.runtime.repository;
 
 import com.rover.agent.core.model.ActionExecutionCommand;
 import com.rover.agent.core.repository.ActionCommandRepository;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -16,7 +15,9 @@ public final class InMemoryActionCommandRepository implements ActionCommandRepos
     private final int capacity;
 
     public InMemoryActionCommandRepository(int capacity) {
-        if (capacity < 1) { throw new IllegalArgumentException("capacity must be positive"); }
+        if (capacity < 1) {
+            throw new IllegalArgumentException("capacity must be positive");
+        }
         this.capacity = capacity;
     }
 
@@ -29,17 +30,22 @@ public final class InMemoryActionCommandRepository implements ActionCommandRepos
             }
             return;
         }
-        if (jobs.size() >= capacity) { throw new IllegalStateException("action command queue is full"); }
+        if (jobs.size() >= capacity) {
+            throw new IllegalStateException("action command queue is full");
+        }
         jobs.put(command.commandId(), new Job(command, 0, "PENDING", 0));
     }
 
     @Override
     public synchronized List<Job> pending(long nowMillis, int limit) {
-        if (limit < 1) { throw new IllegalArgumentException("limit must be positive"); }
-        return jobs.values().stream().filter(job -> "PENDING".equals(job.state())
-                        && job.notBeforeMillis() <= nowMillis)
+        if (limit < 1) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        return jobs.values().stream()
+                .filter(job -> "PENDING".equals(job.state()) && job.notBeforeMillis() <= nowMillis)
                 .sorted(Comparator.comparingLong(job -> job.command().createdAtMillis()))
-                .limit(limit).toList();
+                .limit(limit)
+                .toList();
     }
 
     @Override
