@@ -8,12 +8,12 @@
 
 | 层次 | 模块 | 核心职责 |
 | :--- | :--- | :--- |
-| **公共基座** | `rover-common` | 协议帧、SPI 扩展接口（`Filter` / `LoadBalancer`）、多数据库抽象（`db`）、落盘记录库（`log`）、轻量断言（`Checks`） |
+| **公共基座** | `rover-common` | 协议帧、SPI 扩展接口（`Filter` / `RoutePlugin` / `LoadBalancer`）、多数据库抽象（`db`）、落盘记录库（`log`）、轻量断言（`Checks`） |
 | **注册中心** | `rover-nameserver-core` | 纯内存服务注册表、TCP + HTTP 双协议注册入口、租约健康检查、订阅与快照推送、旁路管理口 |
 | | `rover-nameserver-bootstrap` | Nameserver 独立启动器与 YAML 配置装配 |
 | | `rover-nameserver-client` | Java TCP 客户端（注册、心跳、重连、订阅与状态重放） |
 | | `rover-nameserver-starter` | Spring Boot 自动注册 Starter |
-| **网关数据面** | `rover-gateway-core` | Netty 异步 HTTP/SSE/WebSocket 代理、四段式过滤器链、灰度/熔断/限流/隔离、路由热更新与管理 API |
+| **网关数据面** | `rover-gateway-core` | Netty 异步 HTTP/SSE/WebSocket 代理、四段式过滤器链、路由级插件引擎（8 大内置插件 + 零分配快照）、灰度/熔断/限流/隔离、路由热更新与管理 API |
 | | `rover-gateway-bootstrap` | Gateway 启动器，将 `YAML > -D > 默认值` 收敛为不可变 `GatewayOptions` |
 | | `rover-gateway-adapter-nacos` | 可选 Nacos 服务发现适配器 |
 | | `rover-gateway-test/backend` | 网关端到端演示服务与回归测试（`rover-demo`） |
@@ -51,8 +51,10 @@
       ── 第 1 段 ──
       RouteMatchFilter       (MIN+250)  路由匹配前置，挂上 RouteConfig，未命中即 404
       ── 第 2 段 ──
+      RoutePluginFilter      (MIN+275)  路由级插件引擎（详见 ROUTE_PLUGINS.zh-CN.md）：按优先级执行预编译
+                                        CompiledPlugin[]（无插件零分配直通；启用路由级 rate-limit 时跳过全局限流）
       RateLimitFilter        (MIN+300)  本地限流（令牌桶 / 滑动窗口）
-      [外部 SPI / 配置插件]   (默认 0)    鉴权、改写等扩展（此时已可直接读取命中的 RouteConfig）
+      [外部 SPI / 配置插件]   (默认 0)    全局 Filter 扩展（此时已可直接读取命中的 RouteConfig）
       ── 第 3 段 ──
       UpstreamSelectFilter   (MAX-100)  灰度选版本 → 服务发现 → 路由级隔离 → 熔断过滤 → LB 选点
       ── 第 4 段 ──
@@ -80,6 +82,7 @@ PUT / POST / DELETE /_manage/routes
 GatewayManageApi                  (rover-gateway-core/.../manage)
   路由分发门面 + ManageRequestSupport 鉴权/参数解析，按域委托给：
   - ManageRouteHandler        路由查询 / 热更新 / 回滚 / 预检
+  - ManagePluginHandler       路由插件清单 / 单路由插件热更新 / 可复用 pluginConfigs 管理
   - ManageRuntimeHandler      status / live / metrics / traces / instances / configs
   - ManageIsolationHandler    路由代次级实例隔离与恢复
   - ManageConfigActionHandler 受控配置动作与幂等回执查询
@@ -93,9 +96,9 @@ RouteTableManager                 (rover-gateway-core/.../runtime)
   ① 幂等重放检查（按 operationId + SHA-256 请求摘要查持久回执）
   ② 乐观锁检查（expectedRevision == currentRevision）
   ③ RouteValidator 清洗校验 + 维护 resourceUid / generation + 检查活动实例隔离
-  ④ 落盘前预构建：提前组装下一版 RouteMatcher 与完整 FilterChain（失败不脏盘）
+  ④ 落盘前预构建：提前组装下一版 RouteMatcher、RoutePluginSnapshot（预编译全部路由插件）与完整 FilterChain（失败不脏盘）
   ⑤ 事务落盘：RouteOperationStore 将新路由快照与操作回执同事务提交到数据库（默认 SQLite WAL，可切 MySQL/PG/H2）+ Fence 文件
-  ⑥ 原子发布：切换 routeMatcherRef / StaticUpstreamCluster / filters
+  ⑥ 原子发布：切换 routeMatcherRef / pluginSnapshotRef（关闭旧插件实例）/ StaticUpstreamCluster / filters
   ⑦ 排空失效长连接：StreamLifecycleCoordinator 对不再匹配的 SSE/WS 错峰优雅结束
 ```
 
@@ -243,11 +246,12 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 
 | 我想改什么 | 直接打开这些文件 |
 | :--- | :--- |
-| **加一个网关过滤器 / 治理插件** | `rover-common/.../spi/filter/Filter.java`、`GatewayFilterAssembler.java` |
+| **加一个全局网关过滤器** | `rover-common/.../spi/filter/Filter.java`、`GatewayFilterAssembler.java` |
+| **配置或扩展路由级插件（推荐）** | `rover-common/.../spi/plugin/RoutePluginFactory.java`、`RoutePluginFilter.java`、`RoutePluginCompiler.java`、[`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
 | **改路由匹配规则（前缀/域名/方法/Header）** | `RouteConfig.java`、`RouteMatcher.java`、`RouteMatchFilter.java` |
 | **改灰度分流 / 负载均衡 / 熔断 / 隔离** | `UpstreamSelector.java`、`UpstreamSelectFilter.java`、`WeightedTargetRouter.java` |
 | **改转发逻辑 / 请求头清洗 / 重试条件** | `ProxyForwardFilter.java`、`ProxyHeaderSupport.java`、`NettyUpstreamClient.java`、`HttpProxyClient.java`、`WebSocketProxyClient.java` |
-| **改网关管理口 `/_manage/**` 端点** | `GatewayManageApi.java` → `ManageRouteHandler` / `ManageRuntimeHandler` / `ManageIsolationHandler` / `ManageConfigActionHandler` |
+| **改网关管理口 `/_manage/**` 端点** | `GatewayManageApi.java` → `ManageRouteHandler` / `ManagePluginHandler` / `ManageRuntimeHandler` / `ManageIsolationHandler` / `ManageConfigActionHandler` |
 | **改网关指标聚合与时间窗口** | `MetricsRegistry.java`、`MetricsTimeRing.java`、`RouteVersionMetricsAggregator.java`、`MetricsExporter.java` |
 | **改路由热更新 / 版本回滚 / 幂等回执** | `RouteTableManager.java`、`RouteOperationStore.java`、`RouteOverlayStore.java` |
 | **改 SSE / WebSocket 排空与发现对账** | `StreamLifecycleCoordinator.java`、`LongLivedRegistry.java`、`StreamAdmission.java` |
