@@ -224,6 +224,12 @@ class WafPluginTest {
         long t4 = measureMillis(() -> assertNull(matcher.findFirst(repeatedScript)));
 
         TestRequestContext largeCtx = ctx("/api/search?q=" + repeatedOr);
+        // 同步预热 WafPlugin + WafNormalizer 完整链路，消除首次冷编译噪声
+        for (int i = 0; i < 20; i++) {
+            largeCtx.resetResponse();
+            plugin.execute(largeCtx, largeCtx.trackingChain()).join();
+            assertTrue(largeCtx.chainInvoked());
+        }
         long t5 = measureMillis(() -> {
             largeCtx.resetResponse();
             plugin.execute(largeCtx, largeCtx.trackingChain()).join();

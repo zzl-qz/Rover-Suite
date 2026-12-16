@@ -12,6 +12,7 @@ import com.rover.gateway.core.server.GatewayHttpServer;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
@@ -38,7 +39,6 @@ class ProxyPluginHooksIntegrationTest {
     void proxyHonorsRewrittenUriAndResponseHeaderOpsAcrossOutbounds(String outbound) throws Exception {
         HttpServer backend = startEchoBackend();
         int backendPort = backend.getAddress().getPort();
-        int gatewayPort = freePort();
 
         RouteConfig rewrittenRoute = new RouteConfig();
         rewrittenRoute.setId("rewritten");
@@ -55,26 +55,40 @@ class ProxyPluginHooksIntegrationTest {
         FilterSettings filterSettings = new FilterSettings();
         filterSettings.setEnabled(false);
 
-        GatewayHttpServer server = GatewayHttpServer.builder(gatewayPort)
-                .routes(List.of(rewrittenRoute, plainRoute))
-                .filterSettings(filterSettings)
-                .routeOverlayPath(tempDir.resolve("proxy-" + outbound + "-routes.overlay.json"))
-                .adminEnabled(false)
-                .options(GatewayOptions.defaults().toBuilder().proxyOutbound(outbound).build())
-                .registerPlugin("rewrite-hook", 100, cfg -> (ctx, chain) -> {
-                    ctx.setRequestHeader("X-Injected-Req", "plugin-ok");
-                    ctx.setRequestUri("/v2/backend/items?rewritten=1&src=" + outbound);
-                    ctx.addResponseHeaderOp(ResponseHeaderOp.set("X-Plugin-Set", "applied"));
-                    ctx.addResponseHeaderOp(ResponseHeaderOp.add("X-Plugin-Multi", "a"));
-                    ctx.addResponseHeaderOp(ResponseHeaderOp.add("X-Plugin-Multi", "b"));
-                    ctx.addResponseHeaderOp(ResponseHeaderOp.remove("X-Upstream-Secret"));
-                    // 尝试破坏帧定界头必须被代理层静默忽略，保障响应完整性。
-                    ctx.addResponseHeaderOp(ResponseHeaderOp.set("Content-Length", "999999"));
-                    ctx.addResponseHeaderOp(ResponseHeaderOp.set("Transfer-Encoding", "chunked"));
-                    return chain.doFilter(ctx);
-                })
-                .build();
-        server.start();
+        int gatewayPort = -1;
+        GatewayHttpServer server = null;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            gatewayPort = freePort();
+            server = GatewayHttpServer.builder(gatewayPort)
+                    .bindHost("127.0.0.1")
+                    .routes(List.of(rewrittenRoute, plainRoute))
+                    .filterSettings(filterSettings)
+                    .routeOverlayPath(tempDir.resolve("proxy-" + outbound + "-routes.overlay.json"))
+                    .adminEnabled(false)
+                    .options(GatewayOptions.defaults().toBuilder().proxyOutbound(outbound).build())
+                    .registerPlugin("rewrite-hook", 100, cfg -> (ctx, chain) -> {
+                        ctx.setRequestHeader("X-Injected-Req", "plugin-ok");
+                        ctx.setRequestUri("/v2/backend/items?rewritten=1&src=" + outbound);
+                        ctx.addResponseHeaderOp(ResponseHeaderOp.set("X-Plugin-Set", "applied"));
+                        ctx.addResponseHeaderOp(ResponseHeaderOp.add("X-Plugin-Multi", "a"));
+                        ctx.addResponseHeaderOp(ResponseHeaderOp.add("X-Plugin-Multi", "b"));
+                        ctx.addResponseHeaderOp(ResponseHeaderOp.remove("X-Upstream-Secret"));
+                        // 尝试破坏帧定界头必须被代理层静默忽略，保障响应完整性。
+                        ctx.addResponseHeaderOp(ResponseHeaderOp.set("Content-Length", "999999"));
+                        ctx.addResponseHeaderOp(ResponseHeaderOp.set("Transfer-Encoding", "chunked"));
+                        return chain.doFilter(ctx);
+                    })
+                    .build();
+            try {
+                server.start();
+                break;
+            } catch (Exception bindErr) {
+                server.shutdown();
+                if (attempt == 4) {
+                    throw bindErr;
+                }
+            }
+        }
         try {
             HttpResponse<String> rewrittenResp = sendGet(
                     "http://127.0.0.1:" + gatewayPort + "/api/rewrite/old?x=1");
@@ -134,7 +148,8 @@ class ProxyPluginHooksIntegrationTest {
     }
 
     private static int freePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
+        try (ServerSocket socket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+            socket.setReuseAddress(true);
             return socket.getLocalPort();
         }
     }
