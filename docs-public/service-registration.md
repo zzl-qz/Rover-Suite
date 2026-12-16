@@ -4,13 +4,14 @@
 
 Rover-Suite offers two provider registration paths that share one Nameserver registry:
 
-| Provider | Recommended path | Capability |
+| Provider / Consumer | Recommended path | Capability |
 | :--- | :--- | :--- |
-| Spring Boot / Java | `rover-nameserver-starter` over TCP `8888` | Registration lifecycle plus the existing Java client capabilities |
-| Node.js, Python, Go, long-running PHP, C++ | Small HTTP Registrar over HTTP `8889` | Provider register, heartbeat, and deregister only |
+| Spring Boot / Java | `rover-nameserver-starter` over TCP `8888` | Registration lifecycle plus full Java client query/subscription capabilities |
+| Python, Node.js, Go | [`clients/` zero-dependency SDKs](../clients/README.md) over HTTP `8889` | Provider register, heartbeat, deregister + consumer discovery (`GET /v1/client/instances` with `ETag`/`If-None-Match` 304 caching) |
+| Long-running PHP, C++, or minimal integration | [`examples/http-registration/`](../examples/http-registration/README.md) small HTTP Registrars over HTTP `8889` | Lightweight provider register/heartbeat/deregister state machine; can also call `GET /v1/client/instances` directly |
 
-Choose the transport for the provider language. The Gateway always discovers instances through the existing TCP
-query/subscription path; business traffic remains ordinary HTTP.
+Choose the transport for the language. The Gateway discovers instances through the TCP query/subscription path;
+business traffic supports HTTP/1.1, HTTPS, HTTP/2 (`h2`/`h2c`), gRPC, SSE, and WebSocket (`ws`/`wss`).
 
 ## 1. Nameserver prerequisites
 
@@ -119,21 +120,42 @@ instances into each other. Two caveats remain: Gateway subscriptions and the loc
 deliberate); and `group` is only a filter dimension — do not treat it as a hard tenant boundary, since the
 registration and query APIs do not authenticate tenants.
 
-## 3. HTTP+JSON registration
+## 3. HTTP+JSON registration and discovery
 
-The HTTP v1 API intentionally covers only ephemeral provider lifecycle:
+The HTTP Client API (`/v1/client/**`) provides two capabilities for non-Java services:
+
+1. **Ephemeral provider registration lifecycle**:
 
 ```text
 business listener ready
-  → register full instance data
-  → heartbeat on a fixed schedule
-  → deregister once during graceful shutdown
+  → POST /v1/client/instances/register (full instance payload)
+  → POST /v1/client/instances/heartbeat (fixed-schedule lease renewal)
+  → POST /v1/client/instances/unregister (one-shot graceful deregistration)
 ```
 
-It is not a cross-language query/subscription SDK. There is no Agent, sidecar, extra JAR, or server-side active
-probe. The Nameserver stores the lease in memory and removes an abnormally stopped instance after expiry.
+2. **Lightweight HTTP service discovery (with `ETag` 304 caching)**:
 
-### 3.1 Reference implementations
+```text
+GET /v1/client/instances?serviceName=<name>&group=<group>&healthyOnly=true
+  ← 200 OK + ETag + { code, epoch, serviceName, group, healthyOnly, revision, serverTimeMillis, instances }
+  → subsequent polls send If-None-Match: <ETag>; unchanged directory returns 304 Not Modified (empty body)
+```
+
+There is no Agent, sidecar, extra JAR, or server-side active probe. The Nameserver stores leases in memory and
+removes an abnormally stopped instance after expiry. Discovery shares the same `Authorization: Bearer <token>`
+authentication domain.
+
+### 3.1 Zero-dependency SDKs and reference implementations
+
+- **Recommended zero-dependency SDKs (register + heartbeat + deregister + `ETag` 304 discovery)**: see [`clients/README.md`](../clients/README.md)
+
+| Language | Path | Capabilities |
+| :--- | :--- | :--- |
+| Python 3 | [`clients/python/rover_nameserver.py`](../clients/python/rover_nameserver.py) | Zero pip dependencies; context manager, background heartbeat, and `discover()` ETag 304 cache |
+| Node.js 18+ | [`clients/node/rover-nameserver.mjs`](../clients/node/rover-nameserver.mjs) | Zero npm dependencies; pure ESM `fetch`, background heartbeat, and `discover()` ETag 304 cache |
+| Go 1.21+ | [`clients/go/roverclient.go`](../clients/go/roverclient.go) | Zero external dependencies; stdlib `net/http`, `Register` / `StartHeartbeat` / `Unregister` / `Discover` ETag 304 cache |
+
+- **Lightweight Registrar source references (provider-only state machine, including PHP and C++)**:
 
 | Language | Implementation | Runtime note |
 | :--- | :--- | :--- |
@@ -143,9 +165,7 @@ probe. The Nameserver stores the lease in memory and removes an abnormally stopp
 | PHP | [Long-running process guide](../examples/http-registration/php/README.md) | CLI/Swoole/RoadRunner/Octane; not request-scoped PHP-FPM |
 | C++ | [C++20/libcurl guide](../examples/http-registration/cpp/README.md) | C++20, libcurl, Threads |
 
-The examples are intentionally copyable source references rather than separately published SDK packages. Keep
-the state machine intact when adapting them to a framework. The complete overview is in
-[`examples/http-registration/README.md`](../examples/http-registration/README.md).
+The complete Registrar overview is in [`examples/http-registration/README.md`](../examples/http-registration/README.md).
 
 ### 3.2 Identity and ownership
 
@@ -193,13 +213,21 @@ curl -i -X POST http://127.0.0.1:8889/v1/client/instances/heartbeat \
   -H "Authorization: Bearer ${ROVER_NAMESERVER_TOKEN}" \
   --data '{"serviceName":"http-demo","instanceId":"local-18080","sessionId":"11f1b8a4-f588-4a68-a74d-34354013ac4d"}'
 
+# Discover healthy instances (first call returns 200 + ETag; re-polling with If-None-Match returns 304 when unchanged)
+curl -i "http://127.0.0.1:8889/v1/client/instances?serviceName=http-demo&healthyOnly=true" \
+  -H "Authorization: Bearer ${ROVER_NAMESERVER_TOKEN}"
+
+curl -i "http://127.0.0.1:8889/v1/client/instances?serviceName=http-demo&healthyOnly=true" \
+  -H "Authorization: Bearer ${ROVER_NAMESERVER_TOKEN}" \
+  -H 'If-None-Match: "<replace-with-etag-from-previous-response>"'
+
 curl -i -X POST http://127.0.0.1:8889/v1/client/instances/unregister \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer ${ROVER_NAMESERVER_TOKEN}" \
   --data '{"serviceName":"http-demo","instanceId":"local-18080","sessionId":"11f1b8a4-f588-4a68-a74d-34354013ac4d"}'
 ```
 
-Success requires HTTP `200` and JSON `code: "OK"`. The complete field constraints, response schema, and stable
+Success requires HTTP `200` and JSON `code: "OK"` (or HTTP `304 Not Modified` on conditional discovery cache hits). The complete field constraints, response schema, and stable
 machine codes are defined by the [OpenAPI v1 contract](../rover-nameserver-core/src/main/resources/openapi/rover-registration-v1.yaml).
 
 ### 3.5 Multi-worker rule
@@ -221,8 +249,10 @@ every 50–100 ms, and `close()` during shutdown.
 - HTTP clients discover the missing lease through heartbeat `INSTANCE_NOT_FOUND` and immediately re-register.
 - Nameserver never restores an old address merely because it was registered before restart.
 - Nameserver does not actively call provider health endpoints; client reports and TTL determine liveness.
-- Nameserver removes a deregistered instance immediately. The current Gateway protects a last-instance empty push,
-  so its local cache is cleared no later than the next periodic reconciliation, up to about 30 seconds by default.
+- Nameserver removes a deregistered instance immediately, bumps `revision`, and pushes an empty snapshot. Gateway
+  accepts any empty push newer than its local cache and clears that group immediately (subsequent requests return
+  `503 NO_UPSTREAM` right away); only missed pushes or stale out-of-order empty packets dropped by empty-push
+  protection wait for periodic reconciliation, up to about 30 seconds by default.
 
 This design accepts a short re-registration window to avoid restoring stale endpoints. See
 [Architecture](./architecture.md#4-soft-state-leases-and-in-memory-recovery) for the trade-off.

@@ -128,8 +128,7 @@ curl -i http://127.0.0.1:8080/api/hello
 ## 6. 停止
 
 先对 demo 按 `Ctrl+C`。正常的 Spring 关闭流程会尽力注销实例，然后再停止 Gateway 和 Nameserver。
-Nameserver 会立即删除已注销实例；当前 Gateway 对最后一个实例的空快照带保护，最迟会在下一次查询对账时清空本地缓存，
-默认上限约为 `reconcileIntervalMs`（30 秒）。
+Nameserver 会立即删除已注销实例，递进 `revision` 并向 Gateway 推送空快照；Gateway 收到比本地缓存更新的空推送后会**立即清空该组**，后续请求即刻返回 `503 NO_UPSTREAM`（仅当推送丢失或乱序旧包被空推送保护拦截时，才由周期查询对账在 `reconcileIntervalMs`，默认 30 秒内兜底清空）。
 
 ## 首次启动排障
 
@@ -144,6 +143,8 @@ Nameserver 会立即删除已注销实例；当前 Gateway 对最后一个实例
 后续可阅读：
 
 - [使用指南](./user-guide.zh-CN.md)
-- [服务注册指南](./service-registration.zh-CN.md)
+- [服务注册指南](./service-registration.zh-CN.md) 与 [零依赖多语言 SDK](../clients/README.md)
+- [路由级插件指南](./ROUTE_PLUGINS.zh-CN.md) 与 [Admin 控制台指南](./admin-guide.zh-CN.md)
+- [roverctl 命令行手册](./ROVERCTL.zh-CN.md)
 - [架构说明](./architecture.zh-CN.md)
 - [二次开发指南](./development-guide.zh-CN.md)

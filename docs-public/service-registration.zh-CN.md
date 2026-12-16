@@ -4,12 +4,13 @@
 
 Rover-Suite 为服务提供方提供两条注册路径，它们共用同一个 Nameserver 注册表：
 
-| 服务提供方 | 推荐方式 | 能力边界 |
+| 服务提供方 / 消费方 | 推荐方式 | 能力边界 |
 | :--- | :--- | :--- |
-| Spring Boot / Java | `rover-nameserver-starter` + TCP `8888` | 注册生命周期与现有 Java Client 能力 |
-| Node.js、Python、Go、长驻 PHP、C++ | 小型 HTTP Registrar + HTTP `8889` | 仅提供方注册、心跳、注销 |
+| Spring Boot / Java | `rover-nameserver-starter` + TCP `8888` | 注册生命周期与完整 Java Client 查询/订阅能力 |
+| Python、Node.js、Go | [`clients/` 零依赖多语言 SDK](../clients/README.md) + HTTP `8889` | 提供方注册、心跳、注销 + 消费方服务发现（`GET /v1/client/instances`，含 `ETag`/`If-None-Match` 304 缓存） |
+| 长驻 PHP、C++ 或精简接入 | [`examples/http-registration/`](../examples/http-registration/README.md) 小型 HTTP Registrar + HTTP `8889` | 轻量注册/心跳/注销状态机参考，可直接按需扩展调用 `GET /v1/client/instances` |
 
-服务提供方按语言选择传输层。Gateway 始终通过现有 TCP 查询/订阅链路发现实例，实际业务流量仍然是普通 HTTP。
+服务提供方按语言选择传输层。Gateway 通过现有 TCP 查询/订阅链路发现实例，实际业务流量支持 HTTP/1.1、HTTPS、HTTP/2（`h2`/`h2c`）、gRPC、SSE 与 WebSocket（`ws`/`wss`）。
 
 ## 1. Nameserver 前置配置
 
@@ -112,21 +113,40 @@ Starter 在 `ApplicationReadyEvent` 后注册，Nameserver 不可用时持续固
 为单位，某个组在网关侧还没有快照时该组请求会如实得到 `503`（而不是改投别的组，这是刻意的）；以及
 `group` 只是过滤维度，不要把它当硬租户边界（注册与查询接口本身不做租户鉴权）。
 
-## 3. HTTP+JSON 注册
+## 3. HTTP+JSON 注册与服务发现
 
-HTTP v1 只覆盖临时服务提供方的生命周期：
+HTTP Client API（`/v1/client/**`）面向非 Java 语言提供两类能力：
+
+1. **临时服务提供方注册生命周期**：
 
 ```text
 业务监听端口 ready
-  → 提交完整实例信息注册
-  → 按固定间隔心跳
-  → 优雅退出时注销一次
+  → POST /v1/client/instances/register（提交完整实例信息）
+  → POST /v1/client/instances/heartbeat（按固定间隔心跳续租）
+  → POST /v1/client/instances/unregister（优雅退出时注销一次）
 ```
 
-它不是跨语言查询/订阅 SDK，不引入 Agent、Sidecar 或额外 JAR，也没有服务端主动探测。
-Nameserver 在内存中保存租约，异常退出的实例由过期扫描摘除。
+2. **轻量 HTTP 服务发现（支持 `ETag` 304 缓存）**：
 
-### 3.1 参考实现
+```text
+GET /v1/client/instances?serviceName=<name>&group=<group>&healthyOnly=true
+  ← 200 OK + ETag + { code, epoch, serviceName, group, healthyOnly, revision, serverTimeMillis, instances }
+  → 再次轮询携带 If-None-Match: <ETag>，目录未变化时直接返回 304 Not Modified（零响应体）
+```
+
+无需引入 Agent、Sidecar 或额外 JAR，也没有服务端主动探测。Nameserver 在内存中保存租约，异常退出的实例由过期扫描摘除；发现接口共享同一协议 `Authorization: Bearer <token>` 鉴权域。
+
+### 3.1 零依赖多语言 SDK 与参考实现
+
+- **首选零依赖 SDK（含注册 + 心跳 + 注销 + `ETag` 304 服务发现）**：见 [`clients/README.md`](../clients/README.md)
+
+| 语言 | 路径 | 能力与测试 |
+| :--- | :--- | :--- |
+| Python 3 | [`clients/python/rover_nameserver.py`](../clients/python/rover_nameserver.py) | 零 pip 依赖，支持上下文管理器、自动心跳与 `discover()` ETag 304 缓存 |
+| Node.js 18+ | [`clients/node/rover-nameserver.mjs`](../clients/node/rover-nameserver.mjs) | 零 npm 依赖，纯 ESM `fetch`，支持自动心跳与 `discover()` ETag 304 缓存 |
+| Go 1.21+ | [`clients/go/roverclient.go`](../clients/go/roverclient.go) | 零外部依赖，纯 `net/http`，支持 `Register` / `StartHeartbeat` / `Unregister` / `Discover` ETag 304 缓存 |
+
+- **轻量 Registrar 源码参考（纯提供方注册状态机，覆盖 PHP / C++ 等更多语言）**：
 
 | 语言 | 实现 | 运行边界 |
 | :--- | :--- | :--- |
@@ -136,8 +156,7 @@ Nameserver 在内存中保存租约，异常退出的实例由过期扫描摘除
 | PHP | [长驻进程指南](../examples/http-registration/php/README.md) | CLI/Swoole/RoadRunner/Octane，不支持请求级 PHP-FPM |
 | C++ | [C++20/libcurl 指南](../examples/http-registration/cpp/README.md) | C++20、libcurl、Threads |
 
-这些示例是可直接复制的源码参考，而不是需要分别发布的完整 SDK 包。接入框架时要保留状态机语义。
-全部示例入口见 [`examples/http-registration/README.md`](../examples/http-registration/README.md)。
+全部 Registrar 参考示例见 [`examples/http-registration/README.md`](../examples/http-registration/README.md)。
 
 ### 3.2 实例身份与所有权
 
@@ -181,13 +200,21 @@ curl -i -X POST http://127.0.0.1:8889/v1/client/instances/heartbeat \
   -H "Authorization: Bearer ${ROVER_NAMESERVER_TOKEN}" \
   --data '{"serviceName":"http-demo","instanceId":"local-18080","sessionId":"11f1b8a4-f588-4a68-a74d-34354013ac4d"}'
 
+# 发现健康实例（首次返回 200 及 ETag；带上该 ETag 复查未变更时返回 304 Not Modified）
+curl -i "http://127.0.0.1:8889/v1/client/instances?serviceName=http-demo&healthyOnly=true" \
+  -H "Authorization: Bearer ${ROVER_NAMESERVER_TOKEN}"
+
+curl -i "http://127.0.0.1:8889/v1/client/instances?serviceName=http-demo&healthyOnly=true" \
+  -H "Authorization: Bearer ${ROVER_NAMESERVER_TOKEN}" \
+  -H 'If-None-Match: "<替换为上一步返回的 ETag>"'
+
 curl -i -X POST http://127.0.0.1:8889/v1/client/instances/unregister \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer ${ROVER_NAMESERVER_TOKEN}" \
   --data '{"serviceName":"http-demo","instanceId":"local-18080","sessionId":"11f1b8a4-f588-4a68-a74d-34354013ac4d"}'
 ```
 
-成功需要 HTTP `200` 且 JSON `code: "OK"`。完整字段约束、响应结构与稳定机器码以
+成功需要 HTTP `200` 且 JSON `code: "OK"`（条件发现未变更时为 HTTP `304 Not Modified`）。完整字段约束、响应结构与稳定机器码以
 [OpenAPI v1 契约](../rover-nameserver-core/src/main/resources/openapi/rover-registration-v1.yaml)为准。
 
 ### 3.5 多 worker 规则
@@ -205,7 +232,7 @@ curl -i -X POST http://127.0.0.1:8889/v1/client/instances/unregister \
 - HTTP 客户端通过心跳 `INSTANCE_NOT_FOUND` 发现租约丢失，然后立即重新注册。
 - Nameserver 不会因为某个地址以前注册过就恢复它。
 - Nameserver 不会主动调用服务提供方的健康接口；客户端上报与 TTL 决定存活。
-- Nameserver 收到注销后会立即移除实例；当前 Gateway 对最后实例的空推送带保护，本地缓存最迟在下一次周期对账时清空，默认最多约 30 秒。
+- Nameserver 收到注销后会立即移除实例、递进 `revision` 并推送空快照；Gateway 收到比本地缓存更新的空推送后立即清空该组（请求即刻转为 `503 NO_UPSTREAM`）。只有乱序旧包被空推送保护丢弃或推送丢失时，才由周期查询对账在默认最多约 30 秒内兜底清空。
 
 这种设计接受短暂的重注册窗口，避免恢复陈旧地址。权衡说明见[架构文档](./architecture.zh-CN.md#4-软状态租约与纯内存恢复)。
 

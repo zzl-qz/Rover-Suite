@@ -133,9 +133,10 @@ You can also inspect the process logs for:
 
 Stop the demo with `Ctrl+C`. A normal Spring shutdown performs a best-effort deregistration. Then stop the
 Gateway and Nameserver.
-Nameserver removes the deregistered instance immediately. The current Gateway protects a last-instance empty push,
-so its local cache is cleared no later than the next query reconciliation — up to `reconcileIntervalMs` (30 seconds)
-with the default configuration.
+Nameserver removes the deregistered instance immediately, bumps `revision`, and pushes an empty snapshot; Gateway
+accepts any empty push newer than its local cache and **clears that group immediately** so subsequent requests return
+`503 NO_UPSTREAM` right away (only missed pushes or stale out-of-order empty packets dropped by empty-push protection
+wait for periodic reconciliation, up to `reconcileIntervalMs` — 30 seconds by default).
 
 ## First-run troubleshooting
 
@@ -150,6 +151,8 @@ with the default configuration.
 Next steps:
 
 - [User Guide](./user-guide.md)
-- [Service Registration](./service-registration.md)
+- [Service Registration](./service-registration.md) & [Zero-Dependency Polyglot SDKs](../clients/README.md)
+- [Route Plugins Guide](./ROUTE_PLUGINS.zh-CN.md) & [Admin Guide](./admin-guide.md)
+- [roverctl CLI Guide](./ROVERCTL.zh-CN.md)
 - [Architecture](./architecture.md)
 - [Development Guide](./development-guide.md)

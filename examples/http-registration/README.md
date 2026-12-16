@@ -1,5 +1,7 @@
 # Rover HTTP Registrar 参考实现
 
+> **提示**：如果你使用 **Python / Node.js / Go** 且同时需要服务发现（`GET /v1/client/instances` + `ETag`/`If-None-Match` 304 缓存），推荐直接使用仓库内置的零依赖多语言 SDK：[`clients/README.md`](../../clients/README.md)。本目录保留纯服务提供方注册（`register → heartbeat → unregister`）及 PHP / C++ 参考实现。
+
 Nameserver 开关、Java Starter 对比、鉴权、恢复与多 worker 总体说明见公开
 [服务注册指南](../../docs-public/service-registration.zh-CN.md)；设计权衡见
 [架构说明](../../docs-public/architecture.zh-CN.md)。
