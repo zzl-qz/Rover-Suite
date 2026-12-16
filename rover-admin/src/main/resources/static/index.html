@@ -488,7 +488,7 @@
                     <table v-if="routes.length" class="table">
                         <thead><tr>
                             <th>ID</th><th>前缀</th><th>转发到（服务 → 分组 · 权重 · 占比）</th>
-                            <th>stripPrefix</th><th class="w-actions"></th>
+                            <th>stripPrefix</th><th>插件编排</th><th class="w-actions"></th>
                         </tr></thead>
                         <tbody>
                         <tr v-for="r in routes" :key="r.businessPrefix + r.id">
@@ -516,12 +516,23 @@
                                 </div>
                             </td>
                             <td>{{ r.stripPrefix || '-' }}</td>
+                            <td class="route-plugins-cell">
+                                <div class="chips" v-if="r.pluginConfigId || routeActivePlugins(r).length || routeDisabledPlugins(r).length">
+                                    <span v-if="r.pluginConfigId" class="badge ok" :title="'绑定插件模板：' + r.pluginConfigId">模板 {{ r.pluginConfigId }}</span>
+                                    <span v-for="p in routeActivePlugins(r)" :key="p.name" class="chip"
+                                          :title="p.name + '（执行优先级 ' + p.priority + '）'">{{ p.name }} · {{ p.priority }}</span>
+                                    <span v-for="name in routeDisabledPlugins(r)" :key="'dis-' + name" class="badge warn"
+                                          title="已通过 _disabled: true 暂停生效">{{ name }} · 已停用</span>
+                                </div>
+                                <span v-else class="muted">-</span>
+                            </td>
                             <td class="row-actions">
                                 <button class="btn mini ghost" @click="openMetrics(r.id)" :disabled="!r.id"
                                         :title="r.id ? '查看版本与实例的窗口指标' : '路由未设置 ID，无法独立统计'">诊断</button>
                                 <button v-if="routeSupportsInstanceIsolation(r)" class="btn mini"
                                         @click="openInstanceIsolation(r)" :disabled="!canManageInstanceIsolation || instanceIsolationLoading"
                                         title="按当前 Nameserver 实例快照隔离一个实例">隔离实例</button>
+                                <button class="btn mini" @click="openRoutePluginDrawer(r)">编排插件</button>
                                 <button class="btn mini" @click="openRouteDrawer(r)">编辑</button>
                                 <button class="btn mini danger" @click="deleteRoute(r.businessPrefix)">删除</button>
                                 <template v-for="row in routeInstanceIsolations(r)" :key="row.instanceId + ':' + row.host + ':' + row.port">
@@ -537,6 +548,110 @@
                         </tr>
                         </tbody>
                     </table>
+                </div>
+            </section>
+
+            <!-- ================= 插件中心 ================= -->
+            <section v-if="page === 'plugins'" class="page">
+                <div class="card">
+                    <div class="card-head">
+                        <h2>已注册插件目录</h2>
+                        <span class="card-hint">共 {{ pluginCatalog.length }} 个插件；数值越小的优先级越早执行</span>
+                        <button class="btn ghost mini ml-auto" @click="loadPluginsPage" :disabled="pluginsLoading">
+                            {{ pluginsLoading ? '刷新中...' : '刷新目录' }}
+                        </button>
+                    </div>
+                    <div v-if="pluginsError" class="banner warn" role="status">
+                        读取插件目录失败：{{ pluginsError }}
+                        <button class="btn mini ml-auto" @click="fetchPlugins(true)">重试</button>
+                    </div>
+                    <div class="filter-bar">
+                        <input v-model="pluginSearch" class="filter-input" placeholder="按插件名或说明筛选">
+                        <div class="chips">
+                            <button type="button" v-for="src in ['ALL', 'BUILTIN', 'SPI', 'CUSTOM']" :key="src"
+                                    class="chip-btn" :class="{ on: pluginSourceFilter === src }"
+                                    @click="pluginSourceFilter = src">
+                                {{ src === 'ALL' ? '全部来源' : src }}
+                            </button>
+                        </div>
+                    </div>
+                    <div v-if="!filteredPluginCatalog.length && !pluginsError" class="empty slim">
+                        {{ pluginCatalog.length ? '没有匹配筛选条件的插件。' : '尚未从 Gateway 读取到已注册插件。' }}
+                    </div>
+                    <table v-else class="table">
+                        <thead><tr>
+                            <th>插件名</th><th>默认优先级</th><th>来源</th><th>说明</th><th>已挂载路由</th>
+                        </tr></thead>
+                        <tbody>
+                        <tr v-for="p in filteredPluginCatalog" :key="p.name">
+                            <td><code>{{ p.name }}</code></td>
+                            <td>{{ p.defaultPriority }}</td>
+                            <td><span class="badge" :class="pluginSourceBadgeClass(p.source)">{{ p.source || 'CUSTOM' }}</span></td>
+                            <td>{{ p.description || '-' }}</td>
+                            <td>
+                                <div v-if="p.mountedCount" class="chips">
+                                    <span class="badge comp">{{ p.mountedCount }} 条</span>
+                                    <button type="button" v-for="mr in p.mountedRoutes"
+                                            :key="mr.routeId + ':' + mr.businessPrefix"
+                                            class="chip-btn"
+                                            :title="'前往路由管理查看 ' + mr.label + '（优先级 ' + mr.priority + '）'"
+                                            @click="jumpToRoutesFromPlugins">
+                                        {{ mr.label }} · p={{ mr.priority }}
+                                    </button>
+                                </div>
+                                <span v-else class="muted">0 条</span>
+                            </td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="card">
+                    <div class="card-head">
+                        <h2>可复用插件模板（pluginConfigs）</h2>
+                        <span class="card-hint">共 {{ pluginConfigRows.length }} 套模板；多条路由可共享同一套插件编排，修改后立即热生效</span>
+                        <button class="btn primary ml-auto" @click="openPluginTemplateDrawer(null)">新增模板</button>
+                    </div>
+                    <div v-if="pluginConfigsError" class="banner warn" role="status">
+                        读取插件模板失败：{{ pluginConfigsError }}
+                        <button class="btn mini ml-auto" @click="fetchPluginConfigs(true)">重试</button>
+                    </div>
+                    <div v-if="!pluginConfigRows.length && !pluginConfigsError" class="empty">
+                        还没有可复用插件模板，点右上角「新增模板」创建一套公共策略（如 CORS + 限流 + 鉴权）。
+                    </div>
+                    <div v-else class="plugin-tpl-grid">
+                        <div v-for="tpl in pluginConfigRows" :key="tpl.id" class="plugin-tpl-card">
+                            <div class="plugin-tpl-head">
+                                <code>{{ tpl.id }}</code>
+                                <span class="badge comp">{{ tpl.boundCount }} 条路由引用</span>
+                                <div class="plugin-tpl-actions ml-auto">
+                                    <button class="btn mini" @click="openPluginTemplateDrawer(tpl.id)">编辑</button>
+                                    <button class="btn mini danger" @click="deletePluginTemplate(tpl.id)">删除</button>
+                                </div>
+                            </div>
+                            <div class="plugin-tpl-section">
+                                <span class="muted">包含插件</span>
+                                <div class="chips" v-if="tpl.pluginEntries.length">
+                                    <span v-for="pe in tpl.pluginEntries" :key="pe.name"
+                                          :class="pe.disabled ? 'badge warn' : 'chip'">
+                                        {{ pe.name }}<template v-if="pe.priority !== null"> · {{ pe.priority }}</template>
+                                        <template v-if="pe.disabled">（停用）</template>
+                                    </span>
+                                </div>
+                                <span v-else class="muted">空模板</span>
+                            </div>
+                            <div class="plugin-tpl-section" v-if="tpl.boundRoutes.length">
+                                <span class="muted">绑定路由</span>
+                                <div class="chips">
+                                    <button type="button" v-for="br in tpl.boundRoutes"
+                                            :key="br.routeId + ':' + br.businessPrefix"
+                                            class="chip-btn" @click="jumpToRoutesFromPlugins">
+                                        {{ br.routeId || br.businessPrefix }}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </section>
 
@@ -1746,6 +1861,238 @@
         </div>
     </aside>
 
+    <!-- ================= 路由插件编排抽屉 ================= -->
+    <div v-if="routePluginDrawerOpen" class="drawer-mask" @click="closeRoutePluginDrawer"></div>
+    <aside v-if="routePluginDrawerOpen" class="drawer drawer-wide">
+        <div class="drawer-head">
+            <div>
+                <h2>编排路由插件</h2>
+                <div class="card-hint" v-if="routePluginTarget">
+                    路由 <code>{{ routePluginTarget.id || routePluginTarget.businessPrefix }}</code>
+                    · 前缀 <code>{{ routePluginTarget.businessPrefix }}</code>
+                    · revision={{ routesRevision }}
+                </div>
+            </div>
+            <button class="btn ghost" @click="closeRoutePluginDrawer">关闭</button>
+        </div>
+
+        <div v-if="routePluginError" class="banner danger" role="alert">
+            <strong>提交失败</strong>
+            <span>{{ routePluginError }}</span>
+        </div>
+
+        <div class="form-grid stacked">
+            <div class="field">
+                <label>复用插件组合模板（pluginConfigId）</label>
+                <select v-model="routePluginConfigId" class="nice-select" :disabled="routePluginSaving">
+                    <option value="">不使用模板（仅执行路由内联插件）</option>
+                    <option v-for="tplId in routePluginTemplateOptions" :key="tplId" :value="tplId">
+                        {{ tplId }}
+                    </option>
+                </select>
+                <div v-if="routePluginTemplatePreview.length" class="plugin-tpl-preview">
+                    <span class="muted">模板继承插件：</span>
+                    <span v-for="tp in routePluginTemplatePreview" :key="tp.name"
+                          :class="tp.overridden ? 'badge comp' : (tp.disabled ? 'badge warn' : 'chip')">
+                        {{ tp.name }}<template v-if="tp.overridden">（路由已覆盖）</template><template v-else-if="tp.disabled">（模板停用）</template>
+                    </span>
+                </div>
+            </div>
+
+            <div class="field">
+                <label>一键添加内置插件预设</label>
+                <div class="chips">
+                    <button type="button" v-for="name in pluginPresetNames" :key="name"
+                            class="chip-btn"
+                            :disabled="routePluginSaving"
+                            :title="pluginPresetLabel(name)"
+                            @click="addPluginToRoute(name)">
+                        + {{ name }}
+                    </button>
+                </div>
+            </div>
+
+            <div class="field">
+                <label>从已注册目录或自定义插件名添加</label>
+                <div class="plugin-add-bar">
+                    <select v-model="routePluginAddSelect" class="nice-select" :disabled="routePluginSaving">
+                        <option value="">选择目录中的插件...</option>
+                        <option v-for="opt in pluginCatalogOptions" :key="opt.name" :value="opt.name">
+                            {{ opt.name }} (p={{ opt.defaultPriority }}) · {{ opt.description }}
+                        </option>
+                    </select>
+                    <button type="button" class="btn mini" @click="addSelectedPluginToRoute"
+                            :disabled="routePluginSaving || !routePluginAddSelect">添加</button>
+                </div>
+                <div class="plugin-add-bar">
+                    <input v-model="routePluginCustomName" placeholder="输入 SPI / 自定义插件名，如 custom-audit"
+                           :disabled="routePluginSaving" @keydown.enter.prevent="addCustomPluginToRoute">
+                    <button type="button" class="btn mini" @click="addCustomPluginToRoute"
+                            :disabled="routePluginSaving || !routePluginCustomName.trim()">添加自定义</button>
+                </div>
+            </div>
+
+            <div class="field">
+                <label>路由内联插件配置（按优先级升序执行；同名插件覆盖模板配置）</label>
+                <div v-if="!routePluginEntries.length" class="empty slim">
+                    当前路由未配置内联插件。可点击上方预设快速添加，或仅绑定插件模板。
+                </div>
+                <div v-else class="plugin-editor-list">
+                    <div v-for="(entry, idx) in routePluginEntries" :key="entry.key"
+                         class="plugin-editor-card" :class="{ disabled: entry.disabled, invalid: Boolean(entry.jsonError) }">
+                        <div class="plugin-editor-head">
+                            <code>{{ entry.name }}</code>
+                            <span class="badge comp">p={{ pluginEffectivePriority(entry) }}</span>
+                            <label class="switch plugin-disable-switch" title="开启后写入 _disabled: true，立即停止该插件（一键止血）">
+                                <input type="checkbox" v-model="entry.disabled" :disabled="routePluginSaving">
+                                <span class="slider"></span>
+                                <em>{{ entry.disabled ? '已止血 (_disabled)' : '生效中' }}</em>
+                            </label>
+                            <div class="plugin-editor-ops ml-auto">
+                                <button type="button" class="btn mini ghost" @click="formatRoutePluginJson(entry)"
+                                        :disabled="routePluginSaving">格式化</button>
+                                <button type="button" class="btn mini ghost" @click="resetRoutePluginPreset(entry)"
+                                        :disabled="routePluginSaving">预设</button>
+                                <button type="button" class="btn mini danger" @click="removePluginFromRoute(idx)"
+                                        :disabled="routePluginSaving">移除</button>
+                            </div>
+                        </div>
+                        <div class="plugin-priority-row">
+                            <span>自定义优先级 _priority</span>
+                            <input v-model="entry.priority" type="number" step="1" class="plugin-priority-input"
+                                   :placeholder="entry.defaultPriority !== null ? ('默认 ' + entry.defaultPriority) : '默认'"
+                                   :disabled="routePluginSaving">
+                            <span class="card-hint">留空使用插件默认优先级</span>
+                        </div>
+                        <textarea v-model="entry.configText" class="plugin-json-editor" rows="6" spellcheck="false"
+                                  :disabled="routePluginSaving" @input="validateRoutePluginEntry(entry)"></textarea>
+                        <div v-if="entry.jsonError" class="plugin-json-error">{{ entry.jsonError }}</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="form-actions">
+            <button class="btn primary" @click="saveRoutePlugins" :disabled="routePluginSaving">
+                {{ routePluginSaving ? '保存并热更新中...' : '保存并热生效' }}
+            </button>
+            <button class="btn ghost" @click="closeRoutePluginDrawer" :disabled="routePluginSaving">取消</button>
+        </div>
+
+        <div class="plugin-rollback-box">
+            <div class="field">
+                <label>紧急回滚（Rollback）</label>
+                <div class="target-row">
+                    <input v-model="rollbackRevision" type="number" min="1" step="1"
+                           :placeholder="'当前 revision=' + routesRevision + '，输入历史版本号'">
+                    <button class="btn mini danger" @click="rollbackFromPluginDrawer"
+                            :disabled="savingRoute || routePluginSaving">回滚路由表</button>
+                </div>
+                <p class="field-hint">若插件编排引起异常，可直接将路由表原子回滚至最近 5 次已应用快照中的任意版本。</p>
+            </div>
+        </div>
+    </aside>
+
+    <!-- ================= 插件组合模板抽屉 ================= -->
+    <div v-if="pluginTemplateDrawerOpen" class="drawer-mask" @click="closePluginTemplateDrawer"></div>
+    <aside v-if="pluginTemplateDrawerOpen" class="drawer drawer-wide">
+        <div class="drawer-head">
+            <h2>{{ pluginTemplateIsNew ? '新增插件组合模板' : ('编辑插件模板 · ' + pluginTemplateId) }}</h2>
+            <button class="btn ghost" @click="closePluginTemplateDrawer">关闭</button>
+        </div>
+
+        <div v-if="pluginTemplateError" class="banner danger" role="alert">
+            <strong>热更新失败</strong>
+            <span>{{ pluginTemplateError }}</span>
+        </div>
+
+        <div class="form-grid stacked">
+            <div class="field">
+                <label>模板 ID（pluginConfigId）*</label>
+                <input v-model="pluginTemplateId" placeholder="例如 public-api、internal-auth"
+                       :disabled="!pluginTemplateIsNew || pluginTemplateSaving">
+            </div>
+
+            <div class="field">
+                <label>一键添加内置插件预设</label>
+                <div class="chips">
+                    <button type="button" v-for="name in pluginPresetNames" :key="'tpl-' + name"
+                            class="chip-btn" :disabled="pluginTemplateSaving"
+                            :title="pluginPresetLabel(name)"
+                            @click="addPluginToTemplate(name)">
+                        + {{ name }}
+                    </button>
+                </div>
+            </div>
+
+            <div class="field">
+                <label>从已注册目录或自定义插件名添加</label>
+                <div class="plugin-add-bar">
+                    <select v-model="pluginTemplateAddSelect" class="nice-select" :disabled="pluginTemplateSaving">
+                        <option value="">选择目录中的插件...</option>
+                        <option v-for="opt in pluginCatalogOptions" :key="'tpl-opt-' + opt.name" :value="opt.name">
+                            {{ opt.name }} (p={{ opt.defaultPriority }}) · {{ opt.description }}
+                        </option>
+                    </select>
+                    <button type="button" class="btn mini" @click="addSelectedPluginToTemplate"
+                            :disabled="pluginTemplateSaving || !pluginTemplateAddSelect">添加</button>
+                </div>
+                <div class="plugin-add-bar">
+                    <input v-model="pluginTemplateCustomName" placeholder="输入 SPI / 自定义插件名"
+                           :disabled="pluginTemplateSaving" @keydown.enter.prevent="addCustomPluginToTemplate">
+                    <button type="button" class="btn mini" @click="addCustomPluginToTemplate"
+                            :disabled="pluginTemplateSaving || !pluginTemplateCustomName.trim()">添加自定义</button>
+                </div>
+            </div>
+
+            <div class="field">
+                <label>模板内插件配置</label>
+                <div v-if="!pluginTemplateEntries.length" class="empty slim">
+                    当前模板未包含任何插件，点击上方预设添加插件。
+                </div>
+                <div v-else class="plugin-editor-list">
+                    <div v-for="(entry, idx) in pluginTemplateEntries" :key="entry.key"
+                         class="plugin-editor-card" :class="{ disabled: entry.disabled, invalid: Boolean(entry.jsonError) }">
+                        <div class="plugin-editor-head">
+                            <code>{{ entry.name }}</code>
+                            <span class="badge comp">p={{ pluginEffectivePriority(entry) }}</span>
+                            <label class="switch plugin-disable-switch">
+                                <input type="checkbox" v-model="entry.disabled" :disabled="pluginTemplateSaving">
+                                <span class="slider"></span>
+                                <em>{{ entry.disabled ? '模板内停用' : '生效中' }}</em>
+                            </label>
+                            <div class="plugin-editor-ops ml-auto">
+                                <button type="button" class="btn mini ghost" @click="formatTemplatePluginJson(entry)"
+                                        :disabled="pluginTemplateSaving">格式化</button>
+                                <button type="button" class="btn mini ghost" @click="resetTemplatePluginPreset(entry)"
+                                        :disabled="pluginTemplateSaving">预设</button>
+                                <button type="button" class="btn mini danger" @click="removePluginFromTemplate(idx)"
+                                        :disabled="pluginTemplateSaving">移除</button>
+                            </div>
+                        </div>
+                        <div class="plugin-priority-row">
+                            <span>自定义优先级 _priority</span>
+                            <input v-model="entry.priority" type="number" step="1" class="plugin-priority-input"
+                                   :placeholder="entry.defaultPriority !== null ? ('默认 ' + entry.defaultPriority) : '默认'"
+                                   :disabled="pluginTemplateSaving">
+                            <span class="card-hint">留空使用插件默认优先级</span>
+                        </div>
+                        <textarea v-model="entry.configText" class="plugin-json-editor" rows="6" spellcheck="false"
+                                  :disabled="pluginTemplateSaving" @input="validateTemplatePluginEntry(entry)"></textarea>
+                        <div v-if="entry.jsonError" class="plugin-json-error">{{ entry.jsonError }}</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="form-actions">
+            <button class="btn primary" @click="savePluginTemplate" :disabled="pluginTemplateSaving">
+                {{ pluginTemplateSaving ? '热生效中...' : '热生效' }}
+            </button>
+            <button class="btn ghost" @click="closePluginTemplateDrawer" :disabled="pluginTemplateSaving">取消</button>
+        </div>
+    </aside>
+
     <div class="toast-wrap">
         <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type">{{ t.message }}</div>
     </div>
@@ -1759,6 +2106,7 @@
 <script src="/js/pages/metrics.js"></script>
 <script src="/js/pages/workbench.js"></script>
 <script src="/js/pages/traces.js"></script>
+<script src="/js/pages/plugins.js"></script>
 <script src="/js/pages/routes.js"></script>
 <script src="/js/pages/instances.js"></script>
 <script src="/js/pages/events.js"></script>

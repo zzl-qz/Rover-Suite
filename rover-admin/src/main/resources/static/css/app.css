@@ -1530,3 +1530,130 @@ code {
     .model-grid .card:first-child { grid-row: auto; }
 }
 
+/* ============ 插件中心与路由插件编排 ============ */
+.route-plugins-cell { max-width: 280px; }
+.drawer.drawer-wide { width: 680px; }
+
+.plugin-tpl-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+.plugin-tpl-card {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--card);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.plugin-tpl-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.plugin-tpl-actions { display: flex; gap: 6px; }
+.plugin-tpl-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+}
+
+.plugin-tpl-preview {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    font-size: 12px;
+}
+
+.plugin-add-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+.plugin-add-bar:last-child { margin-bottom: 0; }
+.plugin-add-bar select,
+.plugin-add-bar input { flex: 1; min-width: 0; }
+
+.plugin-editor-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.plugin-editor-card {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--bg);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.plugin-editor-card.disabled {
+    background: var(--warn-soft);
+    border-color: #dfbe84;
+}
+.plugin-editor-card.invalid {
+    border-color: var(--danger);
+}
+.plugin-editor-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.plugin-editor-ops { display: flex; gap: 6px; }
+.plugin-disable-switch em { font-size: 11.5px; }
+.plugin-priority-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+}
+.plugin-priority-row .plugin-priority-input {
+    width: 110px;
+    flex: 0 0 110px;
+    padding: 4px 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+}
+.plugin-json-editor {
+    width: 100%;
+    min-height: 110px;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--card);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+    resize: vertical;
+}
+.plugin-json-editor:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: var(--accent);
+}
+.plugin-json-error {
+    color: var(--danger);
+    font-size: 12px;
+    font-weight: 700;
+}
+.plugin-rollback-box {
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+}
+
+@media (max-width: 1100px) {
+    .plugin-tpl-grid { grid-template-columns: 1fr; }
+}
+

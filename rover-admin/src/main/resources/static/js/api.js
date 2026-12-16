@@ -82,5 +82,36 @@
         }
     }
 
-    window.RoverAdminApi = { api: api, logout: logout };
+    function getPlugins() {
+        return api('/api/plugins');
+    }
+
+    function updateRoutePlugins(payload) {
+        return api('/api/routes/plugins', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+    }
+
+    function getPluginConfigs() {
+        return api('/api/plugin-configs');
+    }
+
+    function updatePluginConfigs(payload) {
+        return api('/api/plugin-configs', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+    }
+
+    window.RoverAdminApi = {
+        api: api,
+        logout: logout,
+        getPlugins: getPlugins,
+        updateRoutePlugins: updateRoutePlugins,
+        getPluginConfigs: getPluginConfigs,
+        updatePluginConfigs: updatePluginConfigs,
+    };
 })();

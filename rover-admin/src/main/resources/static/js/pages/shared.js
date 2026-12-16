@@ -11,6 +11,7 @@ window.RoverAdminPages.shared = {
                 { id: 'workbench', label: 'Agent 工作台', icon: ICONS.workbench },
                 { id: 'traces', label: '请求追踪', icon: ICONS.traces },
                 { id: 'routes', label: '路由管理', icon: ICONS.routes },
+                { id: 'plugins', label: '插件中心', icon: ICONS.plugins },
                 { id: 'instances', label: '实例管理', icon: ICONS.instances },
                 { id: 'events', label: '最近事件', icon: ICONS.events },
                 { id: 'configs', label: '配置管理', icon: ICONS.configs },
@@ -44,6 +45,7 @@ window.RoverAdminPages.shared = {
                 workbench: '多轮追问的调查工作台。会话、原话和调查过程会保留',
                 traces: '点一行在表内展开阶段耗时',
                 routes: '路由规则热更新与落盘',
+                plugins: '已注册插件目录与可复用插件组合模板热更新',
                 instances: 'Nameserver 注册实例',
                 events: '可按类型/服务筛选，分页看；最多缓存 200 条',
                 configs: '按组件改运行时配置，脏了才保存',
@@ -135,6 +137,7 @@ window.RoverAdminPages.shared = {
                 if (this.page === 'traces') await this.fetchTraces();
                 if (this.page === 'workbench') await this.wbRefresh();
                 if (this.page === 'routes') await this.loadRoutesPage();
+                if (this.page === 'plugins') await this.loadPluginsPage();
                 if (this.page === 'metrics') await Promise.all([this.fetchRoutes(), this.refreshMetrics()]);
                 if (this.page === 'instances') await this.fetchInstances();
                 if (this.page === 'events') await this.fetchEvents();
