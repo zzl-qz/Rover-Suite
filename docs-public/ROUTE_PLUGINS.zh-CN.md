@@ -139,14 +139,16 @@ curl -sS -X PUT http://127.0.0.1:80/_manage/routes/plugins \
 curl -sS http://127.0.0.1:80/_manage/plugin-configs \
   -H "X-Rover-Admin-Token: $ROVER_ADMIN_TOKEN"
 
-# 原子热更新模板（会自动用新模板重新预编译所有路由，任一路由校验失败则整批拒绝、零影响在线流量）
+# 原子热更新模板（支持 `{"pluginConfigs": {...}}` 包装格式或直接传模板映射；会自动用新模板重新预编译所有路由，任一路由校验失败则整批拒绝、零影响在线流量）
 curl -sS -X PUT http://127.0.0.1:80/_manage/plugin-configs \
   -H "Content-Type: application/json" \
   -H "X-Rover-Admin-Token: $ROVER_ADMIN_TOKEN" \
   -d '{
-    "public-api-base": {
-      "cors": { "allowOrigins": ["https://app.example.com"], "allowCredentials": true },
-      "rate-limit": { "algorithm": "token_bucket", "key": "ip", "permitsPerSecond": 300, "burst": 600 }
+    "pluginConfigs": {
+      "public-api-base": {
+        "cors": { "allowOrigins": ["https://app.example.com"], "allowCredentials": true },
+        "rate-limit": { "algorithm": "token_bucket", "key": "ip", "permitsPerSecond": 300, "burst": 600 }
+      }
     }
   }'
 ```
@@ -253,7 +255,7 @@ com.example.rover.plugin.TenantGuardPluginFactory
 | **`ip-restriction`** | `100` | `whitelist`, `blacklist`（至少配置其一）, `status`(403), `message` | 黑名单优先拒绝，再校验白名单；支持 IPv4、IPv6 及 IPv4-mapped IPv6（`::ffff:x.x.x.x`） | 编译期将 IPv4 CIDR 预编译为 `int` 掩码、IPv6 为 `byte[16]` + 前缀长度，热路径纯位运算 |
 | **`cors`** | `150` | `allowOrigins`(`["*"]`), `allowMethods`, `allowHeaders`(`"*"`), `exposeHeaders`, `allowCredentials`(false), `maxAgeSeconds`(3600) | 无 `Origin` 头直接放行；`OPTIONS` 预检短路返回 `204`；普通请求注册响应头操作 | 编译期预构建 `ResponseHeaderOp`；`allowCredentials=true` 配合 `*` 时安全回显请求 `Origin` 并补 `Vary: Origin` |
 | **`key-auth`** | `200` | `header`(`X-API-Key`), `query`, `keys`（`List` 或 `key -> consumerId` Map）, `hideCredentials`(true), `consumerHeader`(`X-Consumer-Id`), `status`(401), `message` | 从请求头或可选 query 参数提取 API Key 鉴权；通过后写入 `rover.plugin.consumer` 属性及可选透传头 | 编译期预编码 `byte[][]`；使用常量时间 `MessageDigest.isEqual` 防止时序侧信道攻击 |
-| **`jwt-auth`** | `210` | `secret`(必填), `algorithm`(`HS256`/`HS384`/`HS512`), `header`(`Authorization`), `prefix`(`"Bearer "`), `issuer`, `audience`, `clockSkewSeconds`(30), `requireExp`(true), `subjectHeader`, `hideCredentials`(false) | 校验 JWT 结构、算法、HMAC 签名、`exp`/`nbf`/`iss`/`aud`；通过后写入 `rover.plugin.jwt.claims` 与 `rover.plugin.jwt.subject` | 零三方依赖（纯 JDK `Mac` + 预编译 `SecretKeySpec`）；强制锁死配置算法、拒绝 `alg: none`、常量时间验签 |
+| **`jwt-auth`** | `210` | `secret`(必填), `algorithm`(`HS256`/`HS384`/`HS512`), `header`(`Authorization`), `prefix`(`"Bearer "`), `issuer`, `audience`, `clockSkewSeconds`(30), `requireExp`(true), `subjectHeader`, `hideCredentials`(false), `status`(401), `message` | 校验 JWT 结构、算法、HMAC 签名、`exp`/`nbf`/`iss`/`aud`；通过后写入 `rover.plugin.jwt.claims` 与 `rover.plugin.jwt.subject` | 零三方依赖（纯 JDK `Mac` + 预编译 `SecretKeySpec`）；强制锁死配置算法、拒绝 `alg: none`、常量时间验签 |
 | **`rate-limit`** | `300` | `algorithm`(`token_bucket`/`sliding_window`), `key`(`route`/`ip`/`path`/`header:<Name>`), `permitsPerSecond`(100), `burst`(200), `limit`(100), `windowSeconds`(1), `status`(429), `message` | 按路由/客户端 IP/路径/请求头执行本地限流，超限短路返回 `429`；命中本插件的路由自动跳过全局 `RateLimitFilter` | 复用核心令牌桶与滑动窗口限流器；编译期解析维度策略，热路径无字符串拆分 |
 | **`header-rewrite`** | `400` | `set`, `add`, `remove`, `uriPrefix`(`[from, to]` 或 `{from, to}`), `regexUri`(`[pattern, replacement]`) | 转发上游前批量修改请求头或重写上游请求 URI | 编译期将规则压平为不可变数组并预编译 `Pattern`，热路径零 `Map` 迭代与正则编译 |
 | **`response-rewrite`** | `450` | `set`, `add`, `remove` | 登记响应头操作，在代理层向上游响应刷回客户端前按序生效 | 编译期预构建 `ResponseHeaderOp[]`；编译期与代理层双重拦截 `Content-Length`/`Transfer-Encoding`，防止破坏 HTTP 分帧 |
