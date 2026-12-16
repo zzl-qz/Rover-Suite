@@ -62,7 +62,9 @@ public class TelemetryCollector implements AutoCloseable {
 
     /** 单次采集：组件健康翻转 → 实例健康翻转 → 指标采样 → 慢/错误链路。包可见，便于测试直接驱动。 */
     void collect() {
-        if (timeline != null) { timeline.collect(); }
+        if (timeline != null) {
+            timeline.collect();
+        }
         try {
             collectHealth();
             collectInstanceHealth();
@@ -132,7 +134,8 @@ public class TelemetryCollector implements AutoCloseable {
         }
         // 基线后从注册表消失的实例 → removed
         if (!first) {
-            for (Iterator<Map.Entry<String, InstanceState>> it = knownInstances.entrySet().iterator(); it.hasNext(); ) {
+            Iterator<Map.Entry<String, InstanceState>> it = knownInstances.entrySet().iterator();
+            while (it.hasNext()) {
                 Map.Entry<String, InstanceState> e = it.next();
                 if (!current.containsKey(e.getKey())) {
                     emitInstanceRemoved(e.getKey(), e.getValue());
