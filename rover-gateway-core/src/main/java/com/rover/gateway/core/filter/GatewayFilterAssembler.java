@@ -9,6 +9,8 @@ import com.rover.gateway.core.filter.circuit.InstanceCircuitBreaker;
 import com.rover.gateway.core.filter.ratelimit.RateLimitFilter;
 import com.rover.gateway.core.metrics.MetricsFilter;
 import com.rover.gateway.core.metrics.MetricsRegistry;
+import com.rover.gateway.core.plugin.RoutePluginFilter;
+import com.rover.gateway.core.plugin.RoutePluginSnapshot;
 import com.rover.gateway.core.proxy.HttpProxyClient;
 import com.rover.gateway.core.route.RouteInstanceIsolationStore;
 import com.rover.gateway.core.route.RouteMatcher;
@@ -17,6 +19,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -24,6 +27,7 @@ import lombok.extern.slf4j.Slf4j;
  * <pre>
  *   AccessLog (MIN+100) → Metrics (MIN+200)
  *     → 1. RouteMatchFilter (MIN+250)       路由匹配前置，挂上 RouteConfig
+ *     → 1.5 RoutePluginFilter (MIN+275)     路由级预编译插件链（无插件路由零分配跳过）
  *     → 2. RateLimit / 外部插件 (MIN+300~)  治理与扩展过滤器（可感知当前路由）
  *     → 3. UpstreamSelectFilter (MAX-100)   灰度版本 + 服务发现 + 隔离/熔断 + LB
  *     → 4. ProxyForwardFilter (MAX)         流式转发 + 失败换台重试
@@ -44,7 +48,21 @@ public class GatewayFilterAssembler {
             LoadBalancer loadBalancer,
             MetricsRegistry metricsRegistry,
             InstanceCircuitBreaker circuitBreaker,
-            RouteInstanceIsolationStore isolationStore) {
+            RouteInstanceIsolationStore isolationStore,
+            Supplier<RoutePluginSnapshot> pluginSnapshotSupplier) {
+
+        public Dependencies(
+                RouteMatcher routeMatcher,
+                HttpProxyClient proxyClient,
+                DiscoveryType discoveryType,
+                ServiceDiscovery serviceDiscovery,
+                LoadBalancer loadBalancer,
+                MetricsRegistry metricsRegistry,
+                InstanceCircuitBreaker circuitBreaker,
+                RouteInstanceIsolationStore isolationStore) {
+            this(routeMatcher, proxyClient, discoveryType, serviceDiscovery, loadBalancer,
+                    metricsRegistry, circuitBreaker, isolationStore, null);
+        }
     }
 
     /** 推荐入口：以强类型依赖对象组装完整过滤器链。 */
@@ -61,12 +79,17 @@ public class GatewayFilterAssembler {
             register(filters, new MetricsFilter(deps.metricsRegistry()));
         }
 
-        // 第 1 段：路由匹配前置，让后续限流与业务插件都能直接读取命中路由。
+        // 第 1 段：路由匹配前置，让后续路由插件、限流与业务插件都能直接读取命中路由。
         register(filters, new RouteMatchFilter(deps.routeMatcher()));
 
-        // 第 2 段：本地限流与外部插件。
+        // 第 1.5 段：路由级预编译插件编排（未注入快照提供器时不装配）。
+        if (deps.pluginSnapshotSupplier() != null) {
+            register(filters, new RoutePluginFilter(deps.pluginSnapshotSupplier()));
+        }
+
+        // 第 2 段：本地限流与外部插件（路由已启用路由级 rate-limit 插件时自动跳过全局限流）。
         if (settings != null && settings.getRateLimit().isEnabled()) {
-            register(filters, new RateLimitFilter(settings.getRateLimit()));
+            register(filters, new RateLimitFilter(settings.getRateLimit(), deps.pluginSnapshotSupplier()));
         }
         loadExternalFilters(settings, filters);
 

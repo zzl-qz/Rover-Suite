@@ -3,7 +3,11 @@ package com.rover.gateway.core.filter.ratelimit;
 import com.rover.common.spi.filter.Filter;
 import com.rover.common.spi.filter.FilterChain;
 import com.rover.common.spi.filter.RequestContext;
+import com.rover.gateway.core.filter.GatewayRequestContext;
+import com.rover.gateway.core.plugin.RoutePluginFilter;
+import com.rover.gateway.core.plugin.RoutePluginSnapshot;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -17,10 +21,16 @@ public class RateLimitFilter implements Filter {
 
     private final RateLimitSettings settings;
     private final RateLimiter limiter;
+    private final Supplier<RoutePluginSnapshot> pluginSnapshotSupplier;
 
     public RateLimitFilter(RateLimitSettings settings) {
+        this(settings, null);
+    }
+
+    public RateLimitFilter(RateLimitSettings settings, Supplier<RoutePluginSnapshot> pluginSnapshotSupplier) {
         this.settings = settings == null ? new RateLimitSettings() : settings;
         this.limiter = createLimiter(this.settings);
+        this.pluginSnapshotSupplier = pluginSnapshotSupplier;
         log.info("Built-in rate limit enabled: algorithm={}, key={}",
                 this.settings.getAlgorithm(), this.settings.getKey());
     }
@@ -37,11 +47,24 @@ public class RateLimitFilter implements Filter {
 
     @Override
     public CompletableFuture<Void> doFilter(RequestContext context, FilterChain chain) {
+        if (hasRouteLevelRateLimit(context)) {
+            return chain.doFilter(context);
+        }
         if (!limiter.tryAcquire(resolveKey(context))) {
             context.reject(429, "Too Many Requests");
             return CompletableFuture.completedFuture(null);
         }
         return chain.doFilter(context);
+    }
+
+    /** 命中路由已启用路由级 rate-limit 插件时跳过全局限流，避免双重限流。 */
+    private boolean hasRouteLevelRateLimit(RequestContext context) {
+        if (pluginSnapshotSupplier == null || !(context instanceof GatewayRequestContext gatewayContext)) {
+            return false;
+        }
+        RoutePluginSnapshot snapshot = pluginSnapshotSupplier.get();
+        return snapshot != null
+                && snapshot.hasActivePlugin(gatewayContext.getRoute(), RoutePluginFilter.RATE_LIMIT_PLUGIN_NAME);
     }
 
     private String resolveKey(RequestContext context) {
