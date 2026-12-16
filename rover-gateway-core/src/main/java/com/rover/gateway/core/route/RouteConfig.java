@@ -1,7 +1,9 @@
 package com.rover.gateway.core.route;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import lombok.Data;
 
 /**
@@ -51,6 +53,12 @@ public class RouteConfig {
      * 普通 API、AI 流式输出（token 间隔长）、行情推送（几秒一条）需要的值差别很大，所以支持按路由覆盖。
      */
     private Integer streamIdleTimeoutSeconds;
+
+    /** 可选：引用的可复用命名插件组合 ID（与本路由内联 plugins 合并时以内联配置优先）。 */
+    private String pluginConfigId;
+
+    /** 路由级插件编排配置：key 为插件名，value 为该插件参数表；为空表示未启用任何路由插件。 */
+    private Map<String, Map<String, Object>> plugins = new LinkedHashMap<>();
 
     /** 请求超时上限：一小时，避免写出会让连接长期悬挂的值。 */
     public static final int MAX_REQUEST_TIMEOUT_MILLIS = 3_600_000;

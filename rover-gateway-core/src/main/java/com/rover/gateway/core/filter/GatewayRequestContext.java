@@ -2,6 +2,8 @@ package com.rover.gateway.core.filter;
 
 import com.rover.common.constants.HttpConstants;
 import com.rover.common.spi.filter.RequestContext;
+import com.rover.common.spi.plugin.ResponseHeaderOp;
+import com.rover.common.util.Checks;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.proxy.InboundBodyPipe;
 import com.rover.gateway.core.route.RouteConfig;
@@ -17,12 +19,17 @@ import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.QueryStringDecoder;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.Setter;
 
@@ -202,8 +209,25 @@ public class GatewayRequestContext implements RequestContext {
     @Setter
     private boolean upstreamTimeout;
 
+    private static final String ORIGIN_GATEWAY = "GATEWAY";
+    private static final String PHASE_FILTER = "FILTER";
+    private static final String PHASE_INTERNAL = "INTERNAL";
+    private static final int INITIAL_HEADER_OPS_CAPACITY = 4;
+
     /** 请求是否已经结束。跨 EventLoop / 业务线程，必须原子，避免两头各写一份响应。 */
     private final AtomicBoolean completed = new AtomicBoolean();
+
+    /** 懒分配的响应头改写队列：无插件写入时保持 null，热路径零分配。 */
+    @Getter(AccessLevel.NONE)
+    private List<ResponseHeaderOp> responseHeaderOps;
+
+    /** 被插件改写后的转发 URI；未改写时保持 null。 */
+    @Getter(AccessLevel.NONE)
+    private String rewrittenRequestUri;
+
+    /** 懒解析的 query 参数缓存；未读取或 URI 不含 query 时保持 null。 */
+    @Getter(AccessLevel.NONE)
+    private Map<String, List<String>> queryParams;
 
     /** 构造：记录通道、请求与请求路径，并启动耗时计时。 */
     public GatewayRequestContext(
@@ -261,6 +285,100 @@ public class GatewayRequestContext implements RequestContext {
         return name == null || request == null ? null : request.headers().get(name);
     }
 
+    @Override
+    public String requestMethod() {
+        return request == null || request.method() == null ? "" : request.method().name();
+    }
+
+    @Override
+    public String requestPath() {
+        return requestPath == null ? "" : requestPath;
+    }
+
+    @Override
+    public String requestUri() {
+        if (rewrittenRequestUri != null) {
+            return rewrittenRequestUri;
+        }
+        return request == null || request.uri() == null ? requestPath() : request.uri();
+    }
+
+    @Override
+    public String clientIp() {
+        if (channelContext == null || channelContext.channel() == null) {
+            return "";
+        }
+        SocketAddress remote = channelContext.channel().remoteAddress();
+        if (remote instanceof InetSocketAddress inet) {
+            return inet.getAddress() == null ? inet.getHostString() : inet.getAddress().getHostAddress();
+        }
+        return "";
+    }
+
+    @Override
+    public String queryParam(String name) {
+        if (name == null || name.isEmpty()) {
+            return null;
+        }
+        String uri = requestUri();
+        if (uri.indexOf('?') < 0) {
+            return null;
+        }
+        if (queryParams == null) {
+            queryParams = new QueryStringDecoder(uri).parameters();
+        }
+        List<String> values = queryParams.get(name);
+        return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
+    @Override
+    public void setRequestHeader(String name, String value) {
+        if (request != null && name != null && !name.isBlank() && value != null) {
+            request.headers().set(name, value);
+        }
+    }
+
+    @Override
+    public void addRequestHeader(String name, String value) {
+        if (request != null && name != null && !name.isBlank() && value != null) {
+            request.headers().add(name, value);
+        }
+    }
+
+    @Override
+    public void removeRequestHeader(String name) {
+        if (request != null && name != null && !name.isBlank()) {
+            request.headers().remove(name);
+        }
+    }
+
+    @Override
+    public void setRequestUri(String uri) {
+        this.rewrittenRequestUri = Checks.isNotBlank(uri, () -> new IllegalArgumentException("重写后的请求 URI 不能为空"));
+        this.queryParams = null;
+    }
+
+    /** 返回插件改写后的请求 URI；未发生改写时返回 {@code null}。 */
+    public String rewrittenRequestUri() {
+        return rewrittenRequestUri;
+    }
+
+    @Override
+    public void addResponseHeaderOp(ResponseHeaderOp op) {
+        if (op == null) {
+            return;
+        }
+        if (responseHeaderOps == null) {
+            responseHeaderOps = new ArrayList<>(INITIAL_HEADER_OPS_CAPACITY);
+        }
+        responseHeaderOps.add(op);
+    }
+
+    /** 返回已登记的响应头改写操作列表；未登记时零分配返回 {@link List#of()}。 */
+    public List<ResponseHeaderOp> responseHeaderOps() {
+        return responseHeaderOps == null ? List.of() : Collections.unmodifiableList(responseHeaderOps);
+    }
+
     /** 写入过滤器共享属性。 */
     @Override
     public void setAttribute(String key, Object value) {
@@ -283,6 +401,49 @@ public class GatewayRequestContext implements RequestContext {
     @Override
     public void reject(int status, String body) {
         writeText(HttpResponseStatus.valueOf(status), body == null ? "" : body);
+    }
+
+    /** 供插件短路回写自定义状态码、Content-Type、响应头与 UTF-8 正文；已结束的请求不再重复写出。 */
+    @Override
+    public synchronized void writeResponse(
+            int status,
+            String contentType,
+            Map<String, String> headers,
+            String body) {
+        HttpResponseStatus responseStatus = HttpResponseStatus.valueOf(status);
+        if (!completed.compareAndSet(false, true)) {
+            return;
+        }
+        this.responseOrigin = ORIGIN_GATEWAY;
+        this.failurePhase = status == HttpResponseStatus.INTERNAL_SERVER_ERROR.code()
+                ? PHASE_INTERNAL
+                : PHASE_FILTER;
+        this.statusCode = responseStatus.code();
+        byte[] payload = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
+        FullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1,
+                responseStatus,
+                payload.length == 0 ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(payload));
+        if (headers != null && !headers.isEmpty()) {
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                String name = entry.getKey();
+                String value = entry.getValue();
+                if (name != null && !name.isBlank() && value != null) {
+                    response.headers().set(name, value);
+                }
+            }
+        }
+        if (contentType != null && !contentType.isBlank()) {
+            response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+        } else if (!response.headers().contains(HttpHeaderNames.CONTENT_TYPE)) {
+            response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_TEXT_UTF8);
+        }
+        response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, payload.length);
+        if (channelContext != null) {
+            channelContext.writeAndFlush(response);
+        } else {
+            response.release();
+        }
     }
 
     /**

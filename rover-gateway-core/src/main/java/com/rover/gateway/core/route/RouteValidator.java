@@ -8,7 +8,9 @@ import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -233,7 +235,53 @@ public class RouteValidator {
             }
         }
         copy.setTargets(targets);
+        copy.setPluginConfigId(trimToNull(route.getPluginConfigId()));
+        copy.setPlugins(copyPlugins(route.getPlugins()));
         return copy;
+    }
+
+    private static Map<String, Map<String, Object>> copyPlugins(Map<String, Map<String, Object>> source) {
+        Map<String, Map<String, Object>> copied = new LinkedHashMap<>();
+        if (source == null || source.isEmpty()) {
+            return copied;
+        }
+        for (Map.Entry<String, Map<String, Object>> entry : source.entrySet()) {
+            String pluginName = trimToNull(entry.getKey());
+            if (pluginName == null) {
+                continue;
+            }
+            copied.put(pluginName, copyPluginMap(entry.getValue()));
+        }
+        return copied;
+    }
+
+    private static Map<String, Object> copyPluginMap(Map<String, Object> source) {
+        Map<String, Object> copied = new LinkedHashMap<>();
+        if (source == null || source.isEmpty()) {
+            return copied;
+        }
+        for (Map.Entry<String, Object> entry : source.entrySet()) {
+            copied.put(entry.getKey(), deepCopyPluginValue(entry.getValue()));
+        }
+        return copied;
+    }
+
+    private static Object deepCopyPluginValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            Map<Object, Object> copied = new LinkedHashMap<>(map.size());
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                copied.put(entry.getKey(), deepCopyPluginValue(entry.getValue()));
+            }
+            return copied;
+        }
+        if (value instanceof List<?> list) {
+            List<Object> copied = new ArrayList<>(list.size());
+            for (Object item : list) {
+                copied.add(deepCopyPluginValue(item));
+            }
+            return copied;
+        }
+        return value;
     }
 
     private static String trimToNull(String value) {
