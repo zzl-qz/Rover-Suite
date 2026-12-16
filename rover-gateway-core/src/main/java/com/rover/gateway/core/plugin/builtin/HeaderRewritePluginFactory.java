@@ -9,9 +9,11 @@ import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.common.spi.plugin.RoutePluginFactory;
 import com.rover.common.util.Checks;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -159,11 +161,132 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
             throw new IllegalArgumentException("配置项 'regexUri' 的替换模板必须为字符串");
         }
         BuiltinPluginSupport.validateHeaderValue(replacement, "regexUri");
+        Pattern compiled;
         try {
-            return new RegexRule(Pattern.compile(patternText), replacement);
+            compiled = Pattern.compile(patternText);
         } catch (PatternSyntaxException ex) {
             throw new IllegalArgumentException("配置项 'regexUri' 正则表达式语法非法: " + patternText, ex);
         }
+        validateRegexReplacement(compiled, patternText, replacement);
+        return new RegexRule(compiled, replacement);
+    }
+
+    /** 编译期校验正则替换模板语法与捕获组引用，避免非法模板在热路径抛运行时异常。 */
+    private static void validateRegexReplacement(Pattern pattern, String patternText, String replacement) {
+        int groupCount = pattern.matcher("").groupCount();
+        Set<String> namedGroups = null;
+        int len = replacement.length();
+        int i = 0;
+        while (i < len) {
+            char ch = replacement.charAt(i);
+            if (ch == '\\') {
+                if (i + 1 >= len) {
+                    throw new IllegalArgumentException("配置项 'regexUri' 的替换模板不能以单独反斜杠结尾: " + replacement);
+                }
+                i += 2;
+                continue;
+            }
+            if (ch != '$') {
+                i++;
+                continue;
+            }
+            i++;
+            if (i >= len) {
+                throw new IllegalArgumentException("配置项 'regexUri' 的替换模板包含未闭合的捕获组引用 '$': " + replacement);
+            }
+            char next = replacement.charAt(i);
+            if (next == '{') {
+                int closeIdx = replacement.indexOf('}', i + 1);
+                if (closeIdx < 0) {
+                    throw new IllegalArgumentException("配置项 'regexUri' 的替换模板包含未闭合的命名捕获组引用: " + replacement);
+                }
+                String groupName = replacement.substring(i + 1, closeIdx);
+                validateNamedGroupName(groupName, replacement);
+                if (namedGroups == null) {
+                    namedGroups = extractNamedGroups(patternText);
+                }
+                if (!namedGroups.contains(groupName)) {
+                    throw new IllegalArgumentException(
+                            "配置项 'regexUri' 的替换模板引用了不存在的命名捕获组 '${" + groupName + "}'");
+                }
+                i = closeIdx + 1;
+                continue;
+            }
+            if (next < '0' || next > '9') {
+                throw new IllegalArgumentException("配置项 'regexUri' 的替换模板包含非法捕获组引用: " + replacement);
+            }
+            int refNum = next - '0';
+            if (refNum > groupCount) {
+                throw new IllegalArgumentException(
+                        "配置项 'regexUri' 的替换模板引用了越界捕获组 '$" + refNum
+                                + "'（正则仅有 " + groupCount + " 个捕获组）");
+            }
+            i++;
+            while (i < len) {
+                char digit = replacement.charAt(i);
+                if (digit < '0' || digit > '9') {
+                    break;
+                }
+                int expanded = refNum * 10 + (digit - '0');
+                if (expanded > groupCount) {
+                    break;
+                }
+                refNum = expanded;
+                i++;
+            }
+        }
+    }
+
+    private static void validateNamedGroupName(String name, String replacement) {
+        if (name.isEmpty() || !isAsciiLetter(name.charAt(0))) {
+            throw new IllegalArgumentException("配置项 'regexUri' 的命名捕获组名称非法: " + replacement);
+        }
+        for (int i = 1; i < name.length(); i++) {
+            char ch = name.charAt(i);
+            if (!isAsciiLetter(ch) && (ch < '0' || ch > '9')) {
+                throw new IllegalArgumentException("配置项 'regexUri' 的命名捕获组名称非法: " + replacement);
+            }
+        }
+    }
+
+    private static Set<String> extractNamedGroups(String patternText) {
+        Set<String> names = new HashSet<>();
+        int len = patternText.length();
+        boolean inCharClass = false;
+        for (int i = 0; i < len; i++) {
+            char ch = patternText.charAt(i);
+            if (ch == '\\') {
+                i++;
+                continue;
+            }
+            if (ch == '[') {
+                inCharClass = true;
+                continue;
+            }
+            if (ch == ']') {
+                inCharClass = false;
+                continue;
+            }
+            if (!inCharClass
+                    && ch == '('
+                    && i + 3 < len
+                    && patternText.charAt(i + 1) == '?'
+                    && patternText.charAt(i + 2) == '<') {
+                char first = patternText.charAt(i + 3);
+                if (isAsciiLetter(first)) {
+                    int end = patternText.indexOf('>', i + 3);
+                    if (end > i + 3) {
+                        names.add(patternText.substring(i + 3, end));
+                        i = end;
+                    }
+                }
+            }
+        }
+        return names;
+    }
+
+    private static boolean isAsciiLetter(char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
     }
 
     private record HeaderPairs(String[] names, String[] values) {

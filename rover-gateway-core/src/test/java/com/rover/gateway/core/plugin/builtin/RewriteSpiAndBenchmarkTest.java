@@ -57,6 +57,13 @@ class RewriteSpiAndBenchmarkTest {
         regexPlugin.execute(regexCtx, regexCtx.trackingChain()).join();
         assertEquals("/v3/items/99/by/books?lang=zh", regexCtx.requestUri());
 
+        // regexUri 支持命名捕获组与转义字面量 \$
+        RoutePlugin namedRegex = factory.create(Map.of(
+                "regexUri", List.of("^/users/(?<uid>\\d+)$", "/v4/u/${uid}/\\$meta")));
+        StubRequestContext namedCtx = new StubRequestContext().uri("/users/77");
+        namedRegex.execute(namedCtx, namedCtx.trackingChain()).join();
+        assertEquals("/v4/u/77/$meta", namedCtx.requestUri());
+
         // 未命中时不改动 URI
         StubRequestContext unmatched = new StubRequestContext().uri("/health");
         regexPlugin.execute(unmatched, unmatched.trackingChain()).join();
@@ -68,6 +75,12 @@ class RewriteSpiAndBenchmarkTest {
         HeaderRewritePluginFactory factory = new HeaderRewritePluginFactory();
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("regexUri", List.of("[invalid", "/x"))));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("regexUri", List.of("^/a"))));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("regexUri", List.of("^/api/v1/(.*)$", "/v2/$2"))));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("regexUri", List.of("^/api/(.*)$", "/v2/$bad"))));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("regexUri", List.of("^/api/(.*)$", "/v2/$"))));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("regexUri", List.of("^/api/(.*)$", "/v2/\\"))));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("regexUri", List.of("^/api/(.*)$", "/v2/${missing}"))));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("regexUri", List.of("^/api/(.*)$", "/v2/${unclosed"))));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("uriPrefix", List.of("/only-one"))));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("uriPrefix", Map.of("from", " "))));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("remove", List.of(" "))));
