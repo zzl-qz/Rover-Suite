@@ -15,19 +15,35 @@ import com.rover.agent.core.model.AutoExecutionPolicy;
 import com.rover.agent.core.model.ResourceRef;
 import com.rover.agent.core.model.ResourceScope;
 import com.rover.agent.runtime.repository.AgentStore;
+import com.rover.agent.runtime.repository.JdbcAgentStore;
 import com.rover.agent.core.port.RouteControlPort;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
-@SpringBootTest(properties = "rover.admin.log-store-path=./target/test-data/AgentOperationsWebTest/rover")
+@SpringBootTest
 @AutoConfigureMockMvc
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class AgentOperationsWebTest {
+
+    @TempDir
+    static Path tempDir;
+
+    @DynamicPropertySource
+    static void registerStorePath(DynamicPropertyRegistry registry) {
+        registry.add("rover.admin.log-store-path", () -> tempDir.resolve("rover").toString());
+    }
     @Autowired MockMvc http;
     @Autowired AdminUserStore users;
     @Autowired AgentSecurityService security;
@@ -62,6 +78,7 @@ class AgentOperationsWebTest {
                 .andExpect(status().isForbidden());
 
         String marker = "backup-check-" + java.util.UUID.randomUUID();
+        long afterId = latestAuditId(store.durable(), control.resourceNamespace());
         store.durable().appendAudit("BACKUP_TEST", marker, "ops-admin", control.resourceNamespace(),
                 java.util.Map.of("marker", marker));
         var response = http.perform(post("/api/agent/operations/backups").with(user("ops-admin")).with(csrf()))
@@ -72,15 +89,30 @@ class AgentOperationsWebTest {
         org.junit.jupiter.api.Assertions.assertTrue(archive.toString().endsWith(".db"));
 
         try {
-            try (var recovered = new com.rover.agent.runtime.repository.JdbcAgentStore(archive.toString())) {
-                org.junit.jupiter.api.Assertions.assertTrue(recovered.audit(control.resourceNamespace(), 0, 1000).stream()
-                        .anyMatch(row -> row.aggregateId().equals(marker)));
+            try (var recovered = new JdbcAgentStore(archive.toString())) {
+                org.junit.jupiter.api.Assertions.assertTrue(
+                        recovered.audit(control.resourceNamespace(), afterId, 1000).stream()
+                                .anyMatch(row -> row.aggregateId().equals(marker)));
                 org.junit.jupiter.api.Assertions.assertTrue(recovered.healthy());
             }
         } finally {
             java.nio.file.Files.deleteIfExists(archive);
             java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(archive + "-wal"));
             java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(archive + "-shm"));
+        }
+    }
+
+    private static long latestAuditId(JdbcAgentStore durable, String namespace) {
+        long cursor = 0;
+        while (true) {
+            List<JdbcAgentStore.Audit> page = durable.audit(namespace, cursor, 1000);
+            if (page.isEmpty()) {
+                return cursor;
+            }
+            cursor = page.get(page.size() - 1).id();
+            if (page.size() < 1000) {
+                return cursor;
+            }
         }
     }
 
