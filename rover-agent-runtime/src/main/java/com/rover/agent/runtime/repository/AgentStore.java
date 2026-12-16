@@ -15,6 +15,7 @@ import com.rover.agent.core.repository.AgentTaskRepository;
 import com.rover.agent.core.repository.IncidentRepository;
 import com.rover.agent.core.repository.KnowledgeDocumentRepository;
 import com.rover.agent.runtime.journal.OpsJournal;
+import com.rover.common.db.DatabaseConfig;
 
 /**
  * 装配 Agent 存储；配置记录库路径时使用 JDBC，否则使用内存实现。
@@ -87,28 +88,39 @@ public final class AgentStore implements AutoCloseable {
                 OpsJournal.none(), () -> { });
     }
 
-    /** 落库实现：会话、事件、任务、步骤、证据、安全恢复点、变更记录与资源笔记都写进同一个库文件。 */
+    /** 落库实现（默认内置 SQLite）：会话、事件、任务、步骤、证据、安全恢复点、变更记录与资源笔记写进同一库文件。 */
     public static AgentStore file(String path) {
+        return open(DatabaseConfig.sqlite(path));
+    }
+
+    /** 按强类型 {@link DatabaseConfig} 装配存储（支持 SQLite / MySQL / PostgreSQL / H2）。 */
+    public static AgentStore open(DatabaseConfig config) {
         java.nio.channels.FileChannel channel = null;
         java.nio.channels.FileLock lock = null;
         try {
-            var lockPath = java.nio.file.Path.of(path + ".admin-agent.lock").toAbsolutePath();
-            java.nio.file.Files.createDirectories(lockPath.getParent());
-            channel = java.nio.channels.FileChannel.open(lockPath, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
-            lock = channel.tryLock();
-            if (lock == null) { throw new IllegalStateException("当前 H2 已被另一 Admin Agent 使用；当前阶段只允许一个执行进程"); }
-            JdbcAgentStore store = new JdbcAgentStore(path);
+            if (config.type().isEmbedded() && config.path() != null) {
+                var lockPath = java.nio.file.Path.of(config.path() + ".admin-agent.lock").toAbsolutePath();
+                java.nio.file.Files.createDirectories(lockPath.getParent());
+                channel = java.nio.channels.FileChannel.open(lockPath,
+                        java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+                lock = channel.tryLock();
+                if (lock == null) {
+                    throw new IllegalStateException("当前嵌入式数据库已被另一 Admin Agent 使用；单机嵌入式模式只允许一个执行进程");
+                }
+            }
+            JdbcAgentStore store = new JdbcAgentStore(config);
             AgentStore result = new AgentStore(store.sessions(), store.messages(), store.incidents(), store.tasks(),
-                    store.checkpoints(), store.actions(), store.gatewayConfigActions(), store.knowledgeDocuments(), store.actionCommands(), store.alertLifecycles(), store.autoExecutionPolicies(),
-                    store.actionCertifications(),
-                    store.autonomousActionBudget(),
+                    store.checkpoints(), store.actions(), store.gatewayConfigActions(), store.knowledgeDocuments(),
+                    store.actionCommands(), store.alertLifecycles(), store.autoExecutionPolicies(),
+                    store.actionCertifications(), store.autonomousActionBudget(),
                     OpsJournal.of(store), store);
-            result.processLockChannel = channel; result.processLock = lock;
+            result.processLockChannel = channel;
+            result.processLock = lock;
             return result;
         } catch (java.io.IOException | RuntimeException ex) {
             try { if (lock != null) { lock.close(); } if (channel != null) { channel.close(); } }
             catch (java.io.IOException cleanup) { ex.addSuppressed(cleanup); }
-            throw new IllegalStateException("获取单 Admin 执行权或打开持久库失败", ex);
+            throw new IllegalStateException("获取执行权或打开持久库失败", ex);
         }
     }
 

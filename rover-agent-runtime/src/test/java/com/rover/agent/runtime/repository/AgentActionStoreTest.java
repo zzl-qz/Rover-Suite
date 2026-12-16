@@ -231,8 +231,8 @@ class AgentActionStoreTest {
             store.actions().save(pendingAction("a1", "s1", ActionStatus.PENDING_APPROVAL, "op-1", 18));
 
             // 直接改库模拟「任务被淘汰」：外键是 SET NULL，变更记录必须留下来
-            try (Connection connection = DriverManager.getConnection(
-                    "jdbc:h2:file:" + path + ";DB_CLOSE_DELAY=0;AUTO_SERVER=TRUE", "sa", "");
+            try (Connection connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                    com.rover.common.db.DatabaseConfig.sqlite(path));
                  Statement statement = connection.createStatement()) {
                 statement.executeUpdate("INSERT INTO agent_task (task_id, session_id, task_type, status, "
                         + "created_at, completed_at, updated_at, version) VALUES ('t1', 's1', 'INVESTIGATION', "

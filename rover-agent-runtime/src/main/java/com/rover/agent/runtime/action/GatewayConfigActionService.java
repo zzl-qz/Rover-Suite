@@ -148,7 +148,8 @@ public final class GatewayConfigActionService {
 
     private static boolean hasUniqueConstraintCause(Throwable failure) {
         for (Throwable current = failure; current != null; current = current.getCause()) {
-            if (current instanceof java.sql.SQLException sql && "23505".equals(sql.getSQLState())) return true;
+            if (current instanceof java.sql.SQLException sql
+                    && com.rover.common.db.SqlSchemaHelper.isUniqueConstraintViolation(sql)) return true;
         }
         return false;
     }

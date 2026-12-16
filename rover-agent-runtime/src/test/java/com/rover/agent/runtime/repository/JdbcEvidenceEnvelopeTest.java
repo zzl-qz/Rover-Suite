@@ -43,7 +43,8 @@ class JdbcEvidenceEnvelopeTest {
             assertEquals(loaded, store.tasks().find("t").orElseThrow().evidence().get(0), "拒绝改写时事务不能破坏原证据");
         }
         // 升级前同一列仅存 metadata，不能补造历史覆盖或身份。
-        try (var connection = DriverManager.getConnection("jdbc:h2:file:" + path + ";AUTO_SERVER=TRUE", "sa", "");
+        try (var connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                com.rover.common.db.DatabaseConfig.sqlite(path));
              var statement = connection.prepareStatement("UPDATE agent_evidence SET payload_json=? WHERE evidence_id=?")) {
             statement.setString(1, "{\"sampleSize\":\"120\",\"windowSeconds\":\"60\"}");
             statement.setString(2, evidence.evidenceId()); statement.executeUpdate();

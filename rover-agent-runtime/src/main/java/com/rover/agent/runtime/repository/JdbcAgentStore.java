@@ -67,15 +67,20 @@ import com.rover.agent.core.repository.AgentSessionRepository;
 import com.rover.agent.core.repository.AgentTaskRepository;
 import com.rover.agent.core.repository.IncidentRepository;
 import com.rover.agent.core.util.Texts;
-import java.io.File;
+import com.rover.common.db.DatabaseConfig;
+import com.rover.common.db.DatabaseType;
+import com.rover.common.db.RoverDataSource;
+import com.rover.common.db.SqlDialect;
+import com.rover.common.db.SqlSchemaHelper;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -113,6 +118,17 @@ public final class JdbcAgentStore implements AutoCloseable {
     private static final TypeReference<List<AgentCapability>> CAPABILITIES = new TypeReference<>() { };
     private static final TypeReference<List<RecallChoice>> RECALLS = new TypeReference<>() { };
 
+    private static final Pattern ADD_COLUMN_IF_NOT_EXISTS = Pattern.compile(
+            "(?i)^ALTER\\s+TABLE\\s+(\\w+)\\s+ADD\\s+COLUMN\\s+IF\\s+NOT\\s+EXISTS\\s+(\\w+)\\s+(.+)$");
+    private static final Pattern CREATE_INDEX_IF_NOT_EXISTS = Pattern.compile(
+            "(?i)^CREATE\\s+(UNIQUE\\s+)?INDEX\\s+IF\\s+NOT\\s+EXISTS\\s+(\\w+)\\s+ON\\s+(\\w+)\\s*\\((.+)\\)$");
+    private static final Pattern CREATE_TABLE_NAME = Pattern.compile(
+            "(?i)^CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(\\w+)\\s*\\(");
+    private static final Pattern FK_CLAUSE = Pattern.compile(
+            "(?i)FOREIGN\\s+KEY\\s*\\(.+$");
+
+    private final DatabaseConfig dbConfig;
+    private final SqlDialect dialect;
     private final Connection connection;
     private final Sessions sessions = new Sessions();
     private final Messages messages = new Messages();
@@ -130,25 +146,27 @@ public final class JdbcAgentStore implements AutoCloseable {
     private final KnowledgeDocuments knowledgeDocuments = new KnowledgeDocuments();
 
     public JdbcAgentStore(String dbPath) {
-        if (dbPath == null || dbPath.isBlank()) {
-            throw new IllegalArgumentException("Agent 库路径不能为空");
-        }
-        File file = new File(dbPath);
-        if (file.getParentFile() != null) {
-            file.getParentFile().mkdirs();
-        }
-        String jdbcUrl = "jdbc:h2:file:" + dbPath + ";DB_CLOSE_DELAY=0;AUTO_SERVER=TRUE;WRITE_DELAY=0";
+        this(DatabaseConfig.sqlite(dbPath));
+    }
+
+    public JdbcAgentStore(DatabaseConfig config) {
+        this.dbConfig = Objects.requireNonNull(config, "Agent 数据库配置不能为空");
+        this.dialect = SqlDialect.forType(config.type());
         try {
-            connection = DriverManager.getConnection(jdbcUrl, "sa", "");
+            connection = RoverDataSource.openDirectConnection(config);
             migrate();
             recoverJobs();
             recoverActionCommands();
             recoverInterrupted();
             recoverInterruptedActions();
         } catch (SQLException ex) {
-            throw new IllegalStateException("打开 Agent 库失败: " + jdbcUrl, ex);
+            throw new IllegalStateException("打开 Agent 库失败: " + config.displayTarget(), ex);
         }
-        log.info("Agent 会话与调查记录已就绪: {}.mv.db（schema v{}）", file.getAbsolutePath(), schemaVersion());
+        log.info("Agent 会话与调查记录已就绪: {}（schema v{}）", config.displayTarget(), schemaVersion());
+    }
+
+    public DatabaseConfig databaseConfig() {
+        return dbConfig;
     }
 
     public AgentSessionRepository sessions() {
@@ -241,9 +259,12 @@ public final class JdbcAgentStore implements AutoCloseable {
                     }
                     long cooldownUntil = row.cooldownUntil();
                     if (outcome == Outcome.APPLIED && row.reservedBudgeted()) {
+                        long nextOrder = queryOne("SELECT COALESCE(MAX(event_order), 0) + 1 FROM agent_action_budget_event",
+                                result -> result.getLong(1)).orElse(1L);
                         queryOne("SELECT resource_key FROM agent_action_budget WHERE locked_action=?",
-                                result -> result.getString(1), row.lockedAction()).ifPresent(key -> run("INSERT INTO agent_action_budget_event(resource_key,action_id,reservation_id,applied_at,impact_percent,direction) VALUES(?,?,?,?,?,?)",
-                                key, eventId(reservationId), eventId(reservationId), now, row.reservedPercent(), direction));
+                                result -> result.getString(1), row.lockedAction()).ifPresent(key -> run(
+                                "INSERT INTO agent_action_budget_event(resource_key,action_id,reservation_id,event_order,applied_at,impact_percent,direction) VALUES(?,?,?,?,?,?,?)",
+                                key, eventId(reservationId), eventId(reservationId), nextOrder, now, row.reservedPercent(), direction));
                         cooldownUntil = Math.addExact(now, row.reservedCooldown());
                     }
                     run("UPDATE agent_action_budget SET locked_action=NULL,locked_reservation=NULL,cooldown_until=?,reserved_percent=0,reserved_cooldown=0,reserved_direction=0,reserved_budgeted=FALSE WHERE locked_reservation=?",
@@ -262,8 +283,11 @@ public final class JdbcAgentStore implements AutoCloseable {
         @Override public ActionShadowRun saveShadow(ActionShadowRun run) {
             synchronized (JdbcAgentStore.this) {
                 return inTransaction(() -> {
-                    run("INSERT INTO agent_action_shadow_run(run_id,subject_hash,scope_key,observed_at,payload_json) VALUES(?,?,?,?,?)",
-                            run.runId(), run.subject().fingerprint(), scopeKey(run.subject().scope()), run.observedAtMillis(), toJson(run));
+                    long nextOrder = queryOne("SELECT COALESCE(MAX(run_order), 0) + 1 FROM agent_action_shadow_run",
+                            row -> row.getLong(1)).orElse(1L);
+                    run("INSERT INTO agent_action_shadow_run(run_id,subject_hash,scope_key,observed_at,run_order,payload_json) VALUES(?,?,?,?,?,?)",
+                            run.runId(), run.subject().fingerprint(), scopeKey(run.subject().scope()),
+                            run.observedAtMillis(), nextOrder, toJson(run));
                     appendAudit("ACTION_SHADOW_ASSESSED", run.actionId(), run.assessedBy(), scopeKey(run.subject().scope()), run);
                     return run;
                 });
@@ -572,15 +596,12 @@ public final class JdbcAgentStore implements AutoCloseable {
                 scope.teamId(), scope.environmentId(), limit);
     }
 
-    /** H2 的在线一致性备份；调用者只能传服务端配置的备份路径。 */
+    /** 嵌入式数据库的在线一致性备份（SQLite 使用 VACUUM INTO，H2 使用 BACKUP TO）。 */
     public synchronized void backup(java.nio.file.Path destination) {
         try {
             java.nio.file.Files.createDirectories(destination.toAbsolutePath().getParent());
             if (java.nio.file.Files.exists(destination)) { throw new IllegalArgumentException("备份目标已存在"); }
-            try (PreparedStatement statement = connection.prepareStatement("BACKUP TO ?")) {
-                statement.setString(1, destination.toAbsolutePath().toString());
-                statement.execute();
-            }
+            dialect.backupTo(connection, destination);
         } catch (SQLException | java.io.IOException ex) { throw new IllegalStateException("一致性备份失败", ex); }
     }
 
@@ -1059,8 +1080,11 @@ public final class JdbcAgentStore implements AutoCloseable {
                     String text = event.payload() instanceof Map<?,?> map ? String.valueOf(map.getOrDefault("text", null)) : "";
                     String analysis = previous.analysis() + (event.type() == com.rover.agent.core.event.TaskEventType.ANALYSIS_DELTA ? text : "");
                     String thinking = previous.thinking() + (event.type() == com.rover.agent.core.event.TaskEventType.THINKING_DELTA ? text : "");
-                    run("MERGE INTO agent_task_stream(task_id,event_id,analysis_text,thinking_text) KEY(task_id) VALUES(?,?,?,?)",
-                            task.taskId(), event.eventId(), analysis, thinking);
+                    if (run("UPDATE agent_task_stream SET event_id=?,analysis_text=?,thinking_text=? WHERE task_id=?",
+                            event.eventId(), analysis, thinking, task.taskId()) == 0) {
+                        run("INSERT INTO agent_task_stream(task_id,event_id,analysis_text,thinking_text) VALUES(?,?,?,?)",
+                                task.taskId(), event.eventId(), analysis, thinking);
+                    }
                     return null;
                 });
             }
@@ -1328,7 +1352,7 @@ public final class JdbcAgentStore implements AutoCloseable {
                         statement.setLong(7, approval.approvedAtMillis());
                         statement.executeUpdate();
                     } catch (SQLException ex) {
-                        if ("23505".equals(ex.getSQLState())) { return false; }
+                        if (SqlSchemaHelper.isUniqueConstraintViolation(ex)) { return false; }
                         throw new IllegalStateException("保存审批回执失败", ex);
                     }
                     String namespace = sessions.find(current.sessionId()).map(Session::targetNamespace).orElse("");
@@ -2381,7 +2405,7 @@ public final class JdbcAgentStore implements AutoCloseable {
                                         + "reserved_direction INT NOT NULL, reserved_budgeted BOOLEAN NOT NULL)",
                                 "CREATE TABLE IF NOT EXISTS agent_action_budget_event ("
                                         + "resource_key VARCHAR(512) NOT NULL, action_id VARCHAR(64) NOT NULL, reservation_id VARCHAR(64) NOT NULL, "
-                                        + "event_order BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL, applied_at BIGINT NOT NULL, impact_percent DOUBLE NOT NULL, direction INT NOT NULL, "
+                                        + "event_order BIGINT NOT NULL DEFAULT 0, applied_at BIGINT NOT NULL, impact_percent DOUBLE NOT NULL, direction INT NOT NULL, "
                                         + "PRIMARY KEY(resource_key,reservation_id), FOREIGN KEY(resource_key) "
                                         + "REFERENCES agent_action_budget(resource_key) ON DELETE CASCADE)",
                                 "CREATE INDEX IF NOT EXISTS idx_action_budget_recent ON agent_action_budget_event(resource_key,applied_at,event_order)"),
@@ -2389,7 +2413,7 @@ public final class JdbcAgentStore implements AutoCloseable {
                 new Migration(18, "shadow action evidence and versioned certification records",
                         List.of("CREATE TABLE IF NOT EXISTS agent_action_shadow_run ("
                                         + "run_id VARCHAR(64) PRIMARY KEY, subject_hash VARCHAR(64) NOT NULL, scope_key VARCHAR(512) NOT NULL, "
-                                        + "observed_at BIGINT NOT NULL, run_order BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL, payload_json TEXT NOT NULL)",
+                                        + "observed_at BIGINT NOT NULL, run_order BIGINT NOT NULL DEFAULT 0, payload_json TEXT NOT NULL)",
                                 "CREATE INDEX IF NOT EXISTS idx_shadow_run_subject ON agent_action_shadow_run(subject_hash,observed_at)",
                                 "CREATE INDEX IF NOT EXISTS idx_shadow_run_scope ON agent_action_shadow_run(scope_key,observed_at)",
                                 "CREATE TABLE IF NOT EXISTS agent_action_certification ("
@@ -2480,11 +2504,13 @@ public final class JdbcAgentStore implements AutoCloseable {
         connection.setAutoCommit(false);
         try {
             for (String sql : migration.statements()) {
-                execute(sql);
+                executeMigrationStatement(sql, migration.foreignKeys());
             }
-            for (ForeignKey key : migration.foreignKeys()) {
-                if (!hasForeignKey(key.table(), key.name())) {
-                    execute(key.sql());
+            if (dialect.supportsAlterAddConstraint()) {
+                for (ForeignKey key : migration.foreignKeys()) {
+                    if (!hasForeignKey(key.table(), key.name())) {
+                        execute(key.sql());
+                    }
                 }
             }
             for (Index index : migration.indexes()) {
@@ -2508,6 +2534,62 @@ public final class JdbcAgentStore implements AutoCloseable {
         } finally {
             connection.setAutoCommit(autoCommit);
         }
+    }
+
+    /** 将通用迁移语句按当前数据库方言（SQLite / MySQL / PostgreSQL / H2）安全执行。 */
+    private void executeMigrationStatement(String rawSql, List<ForeignKey> foreignKeys) throws SQLException {
+        String trimmed = rawSql.trim();
+        Matcher addColumn = ADD_COLUMN_IF_NOT_EXISTS.matcher(trimmed);
+        if (addColumn.matches()) {
+            SqlSchemaHelper.addColumnIfAbsent(
+                    connection, dialect, addColumn.group(1), addColumn.group(2), addColumn.group(3));
+            return;
+        }
+        Matcher createIndex = CREATE_INDEX_IF_NOT_EXISTS.matcher(trimmed);
+        if (createIndex.matches()) {
+            String unique = createIndex.group(1) == null ? "" : "UNIQUE ";
+            String indexName = createIndex.group(2);
+            String tableName = createIndex.group(3);
+            String columns = createIndex.group(4);
+            if (!SqlSchemaHelper.indexExists(connection, tableName, indexName)) {
+                execute("CREATE " + unique + "INDEX " + indexName + " ON " + tableName + "(" + columns + ")");
+            }
+            return;
+        }
+        if (dialect.type() == DatabaseType.MYSQL && trimmed.toUpperCase(Locale.ROOT).startsWith("DROP INDEX IF EXISTS ")) {
+            String indexName = trimmed.substring("DROP INDEX IF EXISTS ".length()).trim();
+            if (SqlSchemaHelper.indexExists(connection, "agent_incident_retrospective", indexName)) {
+                execute("DROP INDEX " + indexName + " ON agent_incident_retrospective");
+            }
+            return;
+        }
+        String adapted = SqlSchemaHelper.adaptDdl(trimmed, dialect);
+        if (!dialect.supportsAlterAddConstraint() && !foreignKeys.isEmpty()) {
+            adapted = inlineForeignKeysForSqlite(adapted, foreignKeys);
+        }
+        execute(adapted);
+    }
+
+    /** SQLite 不支持 ALTER TABLE ADD CONSTRAINT，将本迁移的外键内联到 CREATE TABLE 以完整保留 ON DELETE CASCADE。 */
+    private static String inlineForeignKeysForSqlite(String ddl, List<ForeignKey> foreignKeys) {
+        Matcher tableMatcher = CREATE_TABLE_NAME.matcher(ddl);
+        if (!tableMatcher.find() || !ddl.endsWith(")")) {
+            return ddl;
+        }
+        String table = tableMatcher.group(1);
+        StringBuilder clauses = new StringBuilder();
+        for (ForeignKey key : foreignKeys) {
+            if (key.table().equalsIgnoreCase(table)) {
+                Matcher fkMatcher = FK_CLAUSE.matcher(key.sql());
+                if (fkMatcher.find()) {
+                    clauses.append(", ").append(fkMatcher.group());
+                }
+            }
+        }
+        if (clauses.isEmpty()) {
+            return ddl;
+        }
+        return ddl.substring(0, ddl.length() - 1) + clauses + ")";
     }
 
     /**

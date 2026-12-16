@@ -78,16 +78,30 @@ public class AgentRuntimeConfiguration {
     private static final int TASK_CAPACITY = 200;
     private static final int ACTION_CAPACITY = 200;
 
-    /** Agent 存储：没配记录库路径时用内存，单测不用落盘。 */
+    /** Agent 存储：优先读取 rover.admin.storage.*，未配置时回退 rover.admin.log-store-path；都为空时用内存，单测不用落盘。 */
     @Bean(destroyMethod = "close")
-    public AgentStore agentStore(@Value("${rover.admin.log-store-path:}") String logStorePath,
-                                 @Value("${rover.agent.production-mode:false}") boolean productionMode) {
-        if (logStorePath == null || logStorePath.isBlank()) {
-            if (productionMode) { throw new IllegalStateException("生产模式必须配置持久 H2，禁止回退内存"); }
+    public AgentStore agentStore(
+            @Value("${rover.admin.storage.type:}") String storageType,
+            @Value("${rover.admin.storage.path:}") String storagePath,
+            @Value("${rover.admin.storage.url:}") String storageUrl,
+            @Value("${rover.admin.storage.username:}") String storageUsername,
+            @Value("${rover.admin.storage.password:}") String storagePassword,
+            @Value("${rover.admin.storage.max-pool-size:0}") int maxPoolSize,
+            @Value("${rover.admin.log-store-path:}") String logStorePath,
+            @Value("${rover.agent.production-mode:false}") boolean productionMode) {
+        String effectivePath = (storagePath != null && !storagePath.isBlank()) ? storagePath : logStorePath;
+        boolean hasPath = effectivePath != null && !effectivePath.isBlank();
+        boolean hasUrl = storageUrl != null && !storageUrl.isBlank();
+        if (!hasPath && !hasUrl) {
+            if (productionMode) {
+                throw new IllegalStateException("生产模式必须配置持久化存储（SQLite / MySQL / PostgreSQL / H2），禁止回退内存");
+            }
             return AgentStore.memory(SESSION_CAPACITY, INCIDENT_CAPACITY, MESSAGE_CAPACITY, TASK_CAPACITY,
                     ACTION_CAPACITY);
         }
-        return AgentStore.file(logStorePath);
+        com.rover.common.db.DatabaseConfig dbConfig = com.rover.common.db.DatabaseConfig.resolve(
+                storageType, effectivePath, storageUrl, storageUsername, storagePassword, maxPoolSize);
+        return AgentStore.open(dbConfig);
     }
 
     @Bean

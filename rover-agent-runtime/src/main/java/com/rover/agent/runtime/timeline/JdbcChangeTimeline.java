@@ -57,8 +57,12 @@ public final class JdbcChangeTimeline {
         synchronized (monitor) {
             transaction(() -> {
                 for (ChangeEvent event : events) { insert(namespace, event, event.eventId()); }
-                update("MERGE INTO agent_timeline_source(resource_namespace,source_id,payload_json) KEY(resource_namespace,source_id) VALUES(?,?,?)",
-                        namespace, source, encode(baseline));
+                String payload = encode(baseline);
+                if (update("UPDATE agent_timeline_source SET payload_json=? WHERE resource_namespace=? AND source_id=?",
+                        payload, namespace, source) == 0) {
+                    update("INSERT INTO agent_timeline_source(resource_namespace,source_id,payload_json) VALUES(?,?,?)",
+                            namespace, source, payload);
+                }
                 return null;
             });
         }
@@ -99,8 +103,10 @@ public final class JdbcChangeTimeline {
     public List<ChangeEvent> routeHistory(String namespace, String path, long toMillis) {
         synchronized (monitor) {
             return select("SELECT e.payload_json FROM agent_change_event e WHERE e.resource_namespace=? AND e.source_id='rover.routes' "
-                            + "AND e.range_from<=? AND (e.route_id=? OR e.route_prefix=? OR (e.route_prefix='/' AND LEFT(?,1)='/') OR LEFT(?,LENGTH(e.route_prefix)+1)=CONCAT(e.route_prefix,'/')) "
-                            + "ORDER BY e.range_to DESC,e.event_id DESC LIMIT 1001", ChangeEvent.class, namespace, toMillis, path, path, path, path);
+                            + "AND e.range_from<=? AND (e.route_id=? OR e.route_prefix=? "
+                            + "OR (e.route_prefix='/' AND SUBSTR(?,1,1)='/') "
+                            + "OR (e.route_prefix<>'' AND SUBSTR(?,1,LENGTH(e.route_prefix))=e.route_prefix AND SUBSTR(?,LENGTH(e.route_prefix)+1,1)='/')) "
+                            + "ORDER BY e.range_to DESC,e.event_id DESC LIMIT 1001", ChangeEvent.class, namespace, toMillis, path, path, path, path, path);
         }
     }
 
@@ -110,8 +116,10 @@ public final class JdbcChangeTimeline {
             List<Object> args = new ArrayList<>(List.of(namespace, range.fromMillis(), range.toMillis(), range.fromMillis(), range.toMillis()));
             switch (target.type()) {
                 case ROUTE -> {
-                    predicate = "(e.route_id=? OR e.route_prefix=? OR (e.route_prefix='/' AND LEFT(?,1)='/') OR (e.route_prefix<>'' AND LEFT(?,LENGTH(e.route_prefix)+1)=CONCAT(e.route_prefix,'/')))";
-                    args.add(target.value()); args.add(target.value()); args.add(target.value()); args.add(target.value());
+                    predicate = "(e.route_id=? OR e.route_prefix=? "
+                            + "OR (e.route_prefix='/' AND SUBSTR(?,1,1)='/') "
+                            + "OR (e.route_prefix<>'' AND SUBSTR(?,1,LENGTH(e.route_prefix))=e.route_prefix AND SUBSTR(?,LENGTH(e.route_prefix)+1,1)='/'))";
+                    args.add(target.value()); args.add(target.value()); args.add(target.value()); args.add(target.value()); args.add(target.value());
                 }
                 case SERVICE -> { predicate = link("SERVICE"); args.add(target.value()); }
                 case INSTANCE -> { predicate = "(" + link("INSTANCE") + " OR " + link("HOST") + ")"; args.add(target.value()); args.add(target.value()); }
@@ -154,8 +162,8 @@ public final class JdbcChangeTimeline {
             }
         } catch (SQLException e) { throw failure(e); }
     }
-    private void update(String sql, Object... args) {
-        try (var ps = connection.prepareStatement(sql)) { bind(ps, args); ps.executeUpdate(); }
+    private int update(String sql, Object... args) {
+        try (var ps = connection.prepareStatement(sql)) { bind(ps, args); return ps.executeUpdate(); }
         catch (SQLException e) { throw failure(e); }
     }
     private static void bind(PreparedStatement ps, Object... args) throws SQLException {

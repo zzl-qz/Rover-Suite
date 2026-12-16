@@ -419,8 +419,8 @@ class JdbcAgentStoreTest {
         }
 
         // 模拟"迁移记录丢了但表还在"：MySQL 的 DDL 不能回滚，重跑必须照样通过。
-        try (Connection connection = DriverManager.getConnection(
-                "jdbc:h2:file:" + path + ";DB_CLOSE_DELAY=0;AUTO_SERVER=TRUE", "sa", "");
+        try (Connection connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                com.rover.common.db.DatabaseConfig.sqlite(path));
              Statement statement = connection.createStatement()) {
             statement.executeUpdate("DELETE FROM agent_schema_migrations");
         }
@@ -631,8 +631,8 @@ class JdbcAgentStoreTest {
         try (JdbcAgentStore first = new JdbcAgentStore(path)) {
             assertEquals(26, first.schemaVersion());
         }
-        try (Connection connection = DriverManager.getConnection(
-                "jdbc:h2:file:" + path + ";DB_CLOSE_DELAY=0;AUTO_SERVER=TRUE", "sa", "");
+        try (Connection connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                com.rover.common.db.DatabaseConfig.sqlite(path));
              Statement statement = connection.createStatement()) {
             statement.executeUpdate("DELETE FROM agent_schema_migrations WHERE version=18");
         }
@@ -659,8 +659,8 @@ class JdbcAgentStoreTest {
         try (JdbcAgentStore first = new JdbcAgentStore(path)) {
             openSession(first, session("s1"), incident("i1", "s1"));
         }
-        try (Connection connection = DriverManager.getConnection(
-                "jdbc:h2:file:" + path + ";DB_CLOSE_DELAY=0;AUTO_SERVER=TRUE", "sa", "");
+        try (Connection connection = com.rover.common.db.RoverDataSource.openDirectConnection(
+                com.rover.common.db.DatabaseConfig.sqlite(path));
              Statement statement = connection.createStatement()) {
             statement.executeUpdate("ALTER TABLE agent_incident DROP COLUMN triggered_by");
             statement.executeUpdate("DELETE FROM agent_schema_migrations WHERE version >= 6");
@@ -790,6 +790,21 @@ class JdbcAgentStoreTest {
             assertEquals(TargetType.INSTANCE, reloaded.type());
             assertEquals("10.0.0.1:8080", reloaded.value());
             assertFalse(store.tasks().findByIncidentId("none").iterator().hasNext());
+        }
+    }
+
+    @Test
+    void legacyH2ModeRemainsCompatibleWithAllMigrations() throws Exception {
+        String path = tempPath("rover-agent-h2-compat");
+        com.rover.common.db.DatabaseConfig h2 = com.rover.common.db.DatabaseConfig.h2(path);
+        try (JdbcAgentStore first = new JdbcAgentStore(h2)) {
+            first.sessions().save(session("s-h2"));
+            first.tasks().save(new TaskView("t-h2", "s-h2", null, TaskStatus.PENDING, null, "",
+                    ResourceTarget.route("/api/h2"), "H2 兼容测试", 1L, 0L, List.of(), null, null, null));
+        }
+        try (JdbcAgentStore second = new JdbcAgentStore(h2)) {
+            assertEquals("alice", second.sessions().find("s-h2").orElseThrow().userId());
+            assertEquals(ResourceTarget.route("/api/h2"), second.tasks().find("t-h2").orElseThrow().target());
         }
     }
 }
