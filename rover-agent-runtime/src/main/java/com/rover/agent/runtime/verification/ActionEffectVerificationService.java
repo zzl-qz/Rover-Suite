@@ -51,8 +51,12 @@ public final class ActionEffectVerificationService {
     ActionEffectVerificationService(AgentActionRepository actions, AgentSessionRepository sessions,
             ActionEffectVerificationRepository verifications, MetricReadPort metrics, TimelineReadPort timeline,
             BusinessEffectEvaluator evaluator) {
-        this.actions = actions; this.sessions = sessions; this.verifications = verifications;
-        this.metrics = metrics; this.timeline = timeline; this.evaluator = evaluator;
+        this.actions = actions;
+        this.sessions = sessions;
+        this.verifications = verifications;
+        this.metrics = metrics;
+        this.timeline = timeline;
+        this.evaluator = evaluator;
     }
 
     public ActionEffectVerificationRepository repository() { return verifications; }
@@ -79,22 +83,38 @@ public final class ActionEffectVerificationService {
     }
 
     private void poll(int batchSize) {
-        if (stopped.get()) { return; }
+        if (stopped.get()) {
+            return;
+        }
         try {
             for (ActionEffectVerification item : verifications.due(System.currentTimeMillis(), batchSize)) {
                 String key = item.actionId() + "|" + item.phase();
-                if (!inFlight.add(key)) { continue; }
-                try { runDue(item, System.currentTimeMillis()); }
-                catch (RuntimeException failure) { log.warn("Business effect window retained for retry: action={} phase={}", item.actionId(), item.phase(), failure); }
-                finally { inFlight.remove(key); }
+                if (!inFlight.add(key)) {
+                    continue;
+                }
+                try {
+                    runDue(item, System.currentTimeMillis());
+                } catch (RuntimeException failure) {
+                    log.warn("Business effect window retained for retry: action={} phase={}",
+                            item.actionId(), item.phase(), failure);
+                } finally {
+                    inFlight.remove(key);
+                }
             }
-        } catch (RuntimeException failure) { log.error("Business effect scheduler read failed; retrying on next poll", failure); }
+        } catch (RuntimeException failure) {
+            log.error("Business effect scheduler read failed; retrying on next poll", failure);
+        }
     }
 
     /** Called after a control-plane apply or compensation is durably confirmed. */
     public void schedule(AgentAction action, ActionEffectVerification.Phase phase, long nowMillis) {
-        if (!ready(action, phase)) { return; }
-        if (action.plan() == null || action.plan().verificationSpec().mode() != RemediationPlan.VerificationMode.BUSINESS_EFFECT) { return; }
+        if (!ready(action, phase)) {
+            return;
+        }
+        if (action.plan() == null
+                || action.plan().verificationSpec().mode() != RemediationPlan.VerificationMode.BUSINESS_EFFECT) {
+            return;
+        }
         RemediationPlan.BusinessEffectSpec spec = action.plan().verificationSpec().businessEffect();
         ActionEffectVerification existing = verifications.find(action.actionId(), phase).orElse(null);
         if (existing != null) { return; }
@@ -169,7 +189,8 @@ public final class ActionEffectVerificationService {
                     verification.planVersion(), verification.planHash(), ActionEffectVerification.State.OBSERVING,
                     ActionEffectVerification.Outcome.PENDING, verification.baselineAtMillis(), appliedAt, windowTo,
                     verification.deadlineAtMillis(), verification.windowsSeen(), verification.consecutiveRecoveredWindows(),
-                    baseline, verification.latestValues(), verification.windows(), verification.limitations(), verification.version());
+                    baseline, verification.latestValues(), verification.windows(),
+                    verification.limitations(), verification.version());
             return verifications.save(waiting);
         }
         TimelineCheck timelineCheck = contamination(action, session, windowFrom, windowTo);
@@ -228,11 +249,13 @@ public final class ActionEffectVerificationService {
                     || window.outcome() == ActionEffectVerification.Outcome.IMPROVED
                     ? ActionEffectVerification.Outcome.IMPROVED : ActionEffectVerification.Outcome.NOT_RECOVERED;
         }
-        ActionEffectVerification next = new ActionEffectVerification(old.actionId(), old.phase(), old.planVersion(), old.planHash(),
+        ActionEffectVerification next = new ActionEffectVerification(
+                old.actionId(), old.phase(), old.planVersion(), old.planHash(),
                 finalState ? ActionEffectVerification.State.COMPLETE : ActionEffectVerification.State.OBSERVING, outcome,
                 old.baselineAtMillis(), old.appliedAtMillis() == 0 ? now : old.appliedAtMillis(),
                 finalState ? 0 : Math.addExact(window.toMillis(), spec.windowMillis()), old.deadlineAtMillis(),
-                seen, consecutive, baseline, window.values(), windows, merge(old.limitations(), window.limitations()), old.version());
+                seen, consecutive, baseline, window.values(), windows,
+                merge(old.limitations(), window.limitations()), old.version());
         return verifications.save(next);
     }
 
@@ -240,7 +263,8 @@ public final class ActionEffectVerificationService {
         return complete(old, ActionEffectVerification.Outcome.MISSING_DATA, reason);
     }
 
-    private ActionEffectVerification complete(ActionEffectVerification old, ActionEffectVerification.Outcome outcome, String reason) {
+    private ActionEffectVerification complete(ActionEffectVerification old,
+                                              ActionEffectVerification.Outcome outcome, String reason) {
         return verifications.save(new ActionEffectVerification(old.actionId(), old.phase(), old.planVersion(), old.planHash(),
                 ActionEffectVerification.State.COMPLETE, outcome, old.baselineAtMillis(), old.appliedAtMillis(), 0,
                 old.deadlineAtMillis(), old.windowsSeen(), old.consecutiveRecoveredWindows(), old.baselineValues(),
@@ -263,7 +287,8 @@ public final class ActionEffectVerificationService {
         try {
             if (timeline == null) { return new TimelineCheck(false, List.of(), List.of("未配置同期变更时间线")); }
             var context = new InvestigationContext(action.taskId(), action.incidentId(), session.scope(),
-                    action.resourceRef().controlTargetId(), session.targetNamespace(), ResourceTarget.route(action.businessPrefix()),
+                    action.resourceRef().controlTargetId(), session.targetNamespace(),
+                    ResourceTarget.route(action.businessPrefix()),
                     new TimeRange(from, to), Map.of(), "LIVE_EXECUTION_VERIFICATION_V1");
             var result = timeline.query(new TimelineQuery(context, new ResourceTarget(TargetType.ROUTE, action.routeId()),
                     new TimeRange(from, to), 100));
@@ -274,9 +299,13 @@ public final class ActionEffectVerificationService {
                 return new TimelineCheck(false, List.of(), merge(incomplete,
                         result.truncated() ? List.of("同期变更时间线已截断") : List.of()));
             }
-            List<String> changes = result.events().stream().filter(event -> event.sourceId().startsWith("release:")
-                    || Set.of("ROUTE_CHANGED", "ROUTE_APPEARED", "ROUTE_REMOVED", "ROUTE_CHANGES", "ROUTE_APPEARS", "ROUTE_REMOVES").contains(event.kind()))
-                    .map(event -> event.kind() + " from " + event.sourceId() + " at " + event.occurrenceRange()).toList();
+            Set<String> routeChangeKinds = Set.of(
+                    "ROUTE_CHANGED", "ROUTE_APPEARED", "ROUTE_REMOVED",
+                    "ROUTE_CHANGES", "ROUTE_APPEARS", "ROUTE_REMOVES");
+            List<String> changes = result.events().stream()
+                    .filter(event -> event.sourceId().startsWith("release:") || routeChangeKinds.contains(event.kind()))
+                    .map(event -> event.kind() + " from " + event.sourceId() + " at " + event.occurrenceRange())
+                    .toList();
             List<String> limits = result.limitations().stream()
                     .filter(item -> item.contains("未接入或未推送的发布不可见")
                             || item.contains("空列表不证明没有发布或变更"))
@@ -289,7 +318,9 @@ public final class ActionEffectVerificationService {
 
     private record TimelineCheck(boolean available, List<String> changes, List<String> limitations) { }
     private static List<String> merge(List<String> left, List<String> right) {
-        java.util.LinkedHashSet<String> all = new java.util.LinkedHashSet<>(left); all.addAll(right); return List.copyOf(all);
+        java.util.LinkedHashSet<String> all = new java.util.LinkedHashSet<>(left);
+        all.addAll(right);
+        return List.copyOf(all);
     }
     private static String safe(Throwable failure) {
         String message = failure.getMessage();

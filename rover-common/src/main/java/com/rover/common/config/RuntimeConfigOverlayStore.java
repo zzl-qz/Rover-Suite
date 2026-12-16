@@ -84,9 +84,12 @@ public class RuntimeConfigOverlayStore {
             // A crash during serialization therefore leaves the previous valid file intact.
             byte[] bytes = JsonCodec.toPrettyJson(rows).getBytes(StandardCharsets.UTF_8);
             temporary = Files.createTempFile(parent, target.getFileName().toString() + ".", ".tmp");
-            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            try (FileChannel channel = FileChannel.open(
+                    temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
                 ByteBuffer buffer = ByteBuffer.wrap(bytes);
-                while (buffer.hasRemaining()) { channel.write(buffer); }
+                while (buffer.hasRemaining()) {
+                    channel.write(buffer);
+                }
                 channel.force(true);
             }
             try {

@@ -37,8 +37,13 @@ public final class OpsJournal {
         this.identifier = identifier;
     }
 
-    public OpsJournal scoped(String namespace) { return new OpsJournal(logStore, namespace); }
-    public OpsJournal identified(java.util.function.Function<String,String> identifier) { return new OpsJournal(logStore, namespace, identifier); }
+    public OpsJournal scoped(String namespace) {
+        return new OpsJournal(logStore, namespace);
+    }
+
+    public OpsJournal identified(java.util.function.Function<String, String> identifier) {
+        return new OpsJournal(logStore, namespace, identifier);
+    }
     public String identity(String resourceKey) {
         if (resourceKey == null || resourceKey.isBlank()) { return null; }
         try {
@@ -105,7 +110,8 @@ public final class OpsJournal {
                 String identity = identity(note.resourceKey());
                 if (identity == null || (expectedIdentity != null && !expectedIdentity.equals(identity))) { return; }
                 logStore.saveNote(new ResourceNote(identity, note.symptom(), note.rootCause(),
-                        note.usefulSteps(), note.pitfalls(), note.sourceSessionId(), note.sourceTaskId(), note.updatedAtMillis()));
+                        note.usefulSteps(), note.pitfalls(), note.sourceSessionId(),
+                        note.sourceTaskId(), note.updatedAtMillis()));
             }
         } catch (RuntimeException ex) {
             log.warn("写入资源笔记失败", ex);

@@ -188,7 +188,8 @@ public final class ToolLoopService {
             if (judged != null) {
                 task.step(AgentStepType.DIAGNOSIS, "假设判定", StepStatus.COMPLETED,
                         InvestigationRules.describeVerdicts(judged.hypotheses()));
-                answer = new com.rover.agent.core.investigation.DiagnosticReport(tools.evidence(), judged.hypotheses()).renderDefault();
+                answer = new com.rover.agent.core.investigation.DiagnosticReport(
+                        tools.evidence(), judged.hypotheses()).renderDefault();
                 if (!tools.actionAttempted() && tools.hasActionCapability()) {
                     var decision = tools.proposeEvidenceGatedPlan(judged);
                     task.step(AgentStepType.ACTION_PROPOSAL, "处置计划准入",
@@ -204,7 +205,8 @@ public final class ToolLoopService {
             // 结论已成型：这条路径没有规划轮数，取数次数就是它的进度；恢复点记下来，
             // 「已经答到哪一步」在库里是确定的，而不是重启后只剩一句失败。
             task.checkpoint(CheckpointStage.SYNTHESIS_COMPLETED, 0, tools.callCount(), null);
-            task.complete(new InvestigationReport(answer, judged == null ? Confidence.MEDIUM : judged.confidence(), tools.evidence(),
+            Confidence confidence = judged == null ? Confidence.MEDIUM : judged.confidence();
+            task.complete(new InvestigationReport(answer, confidence, tools.evidence(),
                     tools.limitations(), judged == null ? List.of() : judged.hypotheses(), null));
         } catch (Exception ex) {
             if (task.cancelled()) {

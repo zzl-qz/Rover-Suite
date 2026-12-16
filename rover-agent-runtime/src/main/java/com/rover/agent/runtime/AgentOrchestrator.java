@@ -84,9 +84,15 @@ public final class AgentOrchestrator {
         this.dialogue = new DialogueCards(sessions, messages, tasks);
         investigations.handler("DIALOGUE", (task, payload) -> {
             try {
-                resolveAndRun(task, new com.fasterxml.jackson.databind.ObjectMapper()
-                        .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false).readValue(payload, AgentRequestOptions.class));
-            } catch (com.fasterxml.jackson.core.JsonProcessingException ex) { throw new IllegalArgumentException("对话 Job 输入损坏", ex); }
+                AgentRequestOptions options = new com.fasterxml.jackson.databind.ObjectMapper()
+                        .configure(
+                                com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                                false)
+                        .readValue(payload, AgentRequestOptions.class);
+                resolveAndRun(task, options);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
+                throw new IllegalArgumentException("对话 Job 输入损坏", ex);
+            }
         });
     }
 
@@ -110,7 +116,8 @@ public final class AgentOrchestrator {
         }
         String capped = named.length() > MAX_TITLE_LENGTH ? named.substring(0, MAX_TITLE_LENGTH) : named;
         return save(new Session(session.sessionId(), session.userId(), capped, session.activeIncidentId(),
-                session.status(), session.createdAtMillis(), session.lastActiveAtMillis(), session.incidentIds()).withScope(session.scope(), session.targetNamespace()));
+                session.status(), session.createdAtMillis(), session.lastActiveAtMillis(), session.incidentIds())
+                .withScope(session.scope(), session.targetNamespace()));
     }
 
     /** 当前用户的会话列表；不属于该用户的会话不可见。 */
@@ -172,7 +179,8 @@ public final class AgentOrchestrator {
             return Optional.empty();
         }
         if (tasks.durableEvents()) {
-            return Optional.of(com.rover.agent.runtime.task.DurableTaskEvents.subscribe(tasks, view.get(), afterEventId, subscriber));
+            return Optional.of(com.rover.agent.runtime.task.DurableTaskEvents.subscribe(
+                    tasks, view.get(), afterEventId, subscriber));
         }
         return investigations.subscribeEvents(taskId, subscriber);
     }
@@ -468,7 +476,8 @@ public final class AgentOrchestrator {
         }
         String title = asked.length() > MAX_TITLE_LENGTH ? asked.substring(0, MAX_TITLE_LENGTH) : asked;
         return save(new Session(session.sessionId(), session.userId(), title, session.activeIncidentId(),
-                session.status(), session.createdAtMillis(), session.lastActiveAtMillis(), session.incidentIds()).withScope(session.scope(), session.targetNamespace()));
+                session.status(), session.createdAtMillis(), session.lastActiveAtMillis(), session.incidentIds())
+                .withScope(session.scope(), session.targetNamespace()));
     }
 
     /**
