@@ -263,3 +263,15 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 | **改 Ops Agent 只读取数能力** | `rover-agent-core/.../capability/CapabilityExecutor.java` → `GatewayTopologyCapabilityReader` / `ObservabilityCapabilityReader` / `HistoryAndTelemetryCapabilityReader` |
 | **改 Ops Agent 受控变更审批与执行** | `rover-agent-runtime/.../action/AgentActionService.java` → `ActionProposalCoordinator` / `ActionApprovalCoordinator` / `ActionExecutionCoordinator` / `ActionCertificationCoordinator` |
 | **改 Ops Agent JDBC 持久化或迁移** | `rover-agent-runtime/.../repository/JdbcAgentStore.java`、`AgentJdbcTemplate.java`、`AgentSchemaMigrations.java`、`AgentSchemaGovernanceMigrations.java` |
+
+---
+
+## 9. 可读性底线护栏（离线可用）
+
+根目录 [`pom.xml`](../pom.xml) 已集成 `maven-checkstyle-plugin` 与 [`config/checkstyle/checkstyle.xml`](../config/checkstyle/checkstyle.xml)，在 `validate` 阶段自动检查所有主源码（`src/main/java`）：
+
+- 禁止单行堆叠多条语句（`OneStatementPerLine`）
+- 单行最大长度 `135` 字符（`LineLength`）
+- 单文件最大行数 `750` 行（`FileLength`）
+
+随时可在根目录单独运行离线校验：`mvn -o checkstyle:check`。

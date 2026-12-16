@@ -14,7 +14,8 @@ dependency-reduced-pom.xml
 # 注意：只锚定仓库根与各模块根下的运行时 config/（如 config/、rover-admin/config/），
 # 不能写无锚定的 config/ —— 那会连 src 里的 Java 源码包 com/rover/admin/config/ 一起忽略，
 # 新增的配置类会静默不进版本库（IDEA 里文件名变橄榄黄）。
-/config/
+/config/*
+!/config/checkstyle/
 /*/config/
 
 # ===== 日志文件 =====
