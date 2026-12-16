@@ -33,15 +33,33 @@ public record ChangeEvent(String eventId, ResourceScope scope, String controlTar
 
     public Map<String, Object> json() {
         Map<String, Object> result = new java.util.LinkedHashMap<>();
-        result.put("eventId", eventId); result.put("sourceId", sourceId); result.put("sourceEventId", sourceEventId);
-        result.put("scope", Map.of("organizationId", scope.organizationId(), "teamId", scope.teamId(), "environmentId", scope.environmentId()));
-        result.put("controlTargetId", controlTargetId); result.put("kind", kind); result.put("occurredAtMillis", occurredAtMillis);
-        result.put("observedAtMillis", observedAtMillis); result.put("occurrenceRange", Map.of("fromMillis", occurrenceRange.fromMillis(), "toMillis", occurrenceRange.toMillis()));
+        result.put("eventId", eventId);
+        result.put("sourceId", sourceId);
+        result.put("sourceEventId", sourceEventId);
+        result.put("scope", Map.of(
+                "organizationId", scope.organizationId(),
+                "teamId", scope.teamId(),
+                "environmentId", scope.environmentId()));
+        result.put("controlTargetId", controlTargetId);
+        result.put("kind", kind);
+        result.put("occurredAtMillis", occurredAtMillis);
+        result.put("observedAtMillis", observedAtMillis);
+        result.put("occurrenceRange", Map.of(
+                "fromMillis", occurrenceRange.fromMillis(),
+                "toMillis", occurrenceRange.toMillis()));
         Map<String, Object> resource = new java.util.LinkedHashMap<>();
-        resource.put("routeId", subject.routeId()); resource.put("businessPrefix", subject.businessPrefix());
-        resource.put("routeUid", subject.routeUid()); resource.put("generation", subject.generation()); resource.put("services", subject.services());
-        resource.put("group", subject.group()); resource.put("instanceId", subject.instanceId()); resource.put("hostPort", subject.hostPort()); resource.put("component", subject.component());
-        result.put("subject", resource); result.put("facts", facts); result.put("limitations", limitations);
+        resource.put("routeId", subject.routeId());
+        resource.put("businessPrefix", subject.businessPrefix());
+        resource.put("routeUid", subject.routeUid());
+        resource.put("generation", subject.generation());
+        resource.put("services", subject.services());
+        resource.put("group", subject.group());
+        resource.put("instanceId", subject.instanceId());
+        resource.put("hostPort", subject.hostPort());
+        resource.put("component", subject.component());
+        result.put("subject", resource);
+        result.put("facts", facts);
+        result.put("limitations", limitations);
         return java.util.Collections.unmodifiableMap(result);
     }
 
@@ -56,11 +74,17 @@ public record ChangeEvent(String eventId, ResourceScope scope, String controlTar
                     throw new IllegalArgumentException("资源标识过长或包含控制字符");
                 }
             }
-            if (generation < 0 || services.size() > 100 || services.stream().anyMatch(s -> s == null || s.isBlank() || s.length() > 255 || s.chars().anyMatch(Character::isISOControl))) {
+            boolean invalidService = services.stream().anyMatch(service ->
+                    service == null || service.isBlank() || service.length() > 255
+                            || service.chars().anyMatch(Character::isISOControl));
+            if (generation < 0 || services.size() > 100 || invalidService) {
                 throw new IllegalArgumentException("服务关联不合法");
             }
             services = services.stream().distinct().sorted().toList();
         }
-        private static String orEmpty(String text) { return text == null ? "" : text; }
+
+        private static String orEmpty(String text) {
+            return text == null ? "" : text;
+        }
     }
 }

@@ -8,7 +8,9 @@ import java.util.Map;
 public record TimelineSnapshot(TimeRange requestedRange, long observedAtMillis, List<ChangeEvent> events,
                                List<Map<String, Object>> sources, boolean truncated, List<String> limitations) {
     public TimelineSnapshot {
-        events = List.copyOf(events); sources = List.copyOf(sources); limitations = List.copyOf(limitations);
+        events = List.copyOf(events);
+        sources = List.copyOf(sources);
+        limitations = List.copyOf(limitations);
     }
     /** Polling and push sources cannot prove a complete history, including when zero events matched. */
     public EvidenceQuality quality() { return EvidenceQuality.PARTIAL; }

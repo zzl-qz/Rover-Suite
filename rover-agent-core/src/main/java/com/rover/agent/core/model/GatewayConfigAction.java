@@ -7,8 +7,8 @@ import java.util.Objects;
 public record GatewayConfigAction(String actionId, String sessionId, String incidentId, String taskId,
                                   String requestedBy, ConfigActionIntent intent, String intentHash,
                                   String policyVersion, List<ConfigActionApproval> approvals, String operationId,
-                                  String compensatesActionId, ConfigActionStatus status, String errorMessage, long createdAtMillis,
-                                  long updatedAtMillis, long expiresAtMillis, long version) {
+                                  String compensatesActionId, ConfigActionStatus status, String errorMessage,
+                                  long createdAtMillis, long updatedAtMillis, long expiresAtMillis, long version) {
     public GatewayConfigAction(String actionId, String sessionId, String incidentId, String taskId,
             String requestedBy, ConfigActionIntent intent, String intentHash, String policyVersion,
             List<ConfigActionApproval> approvals, String operationId, ConfigActionStatus status,
@@ -19,7 +19,9 @@ public record GatewayConfigAction(String actionId, String sessionId, String inci
     public GatewayConfigAction {
         actionId = required(actionId, "actionId", 64);
         sessionId = required(sessionId, "sessionId", 64);
-        incidentId = optional(incidentId); taskId = optional(taskId); requestedBy = optional(requestedBy);
+        incidentId = optional(incidentId);
+        taskId = optional(taskId);
+        requestedBy = optional(requestedBy);
         compensatesActionId = optional(compensatesActionId);
         Objects.requireNonNull(intent, "intent");
         if (intentHash == null || !intentHash.matches("[0-9a-f]{64}") || !intent.intentHash().equals(intentHash)) {
@@ -48,17 +50,22 @@ public record GatewayConfigAction(String actionId, String sessionId, String inci
     public boolean approvalComplete() { return approvals.size() >= requiredApprovals(); }
     public GatewayConfigAction withVersion(long next) {
         return new GatewayConfigAction(actionId, sessionId, incidentId, taskId, requestedBy, intent, intentHash,
-                policyVersion, approvals, operationId, compensatesActionId, status, errorMessage, createdAtMillis, updatedAtMillis, expiresAtMillis, next);
+                policyVersion, approvals, operationId, compensatesActionId, status, errorMessage,
+                createdAtMillis, updatedAtMillis, expiresAtMillis, next);
     }
+
     public GatewayConfigAction withStatus(ConfigActionStatus next, String error, long atMillis) {
         return new GatewayConfigAction(actionId, sessionId, incidentId, taskId, requestedBy, intent, intentHash,
-                policyVersion, approvals, operationId, compensatesActionId, next, error, createdAtMillis, atMillis, expiresAtMillis, version);
+                policyVersion, approvals, operationId, compensatesActionId, next, error,
+                createdAtMillis, atMillis, expiresAtMillis, version);
     }
+
     public GatewayConfigAction withApproval(ConfigActionApproval approval, ConfigActionStatus next, long atMillis) {
         java.util.ArrayList<ConfigActionApproval> updated = new java.util.ArrayList<>(approvals);
         updated.add(approval);
         return new GatewayConfigAction(actionId, sessionId, incidentId, taskId, requestedBy, intent, intentHash,
-                policyVersion, updated, operationId, compensatesActionId, next, null, createdAtMillis, atMillis, expiresAtMillis, version);
+                policyVersion, updated, operationId, compensatesActionId, next, null,
+                createdAtMillis, atMillis, expiresAtMillis, version);
     }
     public void requireSameIntent(GatewayConfigAction previous) {
         if (!actionId.equals(previous.actionId) || !sessionId.equals(previous.sessionId)

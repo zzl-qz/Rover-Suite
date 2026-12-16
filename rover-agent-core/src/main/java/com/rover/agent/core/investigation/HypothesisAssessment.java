@@ -21,7 +21,8 @@ public final class HypothesisAssessment {
                     .filter(e -> sameTarget(input, e))
                     .filter(e -> !item.id().equals("H6") || input.routeUpstreams() == null
                             || e.metadata().get("hostPort") == null || input.routeUpstreams().stream().anyMatch(row ->
-                            e.metadata().get("hostPort").equals(row.hostPort()) && row.windowRequests() >= InvestigationRules.MIN_INSTANCE_SAMPLE
+                            e.metadata().get("hostPort").equals(row.hostPort())
+                                    && row.windowRequests() >= InvestigationRules.MIN_INSTANCE_SAMPLE
                                     && (item.status() != Verdict.CONFIRMED || row.status5xx() > 0)))
                     .filter(HypothesisAssessment::usable).map(Evidence::evidenceId).distinct().toList();
             Verdict status = ids.isEmpty() ? Verdict.UNKNOWN : item.status();
@@ -36,8 +37,10 @@ public final class HypothesisAssessment {
         if (!causeObserved) {
             List<String> changes = evidence.stream().filter(HypothesisAssessment::usable).filter(e -> sameTarget(input, e))
                     .filter(e -> "rover.change-timeline".equals(e.envelope().sourceId()))
-                    .filter(e -> e.envelope().facts().get("events") instanceof List<?> rows && rows.stream().anyMatch(raw ->
-                            raw instanceof java.util.Map<?, ?> row && row.get("kind") instanceof String kind && !kind.endsWith("_BASELINE")))
+                    .filter(e -> e.envelope().facts().get("events") instanceof List<?> rows
+                            && rows.stream().anyMatch(raw -> raw instanceof java.util.Map<?, ?> row
+                                    && row.get("kind") instanceof String kind
+                                    && !kind.endsWith("_BASELINE")))
                     .map(Evidence::evidenceId).toList();
             items.add(new Hypothesis("H7", "故障与近期发布或配置、实例变化有关", Verdict.UNKNOWN,
                     "变更记录仅提供关联线索，时间接近不能证明因果关系", List.of("/api/agent/timeline"), changes, List.of(),

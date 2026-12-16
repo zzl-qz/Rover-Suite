@@ -32,9 +32,15 @@ public record ConfigActionIntent(String configKey, String beforeValue, String de
 
     private static boolean binary(String value) { return "0".equals(value) || "1".equals(value); }
     private static boolean validSampleRate(String value) {
-        if (value == null || value.length() > 32) return false;
-        try { double rate = Double.parseDouble(value); return Double.isFinite(rate) && (rate == 0 || rate == 1); }
-        catch (NumberFormatException invalid) { return false; }
+        if (value == null || value.length() > 32) {
+            return false;
+        }
+        try {
+            double rate = Double.parseDouble(value);
+            return Double.isFinite(rate) && (rate == 0 || rate == 1);
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
     }
     private static double decimal(String value) { return Double.parseDouble(value); }
     private static String required(String value, String field, int max) {

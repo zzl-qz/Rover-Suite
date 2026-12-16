@@ -29,14 +29,23 @@ public final class TraceWindowStatistics {
         List<Map<String, Object>> result = new ArrayList<>();
         groups.forEach((id, counts) -> {
             Map<String, Object> row = new LinkedHashMap<>();
-            row.put("routeId", id.routeId); row.put("resourceUid", id.resourceUid); row.put("generation", id.generation);
-            row.put("serviceName", id.service); row.put("group", id.group); row.put("hostPort", id.host);
-            row.put("sampleRequests", counts.requests); row.put("sample5xx", counts.errors);
+            row.put("routeId", id.routeId);
+            row.put("resourceUid", id.resourceUid);
+            row.put("generation", id.generation);
+            row.put("serviceName", id.service);
+            row.put("group", id.group);
+            row.put("hostPort", id.host);
+            row.put("sampleRequests", counts.requests);
+            row.put("sample5xx", counts.errors);
             row.put("sample5xxRate", counts.errors / (double) counts.requests);
-            row.put("statuses", counts.statuses); row.put("responseOrigins", counts.origins);
-            row.put("population", "RETAINED_TRACE_SAMPLE"); result.add(row);
+            row.put("statuses", counts.statuses);
+            row.put("responseOrigins", counts.origins);
+            row.put("population", "RETAINED_TRACE_SAMPLE");
+            result.add(row);
         });
-        result.sort(java.util.Comparator.comparingLong((Map<String, Object> row) -> ((Number) row.get("sample5xx")).longValue()).reversed());
+        result.sort(java.util.Comparator
+                .comparingLong((Map<String, Object> row) -> ((Number) row.get("sample5xx")).longValue())
+                .reversed());
         return List.copyOf(result);
     }
 

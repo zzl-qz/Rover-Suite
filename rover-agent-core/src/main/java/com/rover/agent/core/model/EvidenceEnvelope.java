@@ -69,10 +69,18 @@ public record EvidenceEnvelope(int schemaVersion, String sourceId, String source
 
     @SuppressWarnings("unchecked")
     private static Object immutable(Object value) {
-        if (value instanceof Map<?, ?> map) { return freeze((Map<String, Object>) map); }
-        if (value instanceof List<?> list) { return Collections.unmodifiableList(list.stream().map(EvidenceEnvelope::immutable).toList()); }
-        if (value instanceof Number number) { return new java.math.BigDecimal(number.toString()).stripTrailingZeros(); }
-        if (value == null || value instanceof String || value instanceof Boolean) { return value; }
+        if (value instanceof Map<?, ?> map) {
+            return freeze((Map<String, Object>) map);
+        }
+        if (value instanceof List<?> list) {
+            return Collections.unmodifiableList(list.stream().map(EvidenceEnvelope::immutable).toList());
+        }
+        if (value instanceof Number number) {
+            return new java.math.BigDecimal(number.toString()).stripTrailingZeros();
+        }
+        if (value == null || value instanceof String || value instanceof Boolean) {
+            return value;
+        }
         throw new IllegalArgumentException("证据事实仅允许 JSON 基础类型");
     }
 
@@ -81,7 +89,9 @@ public record EvidenceEnvelope(int schemaVersion, String sourceId, String source
             // 树有序化后采用带类型、长度的编码，避免分隔符或 Map 插入顺序造成歧义。
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(canonical(value).getBytes(StandardCharsets.UTF_8)));
-        } catch (java.security.NoSuchAlgorithmException ex) { throw new IllegalStateException(ex); }
+        } catch (java.security.NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
+        }
     }
 
     private static String canonical(Object value) {
@@ -91,7 +101,8 @@ public record EvidenceEnvelope(int schemaVersion, String sourceId, String source
             return out.append(';').toString();
         }
         if (value instanceof List<?> list) {
-            StringBuilder out = new StringBuilder("l"); list.forEach(v -> out.append(canonical(v)));
+            StringBuilder out = new StringBuilder("l");
+            list.forEach(v -> out.append(canonical(v)));
             return out.append(';').toString();
         }
         String text = String.valueOf(value);
