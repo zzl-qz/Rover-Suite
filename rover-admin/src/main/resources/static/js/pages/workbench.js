@@ -33,6 +33,9 @@
         data() {
             return {
                 wbSessions: [],
+                wbSessionSearch: '',
+                wbSideTab: 'inspect',
+                wbSideOpen: true,
                 wbActiveSessionId: '',
                 wbSession: null,
                 wbMessages: [],

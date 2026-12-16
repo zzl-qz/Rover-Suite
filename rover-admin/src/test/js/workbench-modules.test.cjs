@@ -67,10 +67,10 @@ test('workbench modules satisfy line caps, zero XSS sinks, and unique composed e
             seenMethods.add(key);
         }
     }
-    assert.equal(Object.keys(page.data()).length, 54);
+    assert.equal(Object.keys(page.data()).length, 57);
     assert.equal(Object.keys(page.computed).length, 7);
     assert.equal(Object.keys(page.watch).length, 4);
-    assert.equal(Object.keys(page.methods).length, 134);
+    assert.equal(Object.keys(page.methods).length, 137);
 });
 
 test('helpers module formats durations, diff tables, progress states, and request context', () => {
@@ -102,6 +102,15 @@ test('helpers module formats durations, diff tables, progress states, and reques
     const ctx = state.wbRequestContext();
     assert.equal(ctx.path, '/api/orders');
     assert.ok(ctx.toMillis > ctx.fromMillis);
+    assert.equal(state.wbContextSummary(), '路径 /api/orders · 自定义时间窗');
+    state.wbClearContext();
+    assert.equal(state.wbContextSummary(), '');
+    assert.equal(state.wbStorageLabel({ persistent: true, storageType: 'SQLITE' }), 'SQLITE 持久运行');
+    assert.equal(state.wbStorageLabel({ persistent: false }), '内存模式');
+
+    state.routes = [{ businessPrefix: '/api/orders', targets: [{ serviceName: 'order-service', group: 'v1' }, { serviceName: 'order-service', group: 'v2' }] }];
+    assert.equal(state.wbExamples.length, 4);
+    assert.ok(state.wbExamples[2].text.includes('/api/orders'));
 });
 
 test('stream module handles SSE lifecycle, thinking/analysis deltas, action proposal refresh, and reconnect backoff', async () => {

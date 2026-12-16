@@ -800,20 +800,23 @@
             <section v-if="page === 'workbench'" class="page">
                 <div v-if="wbError" class="banner warn">{{ wbError }}</div>
 
-                <div class="wb-grid">
-                    <!-- 左栏：会话列表 -->
+                <div class="wb-grid" :class="{ 'side-collapsed': !wbSideOpen }">
+                    <!-- 左栏：全高会话侧栏 + 搜索 -->
                     <div class="wb-col wb-col-left">
-                        <div class="card">
-                            <div class="card-head">
+                        <div class="wb-panel">
+                            <div class="wb-panel-head">
                                 <h2>会话</h2>
-                                <button class="btn mini ml-auto" @click="wbNewSession" :disabled="wbSending">新建会话</button>
+                                <span v-if="wbSessions.length" class="badge comp">{{ wbSessions.length }}</span>
+                                <button class="btn mini primary ml-auto" @click="wbNewSession" :disabled="wbSending">+ 新建</button>
                             </div>
-                            <div class="banner tip slim">
-                                <span>会话、原话、事件与调查过程都写在本机记录库里，重启后还在：历史会话可以直接打开回看，追问会接着它的事件走。</span>
+                            <div v-if="wbSessions.length" class="wb-search-box">
+                                <input v-model="wbSessionSearch" class="wb-search-input" placeholder="筛选历史会话...">
                             </div>
-                            <div v-if="!wbSessions.length" class="empty slim">
-                                还没有会话。
-                                <div class="empty-hint">直接提问会自动开一个会话。</div>
+                            <div v-if="!wbSessions.length" class="empty slim" style="margin:12px;">
+                                还没有会话，直接提问会自动创建。
+                            </div>
+                            <div v-else-if="!wbSessionGroups.length" class="empty slim" style="margin:12px;">
+                                没有匹配的会话。
                             </div>
                             <div v-else class="wb-sessions">
                                 <template v-for="group in wbSessionGroups" :key="group.key">
@@ -823,19 +826,28 @@
                                             :class="{ on: s.sessionId === wbActiveSessionId }"
                                             @click="wbSwitchSession(s.sessionId)">
                                         <span class="wb-session-title">{{ s.title || '未命名会话' }}</span>
-                                        <span class="wb-session-meta">{{ fmtTime(wbSessionAt(s)) }}</span>
-                                        <span class="wb-session-meta">{{ (s.incidentIds || []).length }} 个事件</span>
+                                        <div class="wb-session-row">
+                                            <span class="wb-session-meta">{{ fmtTime(wbSessionAt(s)) }}</span>
+                                            <span class="wb-session-meta">{{ (s.incidentIds || []).length }} 事件</span>
+                                        </div>
                                     </button>
                                 </template>
                             </div>
                         </div>
                     </div>
 
-                    <!-- 中栏：IM 式对话窗口 -->
+                    <!-- 中栏：专注式对话与调查区 -->
                     <div class="wb-col wb-col-chat">
                         <div class="card wb-chat">
                             <div class="wb-chat-head">
-                                <span class="wb-avatar agent">R</span>
+                                <span class="wb-avatar agent" aria-hidden="true">
+                                    <svg viewBox="0 0 24 24" fill="none">
+                                        <path d="M5 12h6.5M11.5 12l4.5-4.5M11.5 12l4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                                        <circle cx="5" cy="12" r="2.2" fill="currentColor"/>
+                                        <circle cx="18" cy="7.5" r="2" stroke="currentColor" stroke-width="1.8"/>
+                                        <circle cx="18" cy="16.5" r="2" fill="currentColor"/>
+                                    </svg>
+                                </span>
                                 <div class="wb-chat-ident">
                                     <strong>Rover Ops Agent</strong>
                                     <span class="wb-chat-state" :class="wbAgentState.tone">
@@ -843,22 +855,39 @@
                                     </span>
                                 </div>
                                 <span v-if="wbLoading" class="card-hint">加载中...</span>
-                                <span v-if="wbSession" class="card-hint ml-auto">会话 {{ wbSession.sessionId.slice(0, 8) }}</span>
+                                <div class="wb-chat-head-right">
+                                    <span v-if="modelConfig && modelConfig.enabled && modelConfig.configured" class="wb-model-pill" title="当前生效的 AI 模型">
+                                        {{ modelConfig.model || modelConfig.vendor }}
+                                    </span>
+                                    <button v-else type="button" class="wb-model-pill warn" @click="switchPage('model')" title="未启用 AI 模型时仅能进行基础诊断，点击前往配置">
+                                        未配置模型 · 去配置
+                                    </button>
+                                    <span v-if="wbSession" class="wb-session-meta">#{{ wbSession.sessionId.slice(0, 8) }}</span>
+                                    <button type="button" class="btn mini ghost" @click="wbSideOpen = !wbSideOpen">
+                                        {{ wbSideOpen ? '收起侧栏' : '展开侧栏' }}
+                                    </button>
+                                </div>
                             </div>
 
                             <div ref="wbBody" class="wb-chat-body" @scroll="wbOnScroll">
                                 <div v-if="!wbActiveSessionId || !wbTurns.length" class="wb-welcome">
-                                    <span class="wb-avatar agent big">R</span>
+                                    <span class="wb-avatar agent big" aria-hidden="true">
+                                        <svg viewBox="0 0 24 24" fill="none">
+                                            <path d="M5 12h6.5M11.5 12l4.5-4.5M11.5 12l4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                                            <circle cx="5" cy="12" r="2.2" fill="currentColor"/>
+                                            <circle cx="18" cy="7.5" r="2" stroke="currentColor" stroke-width="1.8"/>
+                                            <circle cx="18" cy="16.5" r="2" fill="currentColor"/>
+                                        </svg>
+                                    </span>
                                     <h3>Rover Ops Agent</h3>
-                                    <p>
-                                        网关运维诊断：查路由、实例、指标、追踪、配置和注册事件，也能查历史变更和内置运维说明。
-                                        它不能直接改配置；需要调灰度权重时，只会开出一张待你审批的变更单，批准后才由程序执行、并回读确认。
-                                    </p>
+                                    <p>基于实时路由、实例、指标、链路与事件证据进行多轮故障调查；涉及配置或灰度权重变更时仅生成待审批计划。</p>
                                     <div class="wb-examples">
-                                        <button v-for="example in wbExamples" :key="example" type="button"
-                                                class="wb-example" @click="wbUseExample(example)">{{ example }}</button>
+                                        <button v-for="example in wbExamples" :key="example.text" type="button"
+                                                class="wb-example" @click="wbUseExample(example.text)">
+                                            <span class="wb-example-tag">{{ example.tag }}</span>
+                                            <span class="wb-example-text">{{ example.text }}</span>
+                                        </button>
                                     </div>
-                                    <p class="wb-welcome-note">同一个会话里可以直接追问。重启后原话、事件与调查过程都还在，接着上次的事件继续问即可。</p>
                                 </div>
                                 <template v-else>
                                 <template v-for="turn in wbTurns" :key="turn.key">
@@ -1092,167 +1121,220 @@
                             </div>
 
                             <form class="wb-form" @submit.prevent="wbSend">
-                                <textarea ref="wbInputEl" v-model="wbInput" rows="2" @keydown="wbOnKeydown"
-                                          placeholder="输入问题，Enter 发送、Shift+Enter 换行。例如：为什么 /api/demo/tt 调用失败？"></textarea>
-                                <div class="wb-form-actions">
-                                    <button class="btn ghost mini" type="button" @click="wbContextOpen = !wbContextOpen">
-                                        {{ wbContextOpen ? '收起高级上下文' : '高级上下文（可选）' }}
-                                    </button>
-                                    <span class="card-hint">不填时按问题文本自动解析调查对象，解析不出会先问你</span>
-                                    <button class="btn primary ml-auto" type="submit" :disabled="wbSending || !wbInput.trim()">
-                                        {{ wbSending ? '提交中...' : '发送' }}
-                                    </button>
-                                </div>
                                 <div v-if="wbContextOpen" class="wb-ctx">
                                     <div class="field">
                                         <label>请求路径 route</label>
-                                        <input v-model="wbContext.path" placeholder="/api/demo/tt">
+                                        <input v-model="wbContext.path" placeholder="/api/orders">
                                     </div>
                                     <div class="field">
                                         <label>服务 service</label>
-                                        <input v-model="wbContext.service" placeholder="demo-service">
+                                        <input v-model="wbContext.service" placeholder="order-service">
                                     </div>
                                     <div class="field">
                                         <label>实例 instance</label>
-                                        <input v-model="wbContext.instance" placeholder="127.0.0.1:8081">
+                                        <input v-model="wbContext.instance" placeholder="127.0.0.1:19001">
                                     </div>
                                     <div class="field">
-                                        <label>时间范围起点</label>
+                                        <label>时间起点</label>
                                         <input type="datetime-local" v-model="wbContext.from">
                                     </div>
                                     <div class="field">
-                                        <label>时间范围终点</label>
+                                        <label>时间终点</label>
                                         <input type="datetime-local" v-model="wbContext.to">
                                     </div>
-                                    <div class="wb-ctx-note muted">
-                                        三类对象按「路径 → 服务 → 实例」取第一个填了的那个；时间范围要么都填、要么都不填，
-                                        留空表示按各数据源的默认窗口取数。
+                                    <div class="field" style="display:flex;align-items:flex-end;">
+                                        <button type="button" class="btn mini ghost" @click="wbClearContext">清空范围</button>
+                                    </div>
+                                </div>
+                                <div class="wb-composer">
+                                    <textarea ref="wbInputEl" v-model="wbInput" rows="2" @keydown="wbOnKeydown"
+                                              placeholder="输入运维问题，例如：排查 /api/orders 的慢请求，或查询当前健康实例…"></textarea>
+                                    <div class="wb-form-actions">
+                                        <button class="btn ghost mini" :class="{ on: wbContextOpen }" type="button" @click="wbContextOpen = !wbContextOpen">
+                                            {{ wbContextOpen ? '收起范围' : '+ 指定对象/时间窗' }}
+                                        </button>
+                                        <span v-if="wbContextSummary()" class="wb-ctx-pill">
+                                            {{ wbContextSummary() }}
+                                            <button type="button" aria-label="清除范围" @click="wbClearContext">×</button>
+                                        </span>
+                                        <span class="card-hint ml-auto wb-send-hint">Enter 发送 · Shift+Enter 换行</span>
+                                        <button class="btn primary mini ml-auto" type="submit" :disabled="wbSending || !wbInput.trim()">
+                                            {{ wbSending ? '提交中...' : '发送' }}
+                                        </button>
                                     </div>
                                 </div>
                             </form>
                         </div>
                     </div>
 
-                    <!-- 右栏：事件上下文 -->
-                    <div class="wb-col wb-col-side">
-                        <div class="card">
-                            <div v-if="wbCanManageSystem()" class="wb-action-facts">
-                                <div class="card-head">
-                                    <h2>运维接管</h2>
-                                    <span v-if="wbOperationsStatus" class="badge ml-auto"
-                                          :class="wbOperationsStatus.healthy && !wbOperationsStatus.writesStopped ? 'ok' : 'warn'">
-                                        {{ !wbOperationsStatus.healthy ? '存储异常' : (wbOperationsStatus.writesStopped ? '已停写' : '写入可用') }}
-                                    </span>
-                                </div>
-                                <div v-if="wbOperationsStatus" class="wb-kv">
-                                    <div><span>运行状态</span><b>{{ wbOperationsStatus.persistent ? 'H2 持久运行' : '内存模式' }}</b></div>
-                                    <div><span>Schema</span><b>v{{ wbOperationsStatus.schemaVersion }}</b></div>
-                                    <div><span>任务排空</span><b>{{ wbOperationsStatus.draining ? '是' : '否' }}</b></div>
-                                    <div><span>未知结果</span><b>{{ wbOperationsStatus.uncertainActions }} 条待对账</b></div>
-                                    <div v-if="wbOperationsStatus.writeResume"><span>恢复审批</span><b>{{ wbOperationsStatus.writeResume.approvals }}/{{ wbOperationsStatus.writeResume.requiredApprovals }} 人（15 分钟内）</b></div>
-                                </div>
-                                <div class="wb-action-foot">
-                                    <button v-if="wbOperationsStatus && !wbOperationsStatus.writesStopped" class="btn mini danger"
-                                            :disabled="wbOperationBusy" @click="wbToggleWriteStop(true)">紧急停写</button>
-                                    <button v-else-if="wbOperationsStatus && wbOperationsStatus.writesStopped" class="btn mini"
-                                            :disabled="wbOperationBusy || !wbOperationsStatus.healthy || !wbOperationsStatus.canApproveWriteResume || wbOperationsStatus.uncertainActions > 0"
-                                            @click="wbApproveWriteResume">审批恢复写入</button>
-                                    <button class="btn mini" :disabled="wbOperationBusy" @click="wbLoadOperatorState()">刷新接管状态</button>
-                                </div>
-                                <p v-if="wbOperationsStatus && wbOperationsStatus.writesStopped" class="muted">恢复需两名不同系统管理员在 15 分钟内审批；存储不健康或存在未知结果时不可恢复。队列中的在途写入会完成或使用原操作号对账。</p>
-                                <p v-if="wbOperationMessage" class="muted">{{ wbOperationMessage }}</p>
-                                <div v-if="wbReconciliationQueue.length">
-                                    <strong>未知结果对账</strong>
-                                    <div v-for="item in wbReconciliationQueue" :key="item.actionId" class="wb-action-facts">
-                                        <code>{{ item.businessPrefix || item.routeId }}</code> · {{ item.serviceName }}@{{ item.group }}
-                                        <div class="muted">原操作号 {{ item.rollbackOperationId || item.applyOperationId }}</div>
-                                        <button class="btn mini" :disabled="wbOperationBusy" @click="wbReconcileAction(item)">仅重新对账</button>
+                    <!-- 右栏：分标签 Inspector（调查 | 接管 | 策略），告别 5 屏表单堆砌 -->
+                    <div v-if="wbSideOpen" class="wb-col wb-col-side">
+                        <div class="wb-panel">
+                            <div class="wb-side-tabs" role="tablist" aria-label="工作台检查器">
+                                <button type="button" class="wb-side-tab" :class="{ on: wbSideTab === 'inspect' }" @click="wbSideTab = 'inspect'">
+                                    调查
+                                    <span v-if="wbPendingActions" class="badge warn">{{ wbPendingActions }}</span>
+                                </button>
+                                <button v-if="wbCanManageSystem()" type="button" class="wb-side-tab" :class="{ on: wbSideTab === 'ops' }" @click="wbSideTab = 'ops'">
+                                    接管
+                                    <span v-if="wbOperationsStatus && (wbOperationsStatus.writesStopped || wbOperationsStatus.uncertainActions > 0)" class="dot down"></span>
+                                </button>
+                                <button v-if="wbCanManagePolicies()" type="button" class="wb-side-tab" :class="{ on: wbSideTab === 'autonomy' }" @click="wbSideTab = 'autonomy'">
+                                    自动策略
+                                </button>
+                            </div>
+
+                            <div class="wb-side-scroll">
+                                <!-- Tab 2：运维接管 -->
+                                <template v-if="wbSideTab === 'ops' && wbCanManageSystem()">
+                                    <div class="wb-side-section">
+                                        <div class="wb-side-section-head">
+                                            <h3>运维接管</h3>
+                                            <span v-if="wbOperationsStatus" class="badge ml-auto"
+                                                  :class="wbOperationsStatus.healthy && !wbOperationsStatus.writesStopped ? 'ok' : 'warn'">
+                                                {{ !wbOperationsStatus.healthy ? '存储异常' : (wbOperationsStatus.writesStopped ? '已停写' : '写入可用') }}
+                                            </span>
+                                        </div>
+                                        <div v-if="wbOperationsStatus" class="wb-kv">
+                                            <div><span>持久存储</span><b>{{ wbStorageLabel(wbOperationsStatus) }}</b></div>
+                                            <div><span>Schema</span><b>v{{ wbOperationsStatus.schemaVersion }}</b></div>
+                                            <div><span>任务排空</span><b>{{ wbOperationsStatus.draining ? '是' : '否' }}</b></div>
+                                            <div><span>未知结果</span><b>{{ wbOperationsStatus.uncertainActions }} 条待对账</b></div>
+                                            <div v-if="wbOperationsStatus.writeResume"><span>恢复审批</span><b>{{ wbOperationsStatus.writeResume.approvals }}/{{ wbOperationsStatus.writeResume.requiredApprovals }} 人（15 分钟内）</b></div>
+                                        </div>
+                                        <div class="wb-btn-row">
+                                            <button v-if="wbOperationsStatus && !wbOperationsStatus.writesStopped" class="btn mini danger"
+                                                    :disabled="wbOperationBusy" @click="wbToggleWriteStop(true)">紧急停写</button>
+                                            <button v-else-if="wbOperationsStatus && wbOperationsStatus.writesStopped" class="btn mini primary"
+                                                    :disabled="wbOperationBusy || !wbOperationsStatus.healthy || !wbOperationsStatus.canApproveWriteResume || wbOperationsStatus.uncertainActions > 0"
+                                                    @click="wbApproveWriteResume">审批恢复写入</button>
+                                            <button class="btn mini ghost" :disabled="wbOperationBusy" @click="wbLoadOperatorState()">刷新状态</button>
+                                        </div>
+                                        <p v-if="wbOperationsStatus && wbOperationsStatus.writesStopped" class="wb-side-desc">恢复需两名不同系统管理员在 15 分钟内审批；存储异常或存在未知结果时不可恢复。</p>
+                                        <p v-if="wbOperationMessage" class="wb-side-desc">{{ wbOperationMessage }}</p>
+                                        <div v-if="wbReconciliationQueue.length" class="wb-side-section" style="padding-top:8px;">
+                                            <div class="wb-side-section-head"><h3>未知结果对账</h3></div>
+                                            <div v-for="item in wbReconciliationQueue" :key="item.actionId" class="wb-subcard">
+                                                <div><code>{{ item.businessPrefix || item.routeId }}</code> · {{ item.serviceName }}@{{ item.group }}</div>
+                                                <div class="muted">原操作号 {{ item.rollbackOperationId || item.applyOperationId }}</div>
+                                                <div class="wb-btn-row">
+                                                    <button class="btn mini" :disabled="wbOperationBusy" @click="wbReconcileAction(item)">仅重新对账</button>
+                                                </div>
+                                            </div>
+                                        </div>
                                     </div>
-                                </div>
-                            </div>
-                        </div>
+                                </template>
 
-                        <div v-if="wbCanManagePolicies()" class="card wb-action-facts">
-                            <div class="card-head"><h2>受限自动处置授权</h2><span class="badge ml-auto" :class="wbAutonomyHealth && wbAutonomyHealth.healthy ? 'ok' : 'warn'">{{ wbAutonomyHealth ? wbAutonomyHealth.mode : '状态未知，按人工审批' }}</span></div>
-                            <p class="muted">{{ wbAutonomyHealth ? wbAutonomyHealth.message : '无法读取自动处置健康状态；自动动作按人工审批处理' }}</p>
-                            <p class="muted">只授权指定路由和版本在小流量下执行权重归零；必须有证据和业务效果验证。其他计划仍需人工批准。</p>
-                            <div class="field"><label>路由</label><select v-model="wbAutoRouteId" :disabled="wbAutoPolicyBusy"><option v-for="item in wbAutoCandidates" :key="item.routeId" :value="item.routeId">{{ item.businessPrefix || item.routeId }}</option></select></div>
-                            <div class="field"><label>当前有流量的版本</label><select v-model="wbAutoTargetKey" :disabled="wbAutoPolicyBusy"><option v-for="item in wbAutoTargets()" :key="item.serviceName + ':' + item.group" :value="item.serviceName + ':' + item.group">{{ item.serviceName }}@{{ item.group }}（权重 {{ item.weight }}）</option></select></div>
-                            <div class="wb-kv"><div><span>授权前占比上限</span><b><input type="number" min="0.1" max="10" step="0.1" v-model.number="wbAutoMaxBefore"></b></div><div><span>单次变化上限</span><b><input type="number" min="0.1" max="10" step="0.1" v-model.number="wbAutoMaxShift"></b></div></div>
-                            <div class="field"><label>24 小时累计自动影响上限（百分点）</label><input type="number" min="0.1" max="10" step="0.1" v-model.number="wbAutoMaxCumulative"></div>
-                            <p class="muted">同一路由同一时间只允许一个执行；自动动作间至少冷却 15 分钟，反向反复调整会暂停自动执行。</p>
-                            <div class="wb-action-foot"><button class="btn mini primary" :disabled="wbAutoPolicyBusy || !wbAutoCandidates.length" @click="wbCreateAutoPolicy">创建 7 天授权</button><button class="btn mini" :disabled="wbAutoPolicyBusy" @click="wbLoadAutoPolicies">刷新</button></div>
-                            <p v-if="wbAutoPolicyError" class="muted">{{ wbAutoPolicyError }}</p>
-                            <div v-for="policy in wbAutoPolicies" :key="policy.policyId" class="wb-action-facts"><div><code>{{ policy.policyId }}</code> · v{{ policy.version }} · {{ policy.serviceName }}@{{ policy.group }}</div><div class="muted">{{ policy.resource.resourceUid }} · 单次 ≤{{ policy.maxTrafficShiftPercent }}pp · 24h 累计 ≤{{ policy.maxCumulativeTrafficShiftPercent }}pp · 冷却 {{ Math.round(policy.cooldownMillis / 60000) }} 分钟 · {{ policy.enabled && policy.expiresAtMillis > Date.now() ? '有效至 ' + fmtTime(policy.expiresAtMillis) : '已停用或过期' }}</div><button v-if="!policy.enabled && policy.expiresAtMillis > Date.now()" class="btn mini primary" :disabled="wbAutoPolicyBusy" @click="wbEnableAutoPolicy(policy)">显式启用</button><button v-if="policy.enabled" class="btn mini danger" :disabled="wbAutoPolicyBusy" @click="wbRevokeAutoPolicy(policy)">撤销（立即阻止未提交计划）</button></div>
-                        </div>
+                                <!-- Tab 3：受限自动处置与影子认证 -->
+                                <template v-else-if="wbSideTab === 'autonomy' && wbCanManagePolicies()">
+                                    <div class="wb-side-section">
+                                        <div class="wb-side-section-head">
+                                            <h3>受限自动处置授权</h3>
+                                            <span class="badge ml-auto" :class="wbAutonomyHealth && wbAutonomyHealth.healthy ? 'ok' : 'warn'">
+                                                {{ wbAutonomyHealth ? wbAutonomyHealth.mode : '按人工审批' }}
+                                            </span>
+                                        </div>
+                                        <p class="wb-side-desc">{{ wbAutonomyHealth ? wbAutonomyHealth.message : '仅授权指定路由与版本在小流量下自动归零；其余计划一律人工审批。' }}</p>
+                                        <div class="field">
+                                            <label>目标路由</label>
+                                            <select v-model="wbAutoRouteId" :disabled="wbAutoPolicyBusy">
+                                                <option v-for="item in wbAutoCandidates" :key="item.routeId" :value="item.routeId">{{ item.businessPrefix || item.routeId }}</option>
+                                            </select>
+                                        </div>
+                                        <div class="field">
+                                            <label>有流量的目标版本</label>
+                                            <select v-model="wbAutoTargetKey" :disabled="wbAutoPolicyBusy">
+                                                <option v-for="item in wbAutoTargets()" :key="item.serviceName + ':' + item.group" :value="item.serviceName + ':' + item.group">{{ item.serviceName }}@{{ item.group }}（权重 {{ item.weight }}）</option>
+                                            </select>
+                                        </div>
+                                        <div class="wb-limit-grid">
+                                            <div class="field"><label>前占比 ≤%</label><input type="number" min="0.1" max="10" step="0.1" v-model.number="wbAutoMaxBefore"></div>
+                                            <div class="field"><label>单次 ≤%</label><input type="number" min="0.1" max="10" step="0.1" v-model.number="wbAutoMaxShift"></div>
+                                            <div class="field"><label>24h 累计 ≤%</label><input type="number" min="0.1" max="10" step="0.1" v-model.number="wbAutoMaxCumulative"></div>
+                                        </div>
+                                        <p class="wb-side-desc">同路由串行执行、冷却 ≥15 分钟，反向反复调整自动暂停。</p>
+                                        <div class="wb-btn-row">
+                                            <button class="btn mini primary" :disabled="wbAutoPolicyBusy || !wbAutoCandidates.length" @click="wbCreateAutoPolicy">创建 7 天授权</button>
+                                            <button class="btn mini ghost" :disabled="wbAutoPolicyBusy" @click="wbLoadAutoPolicies">刷新</button>
+                                        </div>
+                                        <p v-if="wbAutoPolicyError" class="banner warn slim">{{ wbAutoPolicyError }}</p>
+                                        <div v-for="policy in wbAutoPolicies" :key="policy.policyId" class="wb-subcard">
+                                            <div><code>{{ policy.policyId }}</code> · v{{ policy.version }} · {{ policy.serviceName }}@{{ policy.group }}</div>
+                                            <div class="muted">单次 ≤{{ policy.maxTrafficShiftPercent }}pp · 24h ≤{{ policy.maxCumulativeTrafficShiftPercent }}pp · 冷却 {{ Math.round(policy.cooldownMillis / 60000) }}m · {{ policy.enabled && policy.expiresAtMillis > Date.now() ? '有效至 ' + fmtTime(policy.expiresAtMillis) : '已停用/过期' }}</div>
+                                            <div class="wb-btn-row">
+                                                <button v-if="!policy.enabled && policy.expiresAtMillis > Date.now()" class="btn mini primary" :disabled="wbAutoPolicyBusy" @click="wbEnableAutoPolicy(policy)">显式启用</button>
+                                                <button v-if="policy.enabled" class="btn mini danger" :disabled="wbAutoPolicyBusy" @click="wbRevokeAutoPolicy(policy)">撤销授权</button>
+                                            </div>
+                                        </div>
+                                    </div>
 
-                        <div v-if="wbCanManagePolicies()" class="card wb-action-facts">
-                            <div class="card-head"><h2>影子运行与动作认证</h2><button class="btn mini" :disabled="wbCertificationBusy" @click="wbLoadCertifications">刷新</button></div>
-                            <p class="muted">影子评估只检查路由、证据、版本和写入预览，不会修改 Gateway。每个环境、Gateway、动作、Runbook、适配器与效果规则组合至少需要 3 次通过且覆盖 2 个计划版本；新失败会暂停原认证。</p>
-                            <p v-if="wbCertificationError" class="muted">{{ wbCertificationError }}</p>
-                            <div v-for="candidate in wbShadowCandidates" :key="candidate.action.actionId" class="wb-action-facts">
-                                <div><code>{{ candidate.action.actionId }}</code> · {{ candidate.action.serviceName }}@{{ candidate.action.group }} · {{ candidate.subject.runbookId }} v{{ candidate.subject.runbookVersion }} · {{ candidate.subject.adapterVersion }}</div>
-                                <div class="muted">计划版本 {{ candidate.action.plan.planVersion }} · 近期样本 {{ candidate.recentRuns.length }} · 不同计划版本 {{ candidate.distinctPlanVersions }} · {{ candidate.certificationEligible ? '满足认证样本门槛' : '仍需通过评估' }}</div>
-                                <div v-for="run in candidate.recentRuns.slice(0, 3)" :key="run.runId" class="muted">{{ run.outcome }} · {{ run.actionId }} · 计划 v{{ run.planVersion }} · {{ run.detail }}</div>
-                                <button class="btn mini primary" :disabled="wbCertificationBusy" @click="wbAssessShadow(candidate)">运行影子评估</button>
-                                <button v-if="candidate.certificationEligible && !wbCertificationActive(candidate.subject.fingerprint)" class="btn mini primary" :disabled="wbCertificationBusy" @click="wbCertifyCandidate(candidate)">签发 7 天认证</button>
-                            </div>
-                            <div v-for="cert in wbCertifications" :key="cert.subject.fingerprint" class="wb-action-facts">
-                                <div>{{ cert.subject.scope.environmentId }} · {{ cert.subject.actionType }} · {{ cert.subject.runbookId }} v{{ cert.subject.runbookVersion }} · {{ cert.subject.adapterVersion }}</div>
-                                <div class="muted">{{ cert.state }} · {{ cert.passingRuns }} 次通过 · 版本 {{ cert.version }} · 至 {{ fmtTime(cert.expiresAtMillis) }}</div>
-                                <div class="muted">管理目标 {{ cert.subject.controlTargetId }} · 效果规则 {{ cert.subject.effectRuleVersion }} · 指标查询 {{ cert.subject.metricQueryVersion }} · 样本 {{ cert.sampleHash }}</div>
-                                <button class="btn mini primary" :disabled="wbCertificationBusy" @click="wbRenewCertification(cert)">按最近评估重新认证 30 天</button>
-                                <button v-if="cert.state === 'ACTIVE'" class="btn mini danger" :disabled="wbCertificationBusy" @click="wbRevokeCertification(cert)">撤销认证</button>
-                            </div>
-                        </div>
+                                    <div class="wb-side-section">
+                                        <div class="wb-side-section-head">
+                                            <h3>影子运行与动作认证</h3>
+                                            <button class="btn mini ghost ml-auto" :disabled="wbCertificationBusy" @click="wbLoadCertifications">刷新</button>
+                                        </div>
+                                        <p class="wb-side-desc">只读影子演练（不修改 Gateway），需 ≥3 次通过且覆盖 ≥2 个计划版本方可签发认证。</p>
+                                        <p v-if="wbCertificationError" class="banner warn slim">{{ wbCertificationError }}</p>
+                                        <div v-if="!wbShadowCandidates.length && !wbCertifications.length" class="empty slim">暂无待认证动作或生效认证。</div>
+                                        <div v-for="candidate in wbShadowCandidates" :key="candidate.action.actionId" class="wb-subcard">
+                                            <div><code>{{ candidate.action.actionId }}</code> · {{ candidate.action.serviceName }}@{{ candidate.action.group }}</div>
+                                            <div class="muted">计划 v{{ candidate.action.plan.planVersion }} · 样本 {{ candidate.recentRuns.length }} · {{ candidate.certificationEligible ? '满足认证门槛' : '仍需通过评估' }}</div>
+                                            <div class="wb-btn-row">
+                                                <button class="btn mini" :disabled="wbCertificationBusy" @click="wbAssessShadow(candidate)">运行影子评估</button>
+                                                <button v-if="candidate.certificationEligible && !wbCertificationActive(candidate.subject.fingerprint)" class="btn mini primary" :disabled="wbCertificationBusy" @click="wbCertifyCandidate(candidate)">签发 7 天认证</button>
+                                            </div>
+                                        </div>
+                                        <div v-for="cert in wbCertifications" :key="cert.subject.fingerprint" class="wb-subcard">
+                                            <div>{{ cert.subject.scope.environmentId }} · {{ cert.subject.actionType }} · v{{ cert.version }}</div>
+                                            <div class="muted">{{ cert.state }} · {{ cert.passingRuns }} 次通过 · 至 {{ fmtTime(cert.expiresAtMillis) }}</div>
+                                            <div class="wb-btn-row">
+                                                <button class="btn mini" :disabled="wbCertificationBusy" @click="wbRenewCertification(cert)">续签 30 天</button>
+                                                <button v-if="cert.state === 'ACTIVE'" class="btn mini danger" :disabled="wbCertificationBusy" @click="wbRevokeCertification(cert)">撤销</button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </template>
 
-                        <div class="card">
-                            <div class="card-head">
-                                <h2>当前事件</h2>
-                                <span v-if="wbActiveIncident" class="badge ml-auto"
-                                      :class="wbIncidentBadge(wbActiveIncident.status)">{{ wbIncidentStatusLabel(wbActiveIncident.status) }}</span>
-                            </div>
-                            <div v-if="!wbActiveIncident" class="empty slim">
-                                还没有进行中的调查。
-                                <div class="empty-hint">在中间提一个问题就会登记一个事件。</div>
-                            </div>
-                            <template v-else>
-                                <div class="wb-kv">
-                                    <div class="wide"><span>标题</span><b>{{ wbActiveIncident.title || '-' }}</b></div>
-                                    <div><span>对象类型</span><b>{{ wbTargetTypeLabel(wbActiveIncident.target.type) }}</b></div>
-                                    <div class="wide"><span>对象取值</span><b><code>{{ wbActiveIncident.target.value || '(未确定)' }}</code></b></div>
-                                    <div><span>时间范围</span><b>{{ wbTimeRangeText(wbActiveIncident.timeRange) }}</b></div>
-                                    <div><span>来源</span><b>{{ wbOriginLabel(wbActiveIncident.origin) }}</b></div>
-                                    <div v-if="wbActiveIncident.origin === 'ALERT'"><span>告警来源账号</span><b>{{ wbActiveIncident.triggeredBy || '历史记录未留存' }}</b></div>
-                                    <div v-if="wbActiveIncident.origin === 'ALERT'"><span>处理账号</span><b>{{ wbSession.userId || '未分配' }}</b></div>
-                                    <div><span>调查次数</span><b>{{ (wbActiveIncident.taskIds || []).length }}</b></div>
-                                    <div><span>最近更新</span><b>{{ fmtTime(wbActiveIncident.updatedAtMillis) }}</b></div>
-                                </div>
-                                <div class="wb-note muted">
-                                    对象只有「类型 + 取值」两项：路由填请求路径、服务填服务名、实例填 ip:port，
-                                    因此这里不单列 Route / Service / Instance 三个字段。
-                                </div>
-                            </template>
-                        </div>
+                                <!-- Tab 1（默认）：当前调查上下文、审批、结论与证据 -->
+                                <template v-else>
+                                    <div class="wb-side-section">
+                                        <div class="wb-side-section-head">
+                                            <h3>当前事件</h3>
+                                            <span v-if="wbActiveIncident" class="badge ml-auto"
+                                                  :class="wbIncidentBadge(wbActiveIncident.status)">{{ wbIncidentStatusLabel(wbActiveIncident.status) }}</span>
+                                        </div>
+                                        <div v-if="!wbActiveIncident" class="empty slim">
+                                            尚无进行中的调查，提问后自动登记。
+                                        </div>
+                                        <div v-else class="wb-kv">
+                                            <div class="wide"><span>标题</span><b>{{ wbActiveIncident.title || '-' }}</b></div>
+                                            <div><span>对象类型</span><b>{{ wbTargetTypeLabel(wbActiveIncident.target.type) }}</b></div>
+                                            <div class="wide"><span>对象取值</span><b><code>{{ wbActiveIncident.target.value || '(未确定)' }}</code></b></div>
+                                            <div><span>时间范围</span><b>{{ wbTimeRangeText(wbActiveIncident.timeRange) }}</b></div>
+                                            <div><span>来源</span><b>{{ wbOriginLabel(wbActiveIncident.origin) }}</b></div>
+                                            <div v-if="wbActiveIncident.origin === 'ALERT'"><span>告警来源</span><b>{{ wbActiveIncident.triggeredBy || '-' }}</b></div>
+                                            <div v-if="wbActiveIncident.origin === 'ALERT'"><span>处理账号</span><b>{{ wbSession.userId || '未分配' }}</b></div>
+                                            <div><span>调查次数</span><b>{{ (wbActiveIncident.taskIds || []).length }}</b></div>
+                                            <div><span>最近更新</span><b>{{ fmtTime(wbActiveIncident.updatedAtMillis) }}</b></div>
+                                        </div>
+                                    </div>
 
-                        <!-- 变更与处置：Agent 只能建议，人批准之后才由确定性执行器落地 -->
-                        <div class="card">
-                            <div class="card-head">
-                                <h2>变更与处置</h2>
-                                <span v-if="wbPendingActions" class="badge warn ml-auto">{{ wbPendingActions }} 条待处置</span>
-                            </div>
-                            <div v-if="!wbActions.length && !wbConfigActions.length" class="empty slim">
-                                还没有变更记录。
-                                <div class="empty-hint">
-                                    Agent 可以提出路由权重或 Gateway 链路采样配置计划；
-                                    配置动作必须由两名审批人确认，未知结果只允许按原操作号对账。
-                                </div>
-                            </div>
-                            <div v-if="wbCanPropose && wbSession && (wbSession.scope || wbSession.targetNamespace)" class="wb-action-foot">
-                                <span class="muted">运维提案：Gateway 链路采样率</span>
-                                <button class="btn mini" :disabled="wbActionBusy.configProposal" @click="wbProposeConfigAction('0')">设为 0（只记慢请求）</button>
-                                <button class="btn mini primary" :disabled="wbActionBusy.configProposal" @click="wbProposeConfigAction('1')">设为 1（记录全部请求）</button>
-                            </div>
+                                    <!-- 变更与处置：Agent 只能建议，人批准之后才由确定性执行器落地 -->
+                                    <div class="wb-side-section">
+                                        <div class="wb-side-section-head">
+                                            <h3>变更与处置</h3>
+                                            <span v-if="wbPendingActions" class="badge warn ml-auto">{{ wbPendingActions }} 条待审批</span>
+                                        </div>
+                                        <div v-if="!wbActions.length && !wbConfigActions.length" class="empty slim">
+                                            暂无待审批或已执行变更。
+                                        </div>
+                                        <div v-if="wbCanPropose && wbSession && (wbSession.scope || wbSession.targetNamespace)" class="wb-subcard">
+                                            <span class="muted">快捷提案：Gateway 链路采样率</span>
+                                            <div class="wb-btn-row">
+                                                <button class="btn mini" :disabled="wbActionBusy.configProposal" @click="wbProposeConfigAction('0')">设为 0（仅慢请求）</button>
+                                                <button class="btn mini primary" :disabled="wbActionBusy.configProposal" @click="wbProposeConfigAction('1')">设为 1（全量）</button>
+                                            </div>
+                                        </div>
                             <div v-if="wbActionError.configProposal" class="banner warn slim">{{ wbActionError.configProposal }}</div>
                             <div v-if="wbConfigActions.length" class="wb-actions">
                                 <div v-for="action in wbConfigActions" :key="action.actionId" class="wb-action">
@@ -1442,67 +1524,69 @@
                             </div>
                         </div>
 
-                        <div class="card">
-                            <div class="card-head">
-                                <h2>当前诊断</h2>
-                                <span v-if="wbLatestResultTask" class="card-hint ml-auto">{{ fmtTime(wbLatestResultTask.completedAtMillis) }}</span>
-                            </div>
-                            <div v-if="!wbLatestResultTask" class="empty slim">
-                                本事件还没有结论。
-                                <div class="empty-hint">调查完成后这里会显示最近一次的结论摘要。</div>
-                            </div>
-                            <template v-else>
-                                <div class="diagnosis-summary wb-md" v-html="mdHtml(wbLatestResultTask.result.summary)"></div>
-                                <div class="card-hint">置信度：{{ wbConfidenceLabel(wbLatestResultTask.result.confidence) }}</div>
-                                <div v-if="wbUncertainties(wbLatestResultTask).length" class="wb-uncertain">
-                                    <span class="badge warn">{{ wbUncertainties(wbLatestResultTask).length }} 处没能确认</span>
-                                    <span class="muted">{{ wbUncertaintyText(wbLatestResultTask) }}</span>
-                                </div>
-                                <div v-if="wbLatestResultTask.result.limitations && wbLatestResultTask.result.limitations.length" class="diagnosis-limitations">
-                                    <h3>判断范围</h3>
-                                    <ul><li v-for="(item, index) in wbLatestResultTask.result.limitations" :key="index">{{ item }}</li></ul>
-                                </div>
-                            </template>
-                        </div>
-
-                        <div class="card">
-                            <div class="card-head">
-                                <h2>证据</h2>
-                                <span v-if="wbLatestResultTask" class="card-hint ml-auto">
-                                    最近一次调查，{{ (wbLatestResultTask.evidence || []).length }} 条
-                                </span>
-                            </div>
-                            <div v-if="!wbLatestResultTask || !(wbLatestResultTask.evidence || []).length" class="empty slim">
-                                还没有可用证据。
-                            </div>
-                            <div v-else class="wb-evidence">
-                                <div v-for="(item, index) in wbLatestResultTask.evidence" :key="item.evidenceId || index" class="wb-evidence-row">
-                                    <span class="badge comp">{{ wbEvidenceTypeLabel(item.type) }}</span>
-                                    <div class="wb-evidence-body">
-                                        <strong>{{ item.title }}</strong>
-                                        <div class="muted">{{ item.summary }}</div>
-                                        <div class="muted wb-evidence-ref">
-                                            <code>{{ item.rawReference }}</code> · {{ item.source }} · {{ fmtTime(item.observedAtMillis) }}
+                                    <div class="wb-side-section">
+                                        <div class="wb-side-section-head">
+                                            <h3>当前诊断</h3>
+                                            <span v-if="wbLatestResultTask" class="card-hint ml-auto">{{ fmtTime(wbLatestResultTask.completedAtMillis) }}</span>
                                         </div>
-                                        <div v-if="wbEvidenceScope(item)" class="muted wb-evidence-ref">{{ wbEvidenceScope(item) }}</div>
-                                        <details v-if="wbTimelineEvents(item).length" class="muted wb-evidence-ref">
-                                            <summary>查看发布与变更时间线（UTC）</summary>
-                                            <ol style="max-height:420px;overflow:auto">
-                                                <li v-for="change in wbTimelineEvents(item)" :key="change.eventId" style="margin-bottom:12px;overflow-wrap:anywhere">
-                                                    <strong>{{ change.kind }}</strong> · {{ wbTimelineTime(change) }}
-                                                    <div>{{ wbTimelineDescription(change) }}</div>
-                                                    <div>采集/接收：{{ new Date(Number(change.observedAtMillis)).toISOString() }} · 来源：{{ change.sourceId }} · 事件：{{ change.eventId }}</div>
-                                                    <div v-for="(bound, index) in change.limitations" :key="index">{{ bound }}</div>
-                                                </li>
-                                            </ol>
-                                        </details>
-                                        <details v-if="item.envelope" class="muted wb-evidence-ref">
-                                            <summary>查看取证详情与判断边界</summary>
-                                            <div v-for="(bound, boundIndex) in (item.envelope.limitations || [])" :key="boundIndex">{{ bound }}</div>
-                                            <pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto">{{ JSON.stringify(item.envelope, null, 2) }}</pre>
-                                        </details>
+                                        <div v-if="!wbLatestResultTask" class="empty slim">
+                                            完成调查后显示最近结论摘要。
+                                        </div>
+                                        <template v-else>
+                                            <div class="diagnosis-summary wb-md" v-html="mdHtml(wbLatestResultTask.result.summary)"></div>
+                                            <div class="card-hint">置信度：{{ wbConfidenceLabel(wbLatestResultTask.result.confidence) }}</div>
+                                            <div v-if="wbUncertainties(wbLatestResultTask).length" class="wb-uncertain">
+                                                <span class="badge warn">{{ wbUncertainties(wbLatestResultTask).length }} 处没能确认</span>
+                                                <span class="muted">{{ wbUncertaintyText(wbLatestResultTask) }}</span>
+                                            </div>
+                                            <div v-if="wbLatestResultTask.result.limitations && wbLatestResultTask.result.limitations.length" class="diagnosis-limitations">
+                                                <h3>判断范围</h3>
+                                                <ul><li v-for="(item, index) in wbLatestResultTask.result.limitations" :key="index">{{ item }}</li></ul>
+                                            </div>
+                                        </template>
                                     </div>
-                                </div>
+
+                                    <div class="wb-side-section">
+                                        <div class="wb-side-section-head">
+                                            <h3>证据</h3>
+                                            <span v-if="wbLatestResultTask" class="card-hint ml-auto">
+                                                {{ (wbLatestResultTask.evidence || []).length }} 条
+                                            </span>
+                                        </div>
+                                        <div v-if="!wbLatestResultTask || !(wbLatestResultTask.evidence || []).length" class="empty slim">
+                                            暂无可用证据。
+                                        </div>
+                                        <div v-else class="wb-evidence">
+                                            <div v-for="(item, index) in wbLatestResultTask.evidence" :key="item.evidenceId || index" class="wb-evidence-row">
+                                                <span class="badge comp">{{ wbEvidenceTypeLabel(item.type) }}</span>
+                                                <div class="wb-evidence-body">
+                                                    <strong>{{ item.title }}</strong>
+                                                    <div class="muted">{{ item.summary }}</div>
+                                                    <div class="muted wb-evidence-ref">
+                                                        <code>{{ item.rawReference }}</code> · {{ item.source }} · {{ fmtTime(item.observedAtMillis) }}
+                                                    </div>
+                                                    <div v-if="wbEvidenceScope(item)" class="muted wb-evidence-ref">{{ wbEvidenceScope(item) }}</div>
+                                                    <details v-if="wbTimelineEvents(item).length" class="muted wb-evidence-ref">
+                                                        <summary>查看发布与变更时间线（UTC）</summary>
+                                                        <ol style="max-height:420px;overflow:auto">
+                                                            <li v-for="change in wbTimelineEvents(item)" :key="change.eventId" style="margin-bottom:12px;overflow-wrap:anywhere">
+                                                                <strong>{{ change.kind }}</strong> · {{ wbTimelineTime(change) }}
+                                                                <div>{{ wbTimelineDescription(change) }}</div>
+                                                                <div>采集/接收：{{ new Date(Number(change.observedAtMillis)).toISOString() }} · 来源：{{ change.sourceId }} · 事件：{{ change.eventId }}</div>
+                                                                <div v-for="(bound, index) in change.limitations" :key="index">{{ bound }}</div>
+                                                            </li>
+                                                        </ol>
+                                                    </details>
+                                                    <details v-if="item.envelope" class="muted wb-evidence-ref">
+                                                        <summary>查看取证详情与判断边界</summary>
+                                                        <div v-for="(bound, boundIndex) in (item.envelope.limitations || [])" :key="boundIndex">{{ bound }}</div>
+                                                        <pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto">{{ JSON.stringify(item.envelope, null, 2) }}</pre>
+                                                    </details>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </template>
                             </div>
                         </div>
                     </div>

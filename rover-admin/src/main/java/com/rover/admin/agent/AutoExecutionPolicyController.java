@@ -203,7 +203,7 @@ public class AutoExecutionPolicyController {
     private ResponseEntity<?> createUnderPermit(CreateRequest body, Authentication actor) {
         long now = System.currentTimeMillis();
         if (!store.persistent() || !store.durable().healthy()) {
-            return error(HttpStatus.SERVICE_UNAVAILABLE, "预授权要求健康的持久 H2 存储");
+            return error(HttpStatus.SERVICE_UNAVAILABLE, "预授权要求健康的持久存储");
         }
         if (!isValidCreateRequest(body, now)) {
             return error(HttpStatus.BAD_REQUEST, "范围、目标、流量上限或有效期不符合预授权边界（最多 7 天、单次影响最多 10%）");

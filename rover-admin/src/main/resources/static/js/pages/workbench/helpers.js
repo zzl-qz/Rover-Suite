@@ -142,9 +142,24 @@
     window.RoverAdminWorkbenchParts = window.RoverAdminWorkbenchParts || {};
     window.RoverAdminWorkbenchParts.helpers = {
         computed: {
-            /** 空态可直接点的问题示例，与注册表里的只读能力一一对应。 */
+            /** 空态可直接点的场景化问题卡片：优先基于当前 Gateway 真实路由与注册服务生成。 */
             wbExamples() {
-                return WB_EXAMPLES;
+                const routes = Array.isArray(this.routes) ? this.routes : [];
+                const instances = Array.isArray(this.instances) ? this.instances : [];
+                const firstRoute = routes.find(r => r && r.businessPrefix);
+                const canaryRoute = routes.find(r => r && Array.isArray(r.targets) && r.targets.length > 1);
+                const firstService = (instances[0] && instances[0].serviceName)
+                    || (firstRoute && firstRoute.targets && firstRoute.targets[0] && firstRoute.targets[0].serviceName)
+                    || 'order-service';
+                const routePath = firstRoute ? firstRoute.businessPrefix : '/api/demo';
+                const canaryPath = canaryRoute ? canaryRoute.businessPrefix : routePath;
+                const canaryGroup = (canaryRoute && canaryRoute.targets[1] && canaryRoute.targets[1].group) || 'v2';
+                return [
+                    { tag: '流量总览', text: '网关现在 QPS、错误率和 P95 延迟怎么样？' },
+                    { tag: '实例健康', text: `${firstService} 当前有几个健康实例，有没有异常摘除？` },
+                    { tag: '路径排障', text: `帮我排查 ${routePath} 最近有没有慢请求或 5xx 错误` },
+                    { tag: '灰度变更', text: `把 ${canaryPath} 的 ${canaryGroup} 放量到 20（生成待审批变更）` },
+                ];
             },
         },
 
@@ -402,6 +417,26 @@
                 if (action.approvedBy) parts.push('批准 ' + action.approvedBy);
                 parts.push(this.fmtTime(action.updatedAtMillis));
                 return parts.join(' · ');
+            },
+
+            wbStorageLabel(status) {
+                if (!status || !status.persistent) return '内存模式';
+                const kind = String(status.storageType || 'SQLITE').toUpperCase();
+                return `${kind} 持久运行`;
+            },
+
+            wbContextSummary() {
+                const ctx = this.wbContext || {};
+                const parts = [];
+                if (ctx.path && ctx.path.trim()) parts.push('路径 ' + ctx.path.trim());
+                else if (ctx.service && ctx.service.trim()) parts.push('服务 ' + ctx.service.trim());
+                else if (ctx.instance && ctx.instance.trim()) parts.push('实例 ' + ctx.instance.trim());
+                if (ctx.from || ctx.to) parts.push('自定义时间窗');
+                return parts.join(' · ');
+            },
+
+            wbClearContext() {
+                this.wbContext = { path: '', service: '', instance: '', from: '', to: '' };
             },
         },
     };

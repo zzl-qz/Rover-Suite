@@ -81,6 +81,7 @@ public class AgentOperationsController {
 
     public record OperationStatus(
             boolean persistent,
+            String storageType,
             boolean healthy,
             boolean writesStopped,
             boolean draining,
@@ -97,6 +98,7 @@ public class AgentOperationsController {
                 + scopedConfigActions(Set.of(ConfigActionStatus.UNKNOWN)).size();
         var status = new OperationStatus(
                 store.persistent(),
+                databaseType.name(),
                 healthy,
                 security.writesStopped(),
                 tasks.draining(),

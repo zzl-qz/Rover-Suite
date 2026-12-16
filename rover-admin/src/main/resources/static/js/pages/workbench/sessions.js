@@ -36,7 +36,14 @@
                     { key: 'yesterday', label: '昨天', items: [] },
                     { key: 'earlier', label: '更早', items: [] },
                 ];
-                const sorted = [...this.wbSessions].sort((a, b) => this.wbSessionAt(b) - this.wbSessionAt(a));
+                const keyword = String(this.wbSessionSearch || '').trim().toLowerCase();
+                const sorted = [...this.wbSessions]
+                    .filter((s) => {
+                        if (!keyword) return true;
+                        const text = `${s.title || ''} ${s.sessionId || ''}`.toLowerCase();
+                        return text.includes(keyword);
+                    })
+                    .sort((a, b) => this.wbSessionAt(b) - this.wbSessionAt(a));
                 sorted.forEach((session) => {
                     const at = this.wbSessionAt(session);
                     if (at >= todayStart) groups[0].items.push(session);
@@ -61,13 +68,16 @@
                     return { label: this.wbCurrentAction(active) || '调查中…', tone: 'busy' };
                 }
                 if (this.wbStreaming) return { label: '正在生成解读…', tone: 'busy' };
-                return { label: '在线 · 只读', tone: 'ok' };
+                return { label: '在线 · 就绪', tone: 'ok' };
             },
         },
 
         methods: {
-            /** 进入工作台时调用：拉会话列表，必要时选中最近的会话。 */
+            /** 进入工作台时调用：拉会话列表，必要时选中最近的会话，并预热模型/路由/实例上下文。 */
             async wbRefresh() {
+                if (typeof this.fetchModelConfig === 'function' && !this.modelConfig) this.fetchModelConfig();
+                if (typeof this.fetchRoutes === 'function' && !(this.routes && this.routes.length)) this.fetchRoutes();
+                if (typeof this.fetchInstances === 'function' && !(this.instances && this.instances.length)) this.fetchInstances();
                 await this.wbLoadOperatorState();
                 await this.wbLoadSessions();
                 const current = this.wbSessions.find(s => s.sessionId === this.wbActiveSessionId);

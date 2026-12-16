@@ -760,63 +760,171 @@ code {
 .main-window .page { flex: 1; min-height: 0; }
 .wb-grid {
     display: grid;
-    grid-template-columns: 250px minmax(0, 1fr) 320px;
-    gap: 16px;
+    grid-template-columns: 224px minmax(0, 1fr) 312px;
+    gap: 12px;
     align-items: stretch;
     flex: 1;
     min-height: 0;
 }
-.wb-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; min-height: 0; overflow-y: auto; }
+.wb-grid.side-collapsed {
+    grid-template-columns: 224px minmax(0, 1fr);
+}
+@media (max-width: 1380px) {
+    .wb-grid { grid-template-columns: 206px minmax(0, 1fr) 292px; }
+    .wb-grid.side-collapsed { grid-template-columns: 206px minmax(0, 1fr); }
+    .wb-send-hint { display: none; }
+}
+.wb-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; overflow: hidden; }
 .wb-col-chat { overflow: hidden; }
 
-.wb-sessions { display: flex; flex-direction: column; gap: 4px; }
-.wb-group-title { font-size: 11px; color: var(--muted); letter-spacing: 0.08em; margin: 10px 0 4px; }
-.wb-group-title:first-child { margin-top: 0; }
-/* 会话项默认不画边框：一屏十几条时，每条都描边就是噪声；悬停与选中才给底色 */
-.wb-session {
+.wb-panel {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+}
+.wb-panel-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--rule);
+    flex-shrink: 0;
+}
+.wb-panel-head h2 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+.wb-search-box {
+    padding: 10px 12px 6px;
+    flex-shrink: 0;
+}
+.wb-search-input {
+    width: 100%;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--raised);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    transition: border-color 0.14s, background 0.14s;
+}
+.wb-search-input:focus {
+    outline: none;
+    background: var(--surface);
+    border-color: var(--accent);
+}
+.wb-sessions {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 10px 12px;
     display: flex;
     flex-direction: column;
     gap: 2px;
+}
+.wb-group-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    padding: 10px 8px 4px;
+}
+.wb-group-title:first-child { padding-top: 4px; }
+.wb-session {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
     width: 100%;
     text-align: left;
     border: 1px solid transparent;
-    border-radius: var(--radius-sm);
+    border-radius: 7px;
     background: transparent;
-    padding: 7px 9px;
+    padding: 8px 10px;
     font: inherit;
     cursor: pointer;
-    transition: background 0.15s, border-color 0.15s;
+    transition: background 0.14s, border-color 0.14s;
 }
-.wb-session:hover { background: var(--wash); border-color: var(--line); }
-.wb-session.on { border-color: var(--accent); background: var(--accent-soft); }
-.wb-session-title { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+.wb-session:hover { background: var(--raised); }
+.wb-session.on { background: var(--active); border-color: rgba(27, 108, 128, 0.25); }
+.wb-session-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.wb-session.on .wb-session-title { color: var(--accent); }
+.wb-session-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
 .wb-session-meta { font-size: 11px; color: var(--muted); font-family: var(--mono); }
 
-/* ---- IM 式对话窗口：头部固定 / 消息区滚动 / 输入区固定在底部 ---- */
+/* ---- IM 式对话窗口：头部固定 / 消息区滚动 / 输入舱固定在底部 ---- */
 .card.wb-chat { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 0; overflow: hidden; }
 
-.wb-chat-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.wb-chat-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--rule);
+    background: var(--surface);
+    flex-shrink: 0;
+}
 .wb-chat-ident { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.wb-chat-ident strong { font-size: 13.5px; }
+.wb-chat-ident strong { font-size: 13.5px; font-weight: 600; color: var(--text); }
 .wb-chat-state { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted); }
-/* 状态点沿用控制台的方形指示灯口径；「在线」是常态，也必须真的看得见颜色 */
-.wb-chat-state .dot { width: 6px; height: 6px; background: var(--ok); }
-.wb-chat-state.busy { color: var(--warn); }
-.wb-chat-state.busy .dot { background: var(--lamp); animation: wb-pulse 1.1s ease-in-out infinite; }
+.wb-chat-state .dot { width: 6px; height: 6px; background: var(--positive); }
+.wb-chat-state.busy { color: var(--warning); }
+.wb-chat-state.busy .dot { background: var(--warning); animation: wb-pulse 1.1s ease-in-out infinite; }
+.wb-chat-head-right {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+}
+.wb-chat-head-right .btn,
+.wb-model-pill { white-space: nowrap; }
+.wb-model-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--raised);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 11.5px;
+}
+.wb-model-pill.warn {
+    border-color: #ecd9a8;
+    background: var(--pill-warning-bg);
+    color: var(--pill-warning-ink);
+    font-family: var(--font);
+    cursor: pointer;
+}
+.wb-model-pill.warn:hover { border-color: var(--warning); }
 
 .wb-chat-body {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 18px 18px 14px;
-    background: var(--bg);
-    border-bottom: 1px solid var(--line);
+    padding: 20px 22px 16px;
+    background: #fbfcfd;
     display: flex;
     flex-direction: column;
     gap: 14px;
 }
 
-/* 「回到最新」：往上翻历史时贴在消息区底部，与 IM 一致 */
 .wb-jump {
     position: sticky;
     bottom: 4px;
@@ -824,50 +932,83 @@ code {
     font: inherit;
     font-size: 12px;
     padding: 4px 12px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--border);
     border-radius: 999px;
-    background: var(--card);
-    color: var(--ink);
+    background: var(--surface);
+    color: var(--text);
     cursor: pointer;
 }
 .wb-jump:hover { border-color: var(--accent); background: var(--accent-soft); }
 .wb-jump:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-/* 空态：一句身份说明 + 可以直接点的示例问题 */
-.wb-welcome { margin: auto 0; display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 20px 12px; text-align: center; color: var(--muted); }
-.wb-welcome h3 { margin: 0; font-size: 16px; color: var(--ink); }
-.wb-welcome p { margin: 0; max-width: 460px; font-size: 12.5px; line-height: 1.6; }
-.wb-examples { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 4px; }
-.wb-example {
-    font: inherit;
-    font-size: 12.5px;
-    padding: 6px 11px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-    background: var(--card);
-    color: var(--ink);
-    cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+/* 空态：克制的一句说明 + 2x2 真实场景快捷提问卡片 */
+.wb-welcome {
+    margin: auto;
+    width: 100%;
+    max-width: 580px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 24px 12px;
+    text-align: center;
+    color: var(--muted);
 }
-.wb-example:hover { border-color: var(--accent); background: var(--accent-soft); box-shadow: var(--shadow-sm); }
+.wb-welcome h3 { margin: 2px 0 0; font-size: 16px; font-weight: 600; color: var(--text); }
+.wb-welcome p { margin: 0; max-width: 440px; font-size: 13px; line-height: 1.55; }
+.wb-examples {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    width: 100%;
+    margin-top: 8px;
+}
+.wb-example {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    text-align: left;
+    font: inherit;
+    padding: 11px 13px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 0.14s, background 0.14s;
+}
+.wb-example:hover { border-color: var(--accent); background: var(--accent-soft); }
 .wb-example:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wb-example-tag {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+}
+.wb-example-text {
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text);
+}
 
-/* 头像：Agent 用注册表同色的字母牌，用户用中性字牌 */
+/* 头像：统一使用定制 SVG 路由标 */
 .wb-avatar {
-    width: 26px;
-    height: 26px;
-    flex: 0 0 26px;
+    width: 28px;
+    height: 28px;
+    flex: 0 0 28px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border-radius: var(--radius-sm);
+    border-radius: 7px;
     font-family: var(--mono);
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
 }
+.wb-avatar svg { width: 17px; height: 17px; display: block; }
 .wb-avatar.agent { background: var(--accent); color: #ffffff; }
-.wb-avatar.user { background: var(--wash); color: var(--muted); border: 1px solid var(--line); }
-.wb-avatar.big { width: 40px; height: 40px; flex-basis: 40px; font-size: 16px; }
+.wb-avatar.user { background: var(--raised); color: var(--muted); border: 1px solid var(--border); }
+.wb-avatar.big { width: 42px; height: 42px; flex-basis: 42px; border-radius: 10px; }
+.wb-avatar.big svg { width: 24px; height: 24px; }
 
 /* 消息气泡：Agent 靠左、用户靠右，与 IM 一致 */
 .wb-turn { display: flex; flex-direction: column; gap: 3px; max-width: 100%; }
@@ -1124,41 +1265,186 @@ code {
 .wb-detail { display: flex; flex-direction: column; border-top: 1px dashed var(--line-soft); padding-top: 2px; }
 .wb-detail h4 { margin: 12px 0 4px; font-size: 12.5px; letter-spacing: 0.03em; color: var(--muted); }
 
-/* 输入区贴着窗口底部：提示与输入框都在消息区之外，不随消息滚动 */
+/* 输入舱贴着窗口底部：一体化圆角边框 + 内部轻工具条 */
 .wb-hint { margin: 0; border-radius: 0; border-left: 0; border-right: 0; border-top: 0; }
 .wb-form {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 12px 14px 14px;
-    background: var(--card);
+    gap: 10px;
+    padding: 12px 16px 14px;
+    background: var(--surface);
+    border-top: 1px solid var(--rule);
+    flex-shrink: 0;
 }
-/* 输入框底色比表单面深一档：不用边框加粗也能看出「这里是能写字的地方」 */
+.wb-composer {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    transition: border-color 0.14s;
+}
+.wb-composer:focus-within {
+    border-color: var(--accent);
+}
 .wb-form textarea {
     width: 100%;
-    min-height: 54px;
-    resize: vertical;
-    padding: 9px 11px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
-    background: var(--bg);
+    min-height: 52px;
+    max-height: 160px;
+    resize: none;
+    padding: 10px 12px 6px;
+    border: 0;
+    border-radius: 10px 10px 0 0;
+    background: transparent;
     font: inherit;
     font-size: 13.5px;
-    color: var(--ink);
-    transition: border-color 0.15s;
+    line-height: 1.5;
+    color: var(--text);
 }
-.wb-form textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
-.wb-form-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wb-form textarea:focus { outline: none; }
+.wb-form-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: nowrap;
+    padding: 6px 10px 8px;
+    border-top: 1px solid var(--rule);
+}
+.wb-form-actions .btn { flex-shrink: 0; white-space: nowrap; }
+.wb-ctx-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11.5px;
+    font-family: var(--mono);
+}
+.wb-ctx-pill button {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 13px;
+    line-height: 1;
+}
 .wb-ctx {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 10px;
     padding: 12px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
-    background: var(--wash);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--raised);
 }
 .wb-ctx-note { grid-column: 1 / -1; font-size: 12px; }
+
+/* ---- 右栏 Inspector：顶部 3 页签切换 + 内部滚动 + 统一精致表单控件 ---- */
+.wb-side-tabs {
+    display: flex;
+    align-items: center;
+    border-bottom: 1px solid var(--rule);
+    padding: 0 8px;
+    background: var(--surface);
+    flex-shrink: 0;
+    gap: 2px;
+}
+.wb-side-tab {
+    appearance: none;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    padding: 11px 10px 9px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: -1px;
+    transition: color 0.14s, border-color 0.14s;
+}
+.wb-side-tab:hover { color: var(--text); }
+.wb-side-tab.on { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+.wb-side-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+.wb-side-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--rule);
+}
+.wb-side-section:last-child { padding-bottom: 0; border-bottom: 0; }
+.wb-side-section-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.wb-side-section-head h3 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+}
+.wb-side-desc {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--muted);
+}
+.wb-side-section select,
+.wb-side-section input[type="number"],
+.wb-side-section input[type="text"] {
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+}
+.wb-side-section select:focus,
+.wb-side-section input:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: var(--accent);
+}
+.wb-limit-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+}
+.wb-limit-grid .field label { font-size: 11px; white-space: nowrap; }
+.wb-subcard {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--raised);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+}
+.wb-btn-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
 
 /* 右栏只有 320px：键值按单行排，避免时间戳在窄格子里折成三行 */
 .wb-kv { display: grid; grid-template-columns: 1fr; gap: 6px; font-size: 12.5px; }
