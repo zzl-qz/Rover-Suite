@@ -7,17 +7,13 @@ import com.rover.common.db.SqlDialect;
 import com.rover.common.db.SqlSchemaHelper;
 import com.rover.common.json.JsonCodec;
 import com.rover.common.util.Checks;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -155,7 +151,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
             validateOperation(operationId);
             validateIsolateRequest(source, reason, capacityEvidence, minimumHealthyAfter,
                     expiresAt, expectedVersion, now);
-            String requestHash = isolateHash(key, source, actor, reason, capacityEvidence,
+            String requestHash = RouteIsolationCodec.isolateHash(key, source, actor, reason, capacityEvidence,
                     minimumHealthyAfter, expiresAt, expectedVersion);
             try (Connection conn = open()) {
                 conn.setAutoCommit(false);
@@ -213,7 +209,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
             validateActor(actor);
             validateOperation(operationId);
             validateRestoreRequest(source, expectedVersion, capacityEvidence, minimumHealthyAfter);
-            String requestHash = restoreHash(key, source, actor, expectedVersion,
+            String requestHash = RouteIsolationCodec.restoreHash(key, source, actor, expectedVersion,
                     capacityEvidence, minimumHealthyAfter);
             try (Connection conn = open()) {
                 conn.setAutoCommit(false);
@@ -261,7 +257,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
              ResultSet rs = stmt.executeQuery()) {
             List<Isolation> rows = new ArrayList<>();
             while (rs.next()) {
-                rows.add(read(rs));
+                rows.add(RouteIsolationCodec.read(rs));
             }
             return List.copyOf(rows);
         } catch (Exception ex) {
@@ -275,7 +271,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
                                                 long expiresAt, long expectedVersion, String operationId) {
         validateActor(actor);
         validateOperation(operationId);
-        String requestHash = isolateHash(key, source, actor, reason, capacityEvidence,
+        String requestHash = RouteIsolationCodec.isolateHash(key, source, actor, reason, capacityEvidence,
                 minimumHealthyAfter, expiresAt, expectedVersion);
         return replayOperation(operationId, requestHash);
     }
@@ -285,7 +281,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
                                                 String operationId) {
         validateActor(actor);
         validateOperation(operationId);
-        String requestHash = restoreHash(key, source, actor, expectedVersion,
+        String requestHash = RouteIsolationCodec.restoreHash(key, source, actor, expectedVersion,
                 capacityEvidence, minimumHealthyAfter);
         return replayOperation(operationId, requestHash);
     }
@@ -364,7 +360,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
              ResultSet rs = stmt.executeQuery()) {
             Map<String, Isolation> snapshot = new HashMap<>();
             while (rs.next()) {
-                Isolation row = read(rs);
+                Isolation row = RouteIsolationCodec.read(rs);
                 snapshot.put(row.key().cacheKey(), row);
             }
             active.set(Map.copyOf(snapshot));
@@ -386,11 +382,11 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
 
     private Isolation find(Connection conn, Key key) throws Exception {
         try (PreparedStatement stmt = conn.prepareStatement(SELECT_BY_KEY_SQL)) {
-            bindKey(stmt, 1, key);
+            RouteIsolationCodec.bindKey(stmt, 1, key);
             stmt.setString(7, key.host());
             stmt.setInt(8, key.port());
             try (ResultSet rs = stmt.executeQuery()) {
-                return rs.next() ? read(rs) : null;
+                return rs.next() ? RouteIsolationCodec.read(rs) : null;
             }
         }
     }
@@ -404,7 +400,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
                 }
                 Checks.isTrue(requestHash.equals(rs.getString(1)),
                         () -> new IllegalStateException("相同操作号不能用于不同的隔离意图"));
-                return fromMap(JsonCodec.parseObjectMap(rs.getString(2)));
+                return RouteIsolationCodec.fromMap(JsonCodec.parseObjectMap(rs.getString(2)));
             }
         }
     }
@@ -413,7 +409,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
         try (PreparedStatement stmt = conn.prepareStatement(INSERT_OPERATION_SQL)) {
             stmt.setString(1, id);
             stmt.setString(2, hash);
-            stmt.setString(3, JsonCodec.toJson(toMap(row)));
+            stmt.setString(3, JsonCodec.toJson(RouteIsolationCodec.toMap(row)));
             stmt.setLong(4, System.currentTimeMillis());
             stmt.executeUpdate();
         }
@@ -466,7 +462,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
     private static void upsertIsolation(Connection conn, boolean insertNew, Isolation saved) throws Exception {
         if (insertNew) {
             try (PreparedStatement stmt = conn.prepareStatement(INSERT_ISOLATION_SQL)) {
-                bindInsert(stmt, saved);
+                RouteIsolationCodec.bindInsert(stmt, saved);
                 stmt.executeUpdate();
             }
             return;
@@ -482,7 +478,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
             stmt.setLong(8, saved.expiresAtMillis());
             stmt.setLong(9, System.currentTimeMillis());
             stmt.setLong(10, saved.version());
-            bindKey(stmt, 11, saved.key());
+            RouteIsolationCodec.bindKey(stmt, 11, saved.key());
             stmt.setString(17, saved.key().host());
             stmt.setInt(18, saved.key().port());
             stmt.executeUpdate();
@@ -498,7 +494,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
             stmt.setInt(4, saved.minimumHealthyAfter());
             stmt.setLong(5, now);
             stmt.setLong(6, saved.version());
-            bindKey(stmt, 7, key);
+            RouteIsolationCodec.bindKey(stmt, 7, key);
             stmt.setString(13, key.host());
             stmt.setInt(14, key.port());
             stmt.setLong(15, expectedVersion);
@@ -522,131 +518,6 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
         try {
             conn.setAutoCommit(true);
         } catch (Exception ignored) {
-        }
-    }
-
-    private static void bindInsert(PreparedStatement stmt, Isolation value) throws Exception {
-        Key key = value.key();
-        bindKey(stmt, 1, key);
-        stmt.setString(7, key.host());
-        stmt.setInt(8, key.port());
-        stmt.setString(9, value.source().name());
-        stmt.setString(10, value.state().name());
-        stmt.setString(11, value.requestedBy());
-        stmt.setString(12, value.reason());
-        stmt.setString(13, value.capacityEvidence());
-        stmt.setInt(14, value.minimumHealthyAfter());
-        stmt.setLong(15, value.createdAtMillis());
-        stmt.setLong(16, value.expiresAtMillis());
-        stmt.setLong(17, System.currentTimeMillis());
-        stmt.setLong(18, value.version());
-    }
-
-    private static void bindKey(PreparedStatement stmt, int start, Key key) throws Exception {
-        stmt.setString(start, key.routeUid());
-        stmt.setLong(start + 1, key.generation());
-        stmt.setString(start + 2, key.routeId());
-        stmt.setString(start + 3, key.serviceName());
-        stmt.setString(start + 4, key.group());
-        stmt.setString(start + 5, key.instanceId());
-    }
-
-    private static Isolation read(ResultSet rs) throws Exception {
-        Key key = new Key(
-                rs.getString(1),
-                rs.getLong(2),
-                rs.getString(3),
-                rs.getString(4),
-                rs.getString(5),
-                rs.getString(6),
-                rs.getString(7),
-                rs.getInt(8));
-        return new Isolation(
-                key,
-                Source.valueOf(rs.getString(9)),
-                State.valueOf(rs.getString(10)),
-                rs.getString(11),
-                rs.getString(12),
-                rs.getString(13),
-                rs.getInt(14),
-                rs.getLong(15),
-                rs.getLong(16),
-                rs.getLong(17));
-    }
-
-    private static Map<String, Object> toMap(Isolation value) {
-        Key key = value.key();
-        return Map.ofEntries(
-                Map.entry("routeUid", key.routeUid()),
-                Map.entry("generation", key.generation()),
-                Map.entry("routeId", key.routeId()),
-                Map.entry("serviceName", key.serviceName()),
-                Map.entry("group", key.group()),
-                Map.entry("instanceId", key.instanceId()),
-                Map.entry("host", key.host()),
-                Map.entry("port", key.port()),
-                Map.entry("source", value.source().name()),
-                Map.entry("state", value.state().name()),
-                Map.entry("requestedBy", value.requestedBy()),
-                Map.entry("reason", value.reason()),
-                Map.entry("capacityEvidence", value.capacityEvidence()),
-                Map.entry("minimumHealthyAfter", value.minimumHealthyAfter()),
-                Map.entry("createdAtMillis", value.createdAtMillis()),
-                Map.entry("expiresAtMillis", value.expiresAtMillis()),
-                Map.entry("version", value.version()));
-    }
-
-    private static Isolation fromMap(Map<String, Object> map) {
-        Key key = new Key(
-                stringField(map, "routeUid"),
-                longField(map, "generation"),
-                stringField(map, "routeId"),
-                stringField(map, "serviceName"),
-                stringField(map, "group"),
-                stringField(map, "instanceId"),
-                stringField(map, "host"),
-                (int) longField(map, "port"));
-        return new Isolation(
-                key,
-                Source.valueOf(stringField(map, "source")),
-                State.valueOf(stringField(map, "state")),
-                stringField(map, "requestedBy"),
-                stringField(map, "reason"),
-                stringField(map, "capacityEvidence"),
-                (int) longField(map, "minimumHealthyAfter"),
-                longField(map, "createdAtMillis"),
-                longField(map, "expiresAtMillis"),
-                longField(map, "version"));
-    }
-
-    private static String stringField(Map<String, Object> map, String key) {
-        return Objects.toString(map.get(key), "");
-    }
-
-    private static long longField(Map<String, Object> map, String key) {
-        return ((Number) map.get(key)).longValue();
-    }
-
-    private static String isolateHash(Key key, Source source, String actor, String reason,
-                                      String capacityEvidence, int minimumHealthyAfter,
-                                      long expiresAt, long expectedVersion) {
-        return hash("ISOLATE|" + key.canonical() + "|" + source + "|" + actor + "|" + reason
-                + "|" + capacityEvidence + "|" + minimumHealthyAfter + "|" + expiresAt + "|" + expectedVersion);
-    }
-
-    private static String restoreHash(Key key, Source source, String actor, long expectedVersion,
-                                      String capacityEvidence, int minimumHealthyAfter) {
-        return hash("RESTORE|" + key.canonical() + "|" + source + "|" + actor + "|" + expectedVersion
-                + "|" + capacityEvidence + "|" + minimumHealthyAfter);
-    }
-
-    private static String hash(String value) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest);
-        } catch (NoSuchAlgorithmException ex) {
-            throw new IllegalStateException("JVM 不支持 SHA-256", ex);
         }
     }
 
