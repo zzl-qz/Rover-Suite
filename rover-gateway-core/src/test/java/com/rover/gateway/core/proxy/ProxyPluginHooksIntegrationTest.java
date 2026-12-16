@@ -70,17 +70,8 @@ class ProxyPluginHooksIntegrationTest {
                 .build();
         server.start();
         try {
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(3))
-                    .version(HttpClient.Version.HTTP_1_1)
-                    .build();
-
-            HttpResponse<String> rewrittenResp = client.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + gatewayPort + "/api/rewrite/old?x=1"))
-                            .GET()
-                            .timeout(Duration.ofSeconds(5))
-                            .build(),
-                    HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> rewrittenResp = sendGet(
+                    "http://127.0.0.1:" + gatewayPort + "/api/rewrite/old?x=1");
 
             assertEquals(200, rewrittenResp.statusCode());
             assertEquals("uri=/v2/backend/items?rewritten=1&src=" + outbound + ";req=plugin-ok",
@@ -94,12 +85,8 @@ class ProxyPluginHooksIntegrationTest {
                     "代理层不得允许插件篡改 Content-Length 帧头");
 
             // 零插件路由走零分配快速路径，原始路径与 stripPrefix 行为完全不变
-            HttpResponse<String> plainResp = client.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + gatewayPort + "/api/plain/hello?k=2"))
-                            .GET()
-                            .timeout(Duration.ofSeconds(5))
-                            .build(),
-                    HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> plainResp = sendGet(
+                    "http://127.0.0.1:" + gatewayPort + "/api/plain/hello?k=2");
             assertEquals(200, plainResp.statusCode());
             assertEquals("uri=/plain/hello?k=2;req=none", plainResp.body());
             assertEquals("secret-val", plainResp.headers().firstValue("X-Upstream-Secret").orElse(null));
@@ -107,6 +94,19 @@ class ProxyPluginHooksIntegrationTest {
             server.shutdown();
             backend.stop(0);
         }
+    }
+
+    private static HttpResponse<String> sendGet(String url) throws Exception {
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(3))
+                .version(HttpClient.Version.HTTP_1_1)
+                .build();
+        return client.send(
+                HttpRequest.newBuilder(URI.create(url))
+                        .GET()
+                        .timeout(Duration.ofSeconds(5))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     private static HttpServer startEchoBackend() throws IOException {
