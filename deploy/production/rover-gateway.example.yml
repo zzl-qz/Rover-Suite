@@ -60,6 +60,25 @@ rover:
         address: 10.0.10.11:8888
         token: "REPLACE_WITH_LONG_PROTOCOL_TOKEN"
         reconcileIntervalMs: 30000
+    # 持久化状态存储（路由变更回执 / 实例隔离 / 配置动作）：
+    # 默认内置 SQLite 单文件（零配置，单节点开箱即用）；多节点部署可切换为 MySQL 或 PostgreSQL。
+    storage:
+      # 可选：sqlite（默认） | mysql | postgresql（别名 pg） | h2（历史兼容）
+      type: sqlite
+      # 嵌入式后端文件路径（留空则自动落到 config/runtime-overlay 旁的 .db 文件）
+      # path: ./data/rover-gateway.db
+      # --- MySQL 示例（多节点共享存储）---
+      # type: mysql
+      # url: jdbc:mysql://10.0.10.20:3306/rover_gateway?useSSL=false&serverTimezone=UTC
+      # username: rover
+      # password: "REPLACE_WITH_DB_PASSWORD"
+      # maxPoolSize: 10
+      # --- PostgreSQL 示例（多节点共享存储）---
+      # type: postgresql
+      # url: jdbc:postgresql://10.0.10.20:5432/rover_gateway
+      # username: rover
+      # password: "REPLACE_WITH_DB_PASSWORD"
+      # maxPoolSize: 10
     # 按业务改路由；下列仅为占位
     routes:
       - id: demo-api
