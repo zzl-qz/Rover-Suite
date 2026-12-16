@@ -344,9 +344,11 @@ public class RouteTableManager {
         assignIdentities(normalized, getRouteMatcher().listRoutes(), false);
         rejectInvalidatedIsolations(normalized);
         RouteMatcher nextMatcher = new RouteMatcher(normalized);
+        // 持久化与历史快照必须使用 RouteMatcher 规范排序后的列表，与 currentState() 保持严格一致
+        List<RouteConfig> published = nextMatcher.listRoutes();
         PreparedPublish publishRuntime;
         try {
-            publishRuntime = publisher.preparePublish(nextMatcher, normalized);
+            publishRuntime = publisher.preparePublish(nextMatcher, published);
         } catch (IllegalArgumentException ex) {
             recordRejection(operationId, requestHash, OperationStatus.REJECTED, ex.getMessage());
             throw ex;
@@ -357,8 +359,8 @@ public class RouteTableManager {
         try {
             routeOverlayStore.operations().commit(
                     currentState(),
-                    new RouteOverlayStore.AppliedState(nextRevision, operationId, now, normalized),
-                    receipt(operationId, requestHash, OperationStatus.APPLIED, nextRevision, message, now, normalized));
+                    new RouteOverlayStore.AppliedState(nextRevision, operationId, now, published),
+                    receipt(operationId, requestHash, OperationStatus.APPLIED, nextRevision, message, now, published));
         } catch (RuntimeException | Error ex) {
             publishRuntime.abort();
             throw ex;
@@ -369,10 +371,10 @@ public class RouteTableManager {
 
         revision = nextRevision;
         appliedOperationId = operationId == null ? "" : operationId;
-        pushHistory(new VersionedRoutes(nextRevision, normalized));
+        pushHistory(new VersionedRoutes(nextRevision, published));
         log.info("路由已热更新, count={}, revision={}, operationId={}, overlay={}",
-                normalized.size(), nextRevision, appliedOperationId, routeOverlayStore.getPath().toAbsolutePath());
-        return new RouteChangeResult("APPLIED", nextRevision, appliedOperationId, message, normalized);
+                published.size(), nextRevision, appliedOperationId, routeOverlayStore.getPath().toAbsolutePath());
+        return new RouteChangeResult("APPLIED", nextRevision, appliedOperationId, message, published);
     }
 
     private void rejectInvalidatedIsolations(List<RouteConfig> candidate) {
