@@ -296,6 +296,87 @@ public class AdminConfigService {
         }
     }
 
+    /** 读取 Gateway 已注册插件目录、可复用模板及各路由插件生效摘要。 */
+    public Map<String, Object> loadPlugins() {
+        try {
+            JsonNode node = httpClient.getJson(properties.getGatewayUrl(), ManageApiPaths.PLUGINS);
+            return JsonCodec.parseObjectMap(node.toString());
+        } catch (ManageApiCallException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("读取 Gateway 插件目录失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * 原子热更新单条路由的插件编排配置，revision 冲突时透传 409。
+     * @param body 包含 routeId/businessPrefix、revision、可选 operationId/pluginConfigId/plugins
+     */
+    public Map<String, Object> updateRoutePlugins(Map<String, Object> body) {
+        Checks.isNotNull(body, () -> new IllegalArgumentException("请求体不能为空"));
+        String routeKey = resolveRouteKey(body);
+        Checks.isTrue(!routeKey.isBlank(), () -> new IllegalArgumentException("需要 routeId 或 businessPrefix"));
+        requireValidRevision(body.get(ManageApiPaths.PARAM_REVISION));
+
+        Map<String, Object> payload = new LinkedHashMap<>(body);
+        if (textValue(payload.get(ManageApiPaths.PARAM_OPERATION_ID)).isBlank()) {
+            payload.put(ManageApiPaths.PARAM_OPERATION_ID, UUID.randomUUID().toString());
+        }
+        String templateId = textValue(payload.get("pluginConfigId"));
+        int pluginCount = payload.get("plugins") instanceof Map<?, ?> map ? map.size() : 0;
+        String detail = "plugins=" + pluginCount + (templateId.isEmpty() ? "" : ",template=" + templateId);
+
+        try {
+            Map<String, Object> result = httpClient.putJson(
+                    properties.getGatewayUrl(), ManageApiPaths.ROUTES_PLUGINS, payload);
+            auditLogger.recordOperation(
+                    RecordType.CONFIG_CHANGE, "updateRoutePlugins", routeKey, templateId, detail);
+            return result;
+        } catch (ManageApiCallException ex) {
+            auditLogger.recordOperation(
+                    RecordType.ERROR, "updateRoutePlugins", routeKey, templateId, "FAILED:" + ex.getMessage());
+            throw ex;
+        } catch (Exception ex) {
+            auditLogger.recordOperation(
+                    RecordType.ERROR, "updateRoutePlugins", routeKey, templateId, "FAILED:" + ex.getMessage());
+            throw new ManageApiCallException(0, "调用 Gateway 更新路由插件失败", ex);
+        }
+    }
+
+    /** 读取 Gateway 当前可复用命名插件组合模板（pluginConfigs）。 */
+    public Map<String, Object> loadPluginConfigs() {
+        try {
+            JsonNode node = httpClient.getJson(properties.getGatewayUrl(), ManageApiPaths.PLUGIN_CONFIGS);
+            return JsonCodec.parseObjectMap(node.toString());
+        } catch (ManageApiCallException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("读取 Gateway 插件组合模板失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    /** 原子热更新 Gateway 可复用命名插件组合模板并记录配置变更审计。 */
+    public Map<String, Object> updatePluginConfigs(Map<String, Object> body) {
+        Checks.isNotNull(body, () -> new IllegalArgumentException("请求体不能为空"));
+        Object rawTemplates = body.containsKey("pluginConfigs") ? body.get("pluginConfigs") : body;
+        int templateCount = rawTemplates instanceof Map<?, ?> map ? map.size() : 0;
+        try {
+            Map<String, Object> result = httpClient.putJson(
+                    properties.getGatewayUrl(), ManageApiPaths.PLUGIN_CONFIGS, body);
+            auditLogger.recordOperation(
+                    RecordType.CONFIG_CHANGE, "updatePluginConfigs", "plugin-configs", "", "count=" + templateCount);
+            return result;
+        } catch (ManageApiCallException ex) {
+            auditLogger.recordOperation(
+                    RecordType.ERROR, "updatePluginConfigs", "plugin-configs", "", "FAILED:" + ex.getMessage());
+            throw ex;
+        } catch (Exception ex) {
+            auditLogger.recordOperation(
+                    RecordType.ERROR, "updatePluginConfigs", "plugin-configs", "", "FAILED:" + ex.getMessage());
+            throw new ManageApiCallException(0, "调用 Gateway 更新插件组合模板失败", ex);
+        }
+    }
+
     public List<Map<String, Object>> listInstances() {
         return observability.listInstances();
     }
@@ -384,6 +465,38 @@ public class AdminConfigService {
         Checks.isTrue(
                 operationId != null && !operationId.isBlank(),
                 () -> new IllegalArgumentException("需要 operationId"));
+    }
+
+    private static String resolveRouteKey(Map<String, Object> body) {
+        String routeId = textValue(body.get(ManageApiPaths.PARAM_ROUTE_ID));
+        if (!routeId.isBlank()) {
+            return routeId;
+        }
+        return textValue(body.get(ManageApiPaths.PARAM_BUSINESS_PREFIX));
+    }
+
+    private static void requireValidRevision(Object rawRevision) {
+        Checks.isNotNull(rawRevision, () -> new IllegalArgumentException("需要有效的 revision"));
+        if (rawRevision instanceof Integer || rawRevision instanceof Long) {
+            long value = ((Number) rawRevision).longValue();
+            Checks.isTrue(value >= 0 && value <= Integer.MAX_VALUE,
+                    () -> new IllegalArgumentException("revision 必须为非负整数"));
+            return;
+        }
+        if (rawRevision instanceof String text && !text.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(text.strip());
+                Checks.isTrue(parsed >= 0, () -> new IllegalArgumentException("revision 必须为非负整数"));
+                return;
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException("revision 必须为非负整数", ex);
+            }
+        }
+        throw new IllegalArgumentException("revision 必须为非负整数");
+    }
+
+    private static String textValue(Object raw) {
+        return raw == null ? "" : String.valueOf(raw).strip();
     }
 
     private static void appendStringKeyRows(Object rawItems, List<Map<String, Object>> target) {
