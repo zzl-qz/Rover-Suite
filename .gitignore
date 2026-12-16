@@ -25,10 +25,12 @@ logs/
 *.out.log
 nohup.out
 
-# ===== H2 落盘记录库（本地数据，绝不入库）=====
-# 默认路径 ./rover-logs/rover（由 rover.admin.log-store-path 配置），会生成 rover.mv.db / rover.trace.db
-# 这些是本机运行数据，含历史日志/证据，不应进入版本库
+# ===== 本地嵌入式记录库（SQLite / H2 本地数据，绝不入库）=====
+# 默认路径 ./rover-logs/rover，会生成 rover.db（SQLite WAL）或 rover.mv.db（H2）
 rover-logs/
+*.db
+*.db-wal
+*.db-shm
 *.mv.db
 *.admin-agent.lock
 *.trace.db
