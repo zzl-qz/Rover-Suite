@@ -18,6 +18,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -28,6 +29,7 @@ import java.util.concurrent.atomic.AtomicLong;
 final class KeepAliveBenchClient {
 
     private static final int SOCKET_TIMEOUT_MILLIS = 10_000;
+    private static final int WARMUP_AWAIT_SECONDS = 30;
     private static final int IO_BUFFER_BYTES = 16 * 1024;
     private static final int HEADER_LINE_LIMIT = 4096;
 
@@ -63,6 +65,7 @@ final class KeepAliveBenchClient {
         AtomicInteger errorCount = new AtomicInteger();
         CountDownLatch warmupReady = new CountDownLatch(concurrency);
         CountDownLatch startGate = new CountDownLatch(1);
+        AtomicBoolean aborted = new AtomicBoolean();
         AtomicLong wallStartNanos = new AtomicLong();
         AtomicLong wallEndNanos = new AtomicLong();
 
@@ -83,12 +86,16 @@ final class KeepAliveBenchClient {
                             successCount,
                             errorCount,
                             warmupReady,
-                            startGate);
+                            startGate,
+                            aborted);
                     return null;
                 });
             }
 
-            warmupReady.await();
+            if (!warmupReady.await(WARMUP_AWAIT_SECONDS, TimeUnit.SECONDS)) {
+                aborted.set(true);
+                throw new IllegalStateException("压测工作线程预热等待超时（超过 " + WARMUP_AWAIT_SECONDS + " 秒）");
+            }
             wallStartNanos.set(System.nanoTime());
             startGate.countDown();
             for (Future<Void> future : futures) {
@@ -96,6 +103,8 @@ final class KeepAliveBenchClient {
             }
             wallEndNanos.set(System.nanoTime());
         } finally {
+            aborted.set(true);
+            startGate.countDown();
             pool.shutdown();
             if (!pool.awaitTermination(5, TimeUnit.SECONDS)) {
                 pool.shutdownNow();
@@ -129,13 +138,16 @@ final class KeepAliveBenchClient {
             AtomicInteger successCount,
             AtomicInteger errorCount,
             CountDownLatch warmupReady,
-            CountDownLatch startGate) throws Exception {
+            CountDownLatch startGate,
+            AtomicBoolean aborted) throws Exception {
         byte[] discardBuf = new byte[4096];
-        Socket socket = openSocket(host, port);
-        OutputStream out = socket.getOutputStream();
-        BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), IO_BUFFER_BYTES);
+        Socket socket = null;
+        boolean warmupSignaled = false;
         try {
-            for (int i = 0; i < warmupCount; i++) {
+            socket = openSocket(host, port);
+            OutputStream out = socket.getOutputStream();
+            BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), IO_BUFFER_BYTES);
+            for (int i = 0; i < warmupCount && !aborted.get(); i++) {
                 ResponseMeta meta = exchangeFast(out, in, requestBytes, discardBuf);
                 if (meta.closeRequested()) {
                     socket.close();
@@ -144,12 +156,16 @@ final class KeepAliveBenchClient {
                     in = new BufferedInputStream(socket.getInputStream(), IO_BUFFER_BYTES);
                 }
             }
+            warmupSignaled = true;
             warmupReady.countDown();
             startGate.await();
+            if (aborted.get()) {
+                return;
+            }
 
             int localSuccess = 0;
             int localErrors = 0;
-            for (int i = 0; i < measuredCount; i++) {
+            for (int i = 0; i < measuredCount && !aborted.get(); i++) {
                 long reqStart = System.nanoTime();
                 ResponseMeta meta = exchangeFast(out, in, requestBytes, discardBuf);
                 latencies[i] = System.nanoTime() - reqStart;
@@ -167,8 +183,16 @@ final class KeepAliveBenchClient {
             }
             successCount.addAndGet(localSuccess);
             errorCount.addAndGet(localErrors);
+        } catch (Throwable err) {
+            aborted.set(true);
+            throw err;
         } finally {
-            socket.close();
+            if (!warmupSignaled) {
+                warmupReady.countDown();
+            }
+            if (socket != null) {
+                socket.close();
+            }
         }
     }
 
