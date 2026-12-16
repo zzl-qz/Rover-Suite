@@ -25,6 +25,7 @@ public class GatewayManageApi extends AbstractManageApi {
     private final GatewayRuntime runtime;
     private final ManageRuntimeHandler runtimeHandler;
     private final ManageRouteHandler routeHandler;
+    private final ManagePluginHandler pluginHandler;
     private final ManageIsolationHandler isolationHandler;
     private final ManageConfigActionHandler configActionHandler;
     private final Map<String, BiConsumer<ChannelHandlerContext, FullHttpRequest>> getRoutes;
@@ -34,6 +35,7 @@ public class GatewayManageApi extends AbstractManageApi {
         this.runtime = runtime;
         this.runtimeHandler = new ManageRuntimeHandler(runtime);
         this.routeHandler = new ManageRouteHandler(runtime);
+        this.pluginHandler = new ManagePluginHandler(runtime);
         this.isolationHandler = new ManageIsolationHandler(runtime);
         this.configActionHandler = new ManageConfigActionHandler(runtime);
         this.getRoutes = Map.of(
@@ -50,6 +52,9 @@ public class GatewayManageApi extends AbstractManageApi {
                 ManageApiPaths.ROUTES_PREVIEW, routeHandler::handleRoutesPreview,
                 ManageApiPaths.ROUTES_TARGET_WEIGHT, routeHandler::handleTargetWeight,
                 ManageApiPaths.ROUTES_ROLLBACK, routeHandler::handleRollback,
+                ManageApiPaths.ROUTES_PLUGINS, pluginHandler::handleRoutePlugins,
+                ManageApiPaths.PLUGINS, pluginHandler::handlePlugins,
+                ManageApiPaths.PLUGIN_CONFIGS, pluginHandler::handlePluginConfigs,
                 ManageApiPaths.ROUTES, routeHandler::handleRoutes);
     }
 
