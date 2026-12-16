@@ -115,22 +115,26 @@ class RewriteSpiAndBenchmarkTest {
     }
 
     @Test
-    void serviceLoaderDiscoversAllNineBuiltinPluginFactories() {
+    void serviceLoaderDiscoversAllTwelveBuiltinPluginFactories() {
         Map<String, RoutePluginFactory> discovered = new LinkedHashMap<>();
         for (RoutePluginFactory factory : ServiceLoader.load(RoutePluginFactory.class)) {
             discovered.put(factory.name(), factory);
         }
-        Map<String, Integer> expectedPriorities = Map.of(
-                MockResponsePluginFactory.NAME, 50,
-                IpRestrictionPluginFactory.NAME, 100,
-                CorsPluginFactory.NAME, 150,
-                KeyAuthPluginFactory.NAME, 200,
-                JwtAuthPluginFactory.NAME, 210,
-                ExtPluginPreReqFactory.NAME, 250,
-                RateLimitPluginFactory.NAME, 300,
-                HeaderRewritePluginFactory.NAME, 400,
-                ResponseRewritePluginFactory.NAME, 450);
+        Map<String, Integer> expectedPriorities = new LinkedHashMap<>();
+        expectedPriorities.put(MockResponsePluginFactory.NAME, 50);
+        expectedPriorities.put(IpRestrictionPluginFactory.NAME, 100);
+        expectedPriorities.put(WafPluginFactory.NAME, 120);
+        expectedPriorities.put(CorsPluginFactory.NAME, 150);
+        expectedPriorities.put(FaultInjectionPluginFactory.NAME, 180);
+        expectedPriorities.put(KeyAuthPluginFactory.NAME, 200);
+        expectedPriorities.put(JwtAuthPluginFactory.NAME, 210);
+        expectedPriorities.put(ExtPluginPreReqFactory.NAME, 250);
+        expectedPriorities.put(RateLimitPluginFactory.NAME, 300);
+        expectedPriorities.put(HeaderRewritePluginFactory.NAME, 400);
+        expectedPriorities.put(ResponseRewritePluginFactory.NAME, 450);
+        expectedPriorities.put(TrafficMirrorPluginFactory.NAME, 480);
 
+        assertEquals(12, expectedPriorities.size());
         assertEquals(expectedPriorities.size(), discovered.size());
         for (Map.Entry<String, Integer> entry : expectedPriorities.entrySet()) {
             RoutePluginFactory factory = discovered.get(entry.getKey());

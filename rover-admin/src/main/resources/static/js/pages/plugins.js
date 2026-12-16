@@ -25,6 +25,18 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 message: 'Forbidden',
             },
         },
+        waf: {
+            defaultPriority: 120,
+            label: 'WAF 安全防护',
+            config: {
+                mode: 'block',
+                rulesets: ['sqli', 'xss', 'path-traversal', 'cmd-injection', 'ssrf', 'scanner'],
+                inspectPath: true,
+                inspectQuery: true,
+                status: 403,
+                message: 'Blocked by WAF',
+            },
+        },
         cors: {
             defaultPriority: 150,
             label: 'CORS 跨域',
@@ -34,6 +46,21 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 allowHeaders: ['*'],
                 allowCredentials: false,
                 maxAgeSeconds: 3600,
+            },
+        },
+        'fault-injection': {
+            defaultPriority: 180,
+            label: '故障注入',
+            config: {
+                delay: {
+                    durationMillis: 200,
+                    percentage: 10.0,
+                },
+                abort: {
+                    status: 503,
+                    body: 'Injected Fault',
+                    percentage: 0.0,
+                },
             },
         },
         'key-auth': {
@@ -103,18 +130,31 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 remove: [],
             },
         },
+        'traffic-mirror': {
+            defaultPriority: 480,
+            label: '影子流量镜像',
+            config: {
+                host: 'http://127.0.0.1:9090',
+                sampleRatio: 0.1,
+                timeoutMillis: 1000,
+                maxInflight: 64,
+            },
+        },
     };
 
     const BUILTIN_PLUGIN_ORDER = [
         'mock-response',
         'ip-restriction',
+        'waf',
         'cors',
+        'fault-injection',
         'key-auth',
         'jwt-auth',
         'ext-plugin-pre-req',
         'rate-limit',
         'header-rewrite',
         'response-rewrite',
+        'traffic-mirror',
     ];
 
     let entrySeq = 0;
