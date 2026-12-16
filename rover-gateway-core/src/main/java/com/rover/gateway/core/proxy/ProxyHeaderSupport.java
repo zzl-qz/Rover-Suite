@@ -12,6 +12,7 @@ import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.DefaultHttpResponse;
+import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaders;
@@ -21,9 +22,14 @@ import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.handler.codec.http2.Http2StreamChannel;
+import io.netty.handler.codec.http2.HttpConversionUtil;
 import io.netty.util.AttributeKey;
 import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpResponse.ResponseInfo;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -41,6 +47,8 @@ public final class ProxyHeaderSupport {
 
     private static final String EVENT_STREAM_MEDIA_TYPE = "text/event-stream";
     private static final int DEFAULT_HTTP_PORT = 80;
+    private static final int DEFAULT_HTTPS_PORT = 443;
+    private static final String HTTP2_EXTENSION_HEADER_PREFIX = "x-http2-";
 
     private ProxyHeaderSupport() {
     }
@@ -86,6 +94,49 @@ public final class ProxyHeaderSupport {
             outbound.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0);
         }
         HttpUtil.setKeepAlive(outbound, true);
+        return outbound;
+    }
+
+    /**
+     * 构造 HTTP/2 与 gRPC 出站请求：剔除 RFC 9113 禁止的逐跳头与伪头，
+     * 写入 {@code x-http2-scheme}、{@code Host(:authority)}、{@code te: trailers} 与 W3C 链路头。
+     */
+    public static DefaultHttpRequest buildHttp2OutboundRequest(
+            ChannelHandlerContext clientCtx,
+            HttpRequest inbound,
+            URI uri,
+            int port,
+            boolean tls,
+            GatewayRequestContext requestContext) {
+        DefaultHttpRequest outbound = new DefaultHttpRequest(
+                HttpVersion.HTTP_1_1,
+                inbound.method(),
+                requestUri(uri));
+        for (Map.Entry<String, String> header : inbound.headers()) {
+            String name = header.getKey();
+            if (name == null || name.isEmpty() || name.charAt(0) == ':'
+                    || name.toLowerCase(Locale.ROOT).startsWith(HTTP2_EXTENSION_HEADER_PREFIX)
+                    || HopByHopHeaders.isHopByHop(name)
+                    || HopByHopHeaders.isManagedForward(name)
+                    || (requestContext != null && isW3cTraceHeader(name))) {
+                continue;
+            }
+            outbound.headers().add(name, header.getValue());
+        }
+        addForwardedHeaders(clientCtx, inbound, outbound);
+        applyW3cTraceHeaders(requestContext, outbound);
+        outbound.headers().set(HttpHeaderNames.HOST, hostHeader(uri.getHost(), port, tls));
+        outbound.headers().set(
+                HttpConversionUtil.ExtensionHeaderNames.SCHEME.text(),
+                tls ? HttpConstants.SCHEME_HTTPS : HttpConstants.SCHEME_HTTP);
+        if (isGrpcRequest(inbound) || HttpConstants.TE_TRAILERS.equalsIgnoreCase(
+                inbound.headers().get(HttpConstants.TE_HEADER))) {
+            outbound.headers().set(HttpConstants.TE_HEADER, HttpConstants.TE_TRAILERS);
+        }
+        String contentLength = inbound.headers().get(HttpHeaderNames.CONTENT_LENGTH);
+        if (contentLength != null && !contentLength.isBlank()) {
+            outbound.headers().set(HttpHeaderNames.CONTENT_LENGTH, contentLength);
+        }
         return outbound;
     }
 
@@ -162,10 +213,11 @@ public final class ProxyHeaderSupport {
             }
         }
         applyResponseHeaderOps(response.headers(), responseHeaderOps);
-        if (eventStream) {
+        boolean inboundH2 = isHttp2Channel(ctx);
+        if (eventStream && !inboundH2) {
             // 网关可以提前排空 SSE，用最后一个 chunk 结束，不能承诺上游原本的完整长度。
             HttpUtil.setTransferEncodingChunked(response, true);
-        } else {
+        } else if (!eventStream) {
             String contentLength = upstream.headers().get(HttpHeaderNames.CONTENT_LENGTH);
             if (contentLength != null) {
                 response.headers().set(HttpHeaderNames.CONTENT_LENGTH, contentLength);
@@ -174,6 +226,50 @@ public final class ProxyHeaderSupport {
         markResponseStarted(ctx, upstream.status().code());
         // 头先入队，等 body / LastHttpContent 再 flush，小包少一次 syscall。
         writeOnEventLoop(ctx, response, eventStream);
+    }
+
+    /** 构造保留 trailingHeaders（如 gRPC grpc-status/grpc-message）的尾块。 */
+    static LastHttpContent copyLastContent(LastHttpContent source) {
+        if (source == null || source.trailingHeaders().isEmpty()) {
+            return LastHttpContent.EMPTY_LAST_CONTENT;
+        }
+        DefaultLastHttpContent last = new DefaultLastHttpContent(Unpooled.EMPTY_BUFFER);
+        for (Map.Entry<String, String> entry : source.trailingHeaders()) {
+            if (!HopByHopHeaders.isHopByHop(entry.getKey())) {
+                last.trailingHeaders().add(entry.getKey(), entry.getValue());
+            }
+        }
+        return last;
+    }
+
+    /** 回写单帧 Trailers-Only 响应（如 gRPC 立即错误响应 HEADERS + END_STREAM）。 */
+    static void writeTrailersOnlyResponse(
+            ChannelHandlerContext ctx,
+            HttpResponse upstream,
+            List<ResponseHeaderOp> responseHeaderOps) {
+        DefaultFullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, upstream.status(), Unpooled.EMPTY_BUFFER);
+        for (Map.Entry<String, String> header : upstream.headers()) {
+            if (!HopByHopHeaders.isHopByHop(header.getKey())) {
+                response.headers().add(header.getKey(), header.getValue());
+            }
+        }
+        applyResponseHeaderOps(response.headers(), responseHeaderOps);
+        markResponseStarted(ctx, upstream.status().code());
+        writeOnEventLoop(ctx, response, true);
+    }
+
+    /** gRPC 上游失败/超时时回写符合 gRPC over HTTP/2 规范的 Trailers-Only 错误帧。 */
+    static void writeGrpcError(ChannelHandlerContext ctx, int grpcStatusCode, String message) {
+        DefaultFullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.EMPTY_BUFFER);
+        response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_GRPC);
+        response.headers().set(HttpConstants.GRPC_STATUS_HEADER, Integer.toString(grpcStatusCode));
+        if (message != null && !message.isBlank()) {
+            String encoded = URLEncoder.encode(message, StandardCharsets.UTF_8).replace("+", "%20");
+            response.headers().set(HttpConstants.GRPC_MESSAGE_HEADER, encoded);
+        }
+        writeOnEventLoop(ctx, response, true);
     }
 
     /** 写出 JDK 上游响应状态行与头；Content-Length 单独透传，其余 hop-by-hop 丢掉。 */
@@ -286,6 +382,26 @@ public final class ProxyHeaderSupport {
             case RATE_LIMIT -> "Stream connections are being created too fast";
             case ADMITTED -> "Stream limit reached";
         };
+    }
+
+    /** 判断入站请求是否为 gRPC（Content-Type 以 application/grpc 开头，不区分大小写）。 */
+    public static boolean isGrpcRequest(HttpRequest request) {
+        if (request == null) {
+            return false;
+        }
+        String contentType = request.headers().get(HttpHeaderNames.CONTENT_TYPE);
+        if (contentType == null) {
+            return false;
+        }
+        String lower = contentType.trim().toLowerCase(Locale.ROOT);
+        return lower.equals(HttpConstants.MEDIA_TYPE_GRPC)
+                || lower.startsWith(HttpConstants.MEDIA_TYPE_GRPC + "+")
+                || lower.startsWith(HttpConstants.MEDIA_TYPE_GRPC + ";");
+    }
+
+    /** 当前客户端 Channel 是否为 HTTP/2 流通道。 */
+    static boolean isHttp2Channel(ChannelHandlerContext ctx) {
+        return ctx != null && ctx.channel() instanceof Http2StreamChannel;
     }
 
     /** Accept 头声明要事件流：可以在碰上游之前就拒绝，重连风暴不会放大成对后端的请求风暴。 */
@@ -410,11 +526,23 @@ public final class ProxyHeaderSupport {
     }
 
     static String hostHeader(String host, int port) {
-        return port == DEFAULT_HTTP_PORT ? host : host + ":" + port;
+        return hostHeader(host, port, false);
+    }
+
+    static String hostHeader(String host, int port, boolean tls) {
+        int defaultPort = tls ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT;
+        return port == defaultPort ? host : host + ":" + port;
     }
 
     static String clientIp(ChannelHandlerContext ctx) {
-        if (ctx != null && ctx.channel() != null && ctx.channel().remoteAddress() instanceof InetSocketAddress address) {
+        if (ctx == null || ctx.channel() == null) {
+            return null;
+        }
+        SocketAddress remote = ctx.channel().remoteAddress();
+        if (remote == null && ctx.channel().parent() != null) {
+            remote = ctx.channel().parent().remoteAddress();
+        }
+        if (remote instanceof InetSocketAddress address) {
             return address.getAddress().getHostAddress();
         }
         return null;

@@ -40,7 +40,9 @@ final class NettyUpstreamResponseHandler extends ChannelInboundHandlerAdapter {
             }
             if (msg instanceof HttpResponse response) {
                 handleResponseHead(exchange, response);
-                return;
+                if (!(msg instanceof HttpContent)) {
+                    return;
+                }
             }
             if (msg instanceof HttpContent content) {
                 handleResponseContent(exchange, content);
@@ -138,7 +140,10 @@ final class NettyUpstreamResponseHandler extends ChannelInboundHandlerAdapter {
                     last || exchange.eventStream);
         }
         if (last) {
-            ProxyHeaderSupport.writeOnEventLoop(exchange.clientCtx, LastHttpContent.EMPTY_LAST_CONTENT, true);
+            ProxyHeaderSupport.writeOnEventLoop(
+                    exchange.clientCtx,
+                    ProxyHeaderSupport.copyLastContent((LastHttpContent) content),
+                    true);
             client.succeed(exchange, exchange.statusCode, exchange.keepAlive);
         }
     }

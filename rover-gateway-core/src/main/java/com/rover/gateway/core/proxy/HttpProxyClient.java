@@ -3,6 +3,7 @@ package com.rover.gateway.core.proxy;
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.config.GatewayOptions;
+import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.filter.GatewayRequestContext;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.FullHttpRequest;
@@ -49,8 +50,10 @@ public class HttpProxyClient {
 
     /** 复用同一个 HttpClient，避免每次请求都新建连接池。outbound=jdk 才建。 */
     private final HttpClient httpClient;
-    /** Netty 出站；outbound=netty 时走这条，JDK 客户端留着可切回。 */
+    /** Netty HTTP/1.1 & HTTPS 出站；outbound=netty 时走这条，JDK 客户端留着可切回。 */
     private final NettyUpstreamClient nettyClient;
+    /** Netty HTTP/2（h2/h2c）与 gRPC（grpc/grpcs）多路复用出站。 */
+    private final NettyHttp2UpstreamClient http2Client;
     /** WebSocket 需要专用连接，不能从普通 HTTP 连接池借用。 */
     private final WebSocketProxyClient webSocketClient;
     /** 存活的 SSE / WebSocket 长连接，供运行时在实例下线、路由变更时定向排空。 */
@@ -74,6 +77,7 @@ public class HttpProxyClient {
         this.requestTimeoutMillis = new AtomicLong(DEFAULT_REQUEST_TIMEOUT_MILLIS);
         this.httpClient = null;
         this.nettyClient = null;
+        this.http2Client = null;
         this.webSocketClient = null;
     }
 
@@ -101,7 +105,8 @@ public class HttpProxyClient {
             this.httpClient = null;
             this.nettyClient = new NettyUpstreamClient(
                     connectTimeoutMillis, requestTimeoutMillis, streams, admission, effective);
-            log.info("Gateway 出站代理: Netty（JDK HttpClient 仍可通过 outbound=jdk 切回）");
+            this.http2Client = new NettyHttp2UpstreamClient(connectTimeoutMillis, requestTimeoutMillis, effective);
+            log.info("Gateway 出站代理: Netty（支持 HTTP/1.1、HTTPS、HTTP/2 h2/h2c 与 gRPC 多路复用）");
         } else {
             // 强制 HTTP/1.1，避免部分后端对协议升级兼容不好。这是第一版出站，压测踩过坑，别删。
             this.httpClient = HttpClient.newBuilder()
@@ -109,6 +114,7 @@ public class HttpProxyClient {
                     .version(HttpClient.Version.HTTP_1_1)
                     .build();
             this.nettyClient = null;
+            this.http2Client = null;
             log.info("Gateway 出站代理: JDK HttpClient HTTP/1.1");
         }
     }
@@ -122,9 +128,12 @@ public class HttpProxyClient {
         return requestTimeoutMillis.get();
     }
 
-    /** 在途上游请求数，近似连接池使用情况。 */
+    /** 在途上游请求数，近似代理客户端连接池使用情况。 */
     public int getInFlightCount() {
-        return nettyClient != null ? nettyClient.getInFlightCount() : inFlight.get();
+        if (nettyClient != null) {
+            return nettyClient.getInFlightCount() + (http2Client == null ? 0 : http2Client.getInFlightCount());
+        }
+        return inFlight.get();
     }
 
     /** 活跃 SSE 流数（仅 Netty 出站统计）。 */
@@ -170,12 +179,18 @@ public class HttpProxyClient {
         if (nettyClient != null) {
             nettyClient.setRequestTimeoutMillis(timeoutMillis);
         }
+        if (http2Client != null) {
+            http2Client.setRequestTimeoutMillis(timeoutMillis);
+        }
     }
 
     /** 关掉 Netty 连接池；JDK 模式空操作。 */
     public void close() {
         if (nettyClient != null) {
             nettyClient.close();
+        }
+        if (http2Client != null) {
+            http2Client.close();
         }
         if (webSocketClient != null) {
             webSocketClient.close();
@@ -233,10 +248,23 @@ public class HttpProxyClient {
             }
             return webSocketClient.forwardAsync(ctx, request, targetUrl, body, writeClientError, effectiveOptions);
         }
+        if (http2Client != null && shouldUseHttp2Outbound(request, targetUrl)) {
+            return http2Client.forwardAsync(ctx, request, targetUrl, body, writeClientError, effectiveOptions);
+        }
         if (nettyClient != null) {
             return nettyClient.forwardAsync(ctx, request, targetUrl, body, writeClientError, effectiveOptions);
         }
         return forwardViaJdk(ctx, request, targetUrl, body, writeClientError, effectiveOptions);
+    }
+
+    private static boolean shouldUseHttp2Outbound(HttpRequest request, String targetUrl) {
+        if (targetUrl != null) {
+            int colon = targetUrl.indexOf("://");
+            if (colon > 0 && GatewaySystemProperties.isHttp2Scheme(targetUrl.substring(0, colon))) {
+                return true;
+            }
+        }
+        return ProxyHeaderSupport.isGrpcRequest(request);
     }
 
     /** 仅补发首次转发明确延迟的错误响应。 */
