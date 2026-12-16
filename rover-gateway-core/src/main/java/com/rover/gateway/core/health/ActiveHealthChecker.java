@@ -3,6 +3,7 @@ package com.rover.gateway.core.health;
 import com.rover.common.constants.HttpConstants;
 import com.rover.common.model.ServiceInstance;
 import com.rover.common.util.Checks;
+import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.tls.OutboundTlsSupport;
 import java.io.IOException;
 import java.io.InputStream;
@@ -281,7 +282,7 @@ public final class ActiveHealthChecker implements AutoCloseable {
         Map<String, String> metadata = instance.getMetadata();
         if (metadata != null) {
             String scheme = metadata.get(METADATA_SCHEME);
-            if (HttpConstants.SCHEME_HTTPS.equalsIgnoreCase(scheme)) {
+            if (GatewaySystemProperties.isTlsScheme(scheme)) {
                 return HttpConstants.SCHEME_HTTPS;
             }
         }

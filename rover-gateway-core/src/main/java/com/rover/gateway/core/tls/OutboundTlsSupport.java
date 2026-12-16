@@ -54,15 +54,16 @@ public final class OutboundTlsSupport {
 
         private Holder(TlsSettings settings) {
             TlsSettings effective = settings == null ? TlsSettings.disabled() : settings;
-            this.stateRef = new AtomicReference<>(new State(effective, null, null, false));
+            this.stateRef = new AtomicReference<>(new State(effective, null, null, null, false));
         }
 
         /** 原子热更新出站 TLS 策略：新上下文编译成功后再切换，失败不影响旧连接。 */
         public void reload(TlsSettings settings) {
             TlsSettings effective = settings == null ? TlsSettings.disabled() : settings;
             SslContext compiled = TlsContextFactory.buildClientContext(effective);
+            SslContext compiledH2 = TlsContextFactory.buildHttp2ClientContext(effective);
             SSLContext jdkContext = TlsContextFactory.buildJdkClientSslContext(effective);
-            stateRef.set(new State(effective, compiled, jdkContext, true));
+            stateRef.set(new State(effective, compiled, compiledH2, jdkContext, true));
         }
 
         /** 为出站 https/wss 连接创建带 SNI 与主机名校验（除非显式跳过）的 {@link SslHandler}。 */
@@ -70,6 +71,13 @@ public final class OutboundTlsSupport {
             State current = ensureContext();
             boolean verifyHostname = !current.settings().outboundInsecureSkipVerify();
             return TlsContextFactory.newClientSslHandler(current.context(), alloc, host, port, verifyHostname);
+        }
+
+        /** 为出站 h2/grpcs 连接创建带 ALPN {@code h2}、SNI 与主机名校验的 {@link SslHandler}。 */
+        public SslHandler newHttp2SslHandler(ByteBufAllocator alloc, String host, int port) {
+            State current = ensureHttp2Context();
+            boolean verifyHostname = !current.settings().outboundInsecureSkipVerify();
+            return TlsContextFactory.newClientSslHandler(current.http2Context(), alloc, host, port, verifyHostname);
         }
 
         /** 为 JDK {@link HttpsURLConnection}（如主动健康检查）应用与 Netty 一致的出站信任策略。 */
@@ -89,7 +97,22 @@ public final class OutboundTlsSupport {
                 return current;
             }
             SslContext built = TlsContextFactory.buildClientContext(current.settings());
-            State updated = new State(current.settings(), built, current.jdkContext(), current.jdkInitialized());
+            State updated = new State(
+                    current.settings(), built, current.http2Context(), current.jdkContext(), current.jdkInitialized());
+            if (stateRef.compareAndSet(current, updated)) {
+                return updated;
+            }
+            return stateRef.get();
+        }
+
+        private State ensureHttp2Context() {
+            State current = stateRef.get();
+            if (current.http2Context() != null) {
+                return current;
+            }
+            SslContext built = TlsContextFactory.buildHttp2ClientContext(current.settings());
+            State updated = new State(
+                    current.settings(), current.context(), built, current.jdkContext(), current.jdkInitialized());
             if (stateRef.compareAndSet(current, updated)) {
                 return updated;
             }
@@ -102,7 +125,7 @@ public final class OutboundTlsSupport {
                 return current;
             }
             SSLContext built = TlsContextFactory.buildJdkClientSslContext(current.settings());
-            State updated = new State(current.settings(), current.context(), built, true);
+            State updated = new State(current.settings(), current.context(), current.http2Context(), built, true);
             if (stateRef.compareAndSet(current, updated)) {
                 return updated;
             }
@@ -112,6 +135,7 @@ public final class OutboundTlsSupport {
         private record State(
                 TlsSettings settings,
                 SslContext context,
+                SslContext http2Context,
                 SSLContext jdkContext,
                 boolean jdkInitialized) {
         }

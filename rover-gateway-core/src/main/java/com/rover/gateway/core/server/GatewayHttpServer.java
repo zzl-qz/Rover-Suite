@@ -441,7 +441,9 @@ public class GatewayHttpServer {
 
     private void initChildPipeline(SocketChannel ch, int inboundIdleSeconds) {
         if (sniCertRegistry == null) {
-            configureHttp1Pipeline(ch.pipeline(), inboundIdleSeconds);
+            ch.pipeline().addLast("h2cDetector", new Http2CleartextDetector(
+                    pipeline -> configureHttp1Pipeline(pipeline, inboundIdleSeconds),
+                    this::configureHttp2StreamPipeline));
             return;
         }
         ch.pipeline()

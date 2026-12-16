@@ -53,6 +53,28 @@ public final class GatewaySystemProperties {
                 || "jdk".equalsIgnoreCase(outbound.trim());
     }
 
+    /** 仅 netty 出站支持 HTTP/2（h2/h2c）与 gRPC（grpc/grpcs）上游多路复用透传。 */
+    public static boolean allowsHttp2Upstream(String outbound) {
+        return outbound == null
+                || outbound.isBlank()
+                || "netty".equalsIgnoreCase(outbound.trim());
+    }
+
+    /** 是否为显式 HTTP/2 或 gRPC 上游协议。 */
+    public static boolean isHttp2Scheme(String scheme) {
+        return HttpConstants.SCHEME_H2.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_H2C.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_GRPC.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_GRPCS.equalsIgnoreCase(scheme);
+    }
+
+    /** 是否需要出站 TLS 握手（https / h2 / grpcs）。 */
+    public static boolean isTlsScheme(String scheme) {
+        return HttpConstants.SCHEME_HTTPS.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_H2.equalsIgnoreCase(scheme)
+                || HttpConstants.SCHEME_GRPCS.equalsIgnoreCase(scheme);
+    }
+
     public static boolean currentAllowsHttpsUpstream() {
         return allowsHttpsUpstream(System.getProperty(PROXY_OUTBOUND, "netty"));
     }
@@ -68,7 +90,14 @@ public final class GatewaySystemProperties {
             }
             throw new IllegalArgumentException("当前出站不支持 https 上游 (" + outbound + "): " + targetUrl);
         }
-        throw new IllegalArgumentException("targetUrl 只支持 http/https: " + targetUrl);
+        if (isHttp2Scheme(scheme)) {
+            if (allowsHttp2Upstream(outbound)) {
+                return;
+            }
+            throw new IllegalArgumentException(
+                    "HTTP/2 与 gRPC 上游仅支持 netty 出站 (" + outbound + "): " + targetUrl);
+        }
+        throw new IllegalArgumentException("targetUrl 只支持 http/https/h2/h2c/grpc/grpcs: " + targetUrl);
     }
 
     public static void requireUpstreamScheme(String scheme, String targetUrl) {

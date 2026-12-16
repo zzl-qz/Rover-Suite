@@ -78,10 +78,27 @@ public final class TlsContextFactory {
 
     /** 构造出站客户端（https:// / wss://）不可变 {@link SslContext}。 */
     public static SslContext buildClientContext(TlsSettings settings) {
+        return buildClientContext(settings, false);
+    }
+
+    /** 构造出站 HTTP/2 / gRPC 客户端（h2:// / grpcs://，启用 ALPN {@code h2}）不可变 {@link SslContext}。 */
+    public static SslContext buildHttp2ClientContext(TlsSettings settings) {
+        return buildClientContext(settings, true);
+    }
+
+    private static SslContext buildClientContext(TlsSettings settings, boolean http2Alpn) {
         TlsSettings effective = settings == null ? TlsSettings.disabled() : settings;
         SslContextBuilder builder = SslContextBuilder.forClient()
                 .sslProvider(resolveSslProvider())
                 .protocols(effective.protocols().toArray(String[]::new));
+        if (http2Alpn) {
+            builder.ciphers(Http2SecurityUtil.CIPHERS, SupportedCipherSuiteFilter.INSTANCE)
+                    .applicationProtocolConfig(new ApplicationProtocolConfig(
+                            ApplicationProtocolConfig.Protocol.ALPN,
+                            ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
+                            ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
+                            ApplicationProtocolNames.HTTP_2));
+        }
         if (effective.outboundInsecureSkipVerify()) {
             builder.trustManager(InsecureTrustManagerFactory.INSTANCE);
         } else if (effective.outboundTrustCertPath() != null) {

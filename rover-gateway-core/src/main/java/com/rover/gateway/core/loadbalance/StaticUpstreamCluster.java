@@ -23,6 +23,7 @@ public final class StaticUpstreamCluster {
 
     /** 默认权重。 */
     private static final String METADATA_SCHEME = "scheme";
+    private static final String METADATA_PROTOCOL = "protocol";
     private static final String METADATA_BASE_URL = "baseUrl";
 
     /** 路由加载/热更新时整表替换，热路径只读。 */
@@ -157,7 +158,7 @@ public final class StaticUpstreamCluster {
             }
             int port = uri.getPort();
             if (port < 0) {
-                port = HttpConstants.SCHEME_HTTPS.equalsIgnoreCase(scheme)
+                port = GatewaySystemProperties.isTlsScheme(scheme)
                         ? HttpConstants.DEFAULT_HTTPS_PORT
                         : HttpConstants.DEFAULT_HTTP_PORT;
             }
@@ -170,16 +171,36 @@ public final class StaticUpstreamCluster {
         }
     }
 
-    /** 选中实例后拼转发基址（带 scheme）。 */
+    /** 选中实例后拼转发基址（带 scheme，服务发现实例自动识别 metadata.scheme / metadata.protocol）。 */
     public static String baseUrlOf(ServiceInstance instance) {
         if (instance == null) {
             return null;
         }
-        String base = instance.getMetadata() == null ? null : instance.getMetadata().get(METADATA_BASE_URL);
+        Map<String, String> metadata = instance.getMetadata();
+        String base = metadata == null ? null : metadata.get(METADATA_BASE_URL);
         if (base != null && !base.isBlank()) {
             return base;
         }
-        return HttpConstants.SCHEME_HTTP + "://" + formatHost(instance.getHost()) + ":" + instance.getPort();
+        String scheme = resolveDiscoveredScheme(metadata);
+        return scheme + "://" + formatHost(instance.getHost()) + ":" + instance.getPort();
+    }
+
+    private static String resolveDiscoveredScheme(Map<String, String> metadata) {
+        if (metadata == null) {
+            return HttpConstants.SCHEME_HTTP;
+        }
+        String candidate = metadata.get(METADATA_SCHEME);
+        if (candidate == null || candidate.isBlank()) {
+            candidate = metadata.get(METADATA_PROTOCOL);
+        }
+        if (candidate == null || candidate.isBlank()) {
+            return HttpConstants.SCHEME_HTTP;
+        }
+        String lower = candidate.trim().toLowerCase(Locale.ROOT);
+        if (HttpConstants.SCHEME_HTTPS.equals(lower) || GatewaySystemProperties.isHttp2Scheme(lower)) {
+            return lower;
+        }
+        return HttpConstants.SCHEME_HTTP;
     }
 
     private static String formatHost(String host) {
