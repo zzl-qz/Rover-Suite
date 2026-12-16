@@ -418,6 +418,7 @@ code {
 .chart.tall { height: 280px; }
 
 /* ============ 表格（无填充表头、无斑马纹、细线行隔、等宽数字） ============ */
+.table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .table { width: 100%; border-collapse: collapse; }
 .table th, .table td {
     padding: 11px 12px;
@@ -1960,5 +1961,91 @@ code {
 
 @media (max-width: 1100px) {
     .plugin-tpl-grid { grid-template-columns: 1fr; }
+}
+
+/* ============ 安全态势条、改密弹窗与运维快捷控件 ============ */
+.sidebar-user-actions { display: inline-flex; align-items: center; gap: 4px; }
+
+.posture-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.posture-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 14px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    font-size: 13px;
+}
+.posture-item.warn {
+    background: var(--pill-warning-bg);
+    border-color: #ecd9a8;
+    color: var(--pill-warning-ink);
+}
+.posture-item.danger {
+    background: var(--pill-negative-bg);
+    border-color: #efc2bf;
+    color: var(--pill-negative-ink);
+}
+.posture-item strong { font-weight: 600; flex-shrink: 0; }
+.posture-item span { flex: 1; min-width: 180px; }
+
+.addr-copy-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    padding: 2px 6px;
+    margin: -2px -6px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.14s, border-color 0.14s;
+}
+.addr-copy-btn:hover {
+    background: var(--raised);
+    border-color: var(--border);
+    color: var(--accent);
+}
+
+.modal-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 24, 30, 0.36);
+    z-index: 90;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+}
+.modal-card {
+    width: 100%;
+    max-width: 420px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 22px 24px;
+    box-shadow: 0 8px 24px rgba(19, 22, 25, 0.08); /* taste-skill-ignore: real dialog overlay */
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+.modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+.modal-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
 }
 

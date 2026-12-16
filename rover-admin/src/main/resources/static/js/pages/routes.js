@@ -2,8 +2,13 @@
 window.RoverAdminPages = window.RoverAdminPages || {};
 /** 与网关 ServiceInstance.DEFAULT_WEIGHT 一致：静态地址不写 |权重 时按这个值分流。 */
 const DEFAULT_STATIC_WEIGHT = 100;
+const ROUTE_HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
 const EMPTY_ROUTE_FORM = {
     id: '', businessPrefix: '',
+    hostsText: '',
+    methods: [],
+    priority: '',
+    conditions: null,
     // 静态地址一行一台机器；weight 为空串表示不指定，网关按默认权重算
     staticTargets: [],
     // 原路由只写了单个 targetUrl 时，保存仍写回 targetUrl，避免预览里冒出无意义的差异
@@ -17,6 +22,7 @@ window.RoverAdminPages.routes = {
     data() {
         return {
             routes: [],
+            routeSearch: '',
             routesLoading: false,
             routesRequest: 0,
             instanceIsolations: [],
@@ -48,6 +54,27 @@ window.RoverAdminPages.routes = {
     },
 
     computed: {
+        routeHttpMethodOptions() {
+            return ROUTE_HTTP_METHODS;
+        },
+        filteredRoutes() {
+            const kw = String(this.routeSearch || '').trim().toLowerCase();
+            if (!kw) return this.routes || [];
+            return (this.routes || []).filter(r => {
+                const haystack = [
+                    r.id,
+                    r.businessPrefix,
+                    r.pluginConfigId,
+                    ...(r.hosts || []),
+                    ...(r.methods || []),
+                    ...(r.targets || []).map(t => `${t.serviceName || ''}/${t.group || ''}`),
+                    ...(r.targetUrls || []),
+                    r.targetUrl,
+                    ...Object.keys(r.plugins || {}),
+                ].filter(Boolean).join(' ').toLowerCase();
+                return haystack.includes(kw);
+            });
+        },
         canManageInstanceIsolation() {
             return Boolean(this.auth && this.auth.authenticated && this.auth.permissions
                 && this.auth.permissions.includes('MANAGE_SYSTEM') && !this.auth.writesStopped);
@@ -250,6 +277,12 @@ window.RoverAdminPages.routes = {
                 this.routeForm = {
                     id: route.id || '',
                     businessPrefix: route.businessPrefix || '',
+                    hostsText: Array.isArray(route.hosts) ? route.hosts.join(', ') : '',
+                    methods: Array.isArray(route.methods) ? route.methods.map(m => String(m).toUpperCase()) : [],
+                    priority: route.priority !== undefined && route.priority !== null ? String(route.priority) : '',
+                    conditions: Array.isArray(route.conditions) && route.conditions.length
+                        ? JSON.parse(JSON.stringify(route.conditions))
+                        : null,
                     staticTargets: staticTargets.length ? staticTargets : [{ url: '', weight: '' }],
                     keepSingleTargetUrl: Boolean(route.targetUrl) && !route.targetUrls,
                     targets: targets.length ? targets : [{ serviceName: '', group: '', weight: 100 }],
@@ -273,6 +306,18 @@ window.RoverAdminPages.routes = {
         closeRouteDrawer() {
             this.routeDrawerOpen = false;
             this.resetRouteForm();
+        },
+        toggleRouteMethod(method) {
+            const m = String(method || '').toUpperCase();
+            if (!m) return;
+            const list = Array.isArray(this.routeForm.methods) ? this.routeForm.methods : [];
+            const idx = list.indexOf(m);
+            if (idx >= 0) {
+                list.splice(idx, 1);
+            } else {
+                list.push(m);
+            }
+            this.routeForm.methods = list;
         },
         addTarget() {
             this.routeForm.targets.push({ serviceName: '', group: '', weight: 0 });
@@ -361,6 +406,31 @@ window.RoverAdminPages.routes = {
                 targets: [],
                 stickyHeader: '',
             };
+            const hosts = String(form.hostsText || '')
+                .split(/[\s,，]+/)
+                .map(s => s.trim())
+                .filter(Boolean);
+            if (hosts.length) {
+                payload.hosts = hosts;
+            }
+            const methods = Array.isArray(form.methods)
+                ? form.methods.map(m => String(m || '').trim().toUpperCase()).filter(Boolean)
+                : [];
+            if (methods.length) {
+                payload.methods = methods;
+            }
+            const rawPriority = String(form.priority ?? '').trim();
+            if (rawPriority !== '') {
+                const parsedPriority = Number(rawPriority);
+                if (!Number.isInteger(parsedPriority)) {
+                    this.toast('error', '路由 priority 必须是整数');
+                    return null;
+                }
+                payload.priority = parsedPriority;
+            }
+            if (Array.isArray(form.conditions) && form.conditions.length) {
+                payload.conditions = form.conditions;
+            }
             if (Number.isInteger(form.requestTimeoutMillis)) {
                 payload.requestTimeoutMillis = form.requestTimeoutMillis;
             }

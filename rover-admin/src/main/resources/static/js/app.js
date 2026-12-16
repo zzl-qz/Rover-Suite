@@ -55,12 +55,16 @@ createApp({
         this.pageTimer = setInterval(() => this.pollCurrentPage(), 3000);
         this.metricsTimer = setInterval(() => this.refreshMetrics(), 10000);
         this._resizeHandler = () => this.resizeCharts();
+        this._keydownHandler = (e) => {
+            if (e.key === 'Escape') this.closeActiveOverlay();
+        };
         this._visibilityHandler = () => {
-            if (!document.hidden && this.page === 'dashboard') this.fetchLive();
+            if (!document.hidden && this.page === 'dashboard' && !this.livePaused) this.fetchLive();
             if (!document.hidden && this.page === 'metrics') this.refreshMetrics();
             if (!document.hidden && this.page === 'workbench') this.wbPollSession();
         };
         window.addEventListener('resize', this._resizeHandler);
+        window.addEventListener('keydown', this._keydownHandler);
         document.addEventListener('visibilitychange', this._visibilityHandler);
     },
 
@@ -70,6 +74,7 @@ createApp({
         clearInterval(this.pageTimer);
         clearInterval(this.metricsTimer);
         window.removeEventListener('resize', this._resizeHandler);
+        window.removeEventListener('keydown', this._keydownHandler);
         document.removeEventListener('visibilitychange', this._visibilityHandler);
     },
 

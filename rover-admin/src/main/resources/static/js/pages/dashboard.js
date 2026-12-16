@@ -84,9 +84,10 @@ window.RoverAdminPages.dashboard = {
             Object.values(this.charts).forEach(c => c && c.dispose());
             this.charts = { qps: null, status: null };
         },
-        async fetchLive() {
-            // 非仪表盘或后台标签页：不打 Gateway/NS live，砍掉无观察者时的下游成本
+        async fetchLive(force = false) {
+            // 非仪表盘或后台标签页：不打 Gateway/NS live，砍掉无观察者时的下游成本；暂停态仅手动刷新才拉取
             if (this.page !== 'dashboard' || document.hidden) return;
+            if (this.livePaused && !force) return;
             if (this.liveInFlight) return;
             this.liveInFlight = true;
             try {

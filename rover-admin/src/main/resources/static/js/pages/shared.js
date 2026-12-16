@@ -6,6 +6,11 @@ window.RoverAdminPages.shared = {
         return {
             page: 'dashboard',
             mobileNavOpen: false,
+            livePaused: false,
+            passwordModalOpen: false,
+            passwordSaving: false,
+            passwordError: '',
+            passwordForm: { currentPassword: '', newPassword: '', confirmPassword: '' },
             nav: [
                 { id: 'dashboard', label: '仪表盘', group: '观测与诊断', icon: ICONS.dashboard },
                 { id: 'metrics', label: '指标诊断', group: '观测与诊断', icon: ICONS.traces },
@@ -119,6 +124,56 @@ window.RoverAdminPages.shared = {
         healthyCount() { return this.instances.filter(i => i.healthy).length; },
         unhealthyCount() { return this.instances.filter(i => !i.healthy).length; },
         authUser() { return (this.auth && this.auth.username) ? this.auth.username : ''; },
+        securityWarnings() {
+            const items = [];
+            if (this.auth && this.auth.usingDefaultPassword) {
+                items.push({
+                    id: 'default-password',
+                    level: 'danger',
+                    text: '控制台仍在使用默认弱口令 admin，建议立即修改',
+                    actionLabel: '立即改密',
+                    action: 'password',
+                });
+            }
+            if (this.auth && this.auth.writesStopped) {
+                items.push({
+                    id: 'writes-stopped',
+                    level: 'warn',
+                    text: '当前处于生产写停状态，变更与隔离操作已被冻结',
+                });
+            }
+            if (this.gatewayData && this.gatewayData.adminTokenConfigured === false) {
+                items.push({
+                    id: 'gw-admin-token',
+                    level: 'warn',
+                    text: 'Gateway 管理口未配置 adminToken，生产环境请设密并开启 ROVER_STRICT_SECURITY=true',
+                });
+            }
+            if (this.nameserverData && this.nameserverData.adminTokenConfigured === false) {
+                items.push({
+                    id: 'ns-admin-token',
+                    level: 'warn',
+                    text: 'Nameserver 管理口未配置 adminToken',
+                });
+            }
+            if (this.nameserverData && this.nameserverData.clientApiEnabled && this.nameserverData.tokenConfigured === false) {
+                items.push({
+                    id: 'ns-client-token',
+                    level: 'warn',
+                    text: 'Nameserver HTTP Client API 已开启但未配置协议 token，任何可访问管理口的客户端均可写注册表',
+                });
+            }
+            if ((this.nsUnhealthy || 0) > 0) {
+                items.push({
+                    id: 'unhealthy-instances',
+                    level: 'danger',
+                    text: `当前有 ${this.nsUnhealthy} 个不健康注册实例`,
+                    actionLabel: '查看实例',
+                    action: 'instances',
+                });
+            }
+            return items;
+        },
     },
 
     methods: {
@@ -133,6 +188,74 @@ window.RoverAdminPages.shared = {
         ...RoverAdminFormatters,
         toggleMobileNav() {
             this.mobileNavOpen = !this.mobileNavOpen;
+        },
+        toggleLivePause() {
+            this.livePaused = !this.livePaused;
+            if (!this.livePaused && this.page === 'dashboard' && typeof this.fetchLive === 'function') {
+                this.fetchLive(true);
+            }
+        },
+        openPasswordModal() {
+            this.passwordForm = { currentPassword: '', newPassword: '', confirmPassword: '' };
+            this.passwordError = '';
+            this.passwordModalOpen = true;
+            this.mobileNavOpen = false;
+        },
+        closePasswordModal() {
+            this.passwordModalOpen = false;
+            this.passwordError = '';
+            this.passwordForm = { currentPassword: '', newPassword: '', confirmPassword: '' };
+        },
+        async submitPasswordChange() {
+            const { currentPassword, newPassword, confirmPassword } = this.passwordForm;
+            if (!currentPassword) {
+                this.passwordError = '请输入当前口令';
+                return;
+            }
+            if (!newPassword || newPassword.length < 12) {
+                this.passwordError = '新口令长度至少 12 位';
+                return;
+            }
+            if (newPassword !== confirmPassword) {
+                this.passwordError = '两次输入的新口令不一致';
+                return;
+            }
+            this.passwordSaving = true;
+            this.passwordError = '';
+            try {
+                await RoverAdminApi.api('/api/auth/password', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ currentPassword, newPassword }),
+                });
+                this.closePasswordModal();
+                await this.fetchAuthStatus();
+                this.toast('success', '口令已更新');
+            } catch (e) {
+                this.passwordError = e.message || '修改口令失败';
+            } finally {
+                this.passwordSaving = false;
+            }
+        },
+        handleSecurityAction(action) {
+            if (action === 'password') this.openPasswordModal();
+            if (action === 'instances') {
+                this.instanceUnhealthyOnly = true;
+                this.switchPage('instances');
+            }
+        },
+        closeActiveOverlay() {
+            if (this.passwordModalOpen) { this.closePasswordModal(); return; }
+            if (this.routePluginDrawerOpen && typeof this.closeRoutePluginDrawer === 'function') {
+                this.closeRoutePluginDrawer(); return;
+            }
+            if (this.pluginTemplateDrawerOpen && typeof this.closePluginTemplateDrawer === 'function') {
+                this.closePluginTemplateDrawer(); return;
+            }
+            if (this.routeDrawerOpen && typeof this.closeRouteDrawer === 'function') {
+                this.closeRouteDrawer(); return;
+            }
+            if (this.mobileNavOpen) { this.mobileNavOpen = false; }
         },
         switchPage(page) {
             this.page = page;
@@ -150,7 +273,7 @@ window.RoverAdminPages.shared = {
             this.loading = true;
             try {
                 if (this.page === 'dashboard') {
-                    await this.fetchLive();
+                    await this.fetchLive(true);
                     await this.fetchOverview();
                 }
                 if (this.page === 'traces') await this.fetchTraces();

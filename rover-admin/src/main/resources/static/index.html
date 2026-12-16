@@ -54,7 +54,10 @@
                 <span class="user-chip" :title="'已登录：' + (authUser || 'admin')">
                     <span class="dot ok"></span>{{ authUser || 'admin' }}
                 </span>
-                <button class="btn mini ghost" @click="logout">登出</button>
+                <div class="sidebar-user-actions">
+                    <button class="btn mini ghost" @click="openPasswordModal" title="修改当前账号口令">改密</button>
+                    <button class="btn mini ghost" @click="logout">登出</button>
+                </div>
             </div>
         </div>
     </aside>
@@ -69,10 +72,13 @@
                 <span class="topbar-sub">{{ pageSubtitle }}</span>
             </div>
             <div class="topbar-right">
-                <span class="live-pill" :class="liveState" :title="livePillTitle">
-                    <span class="dot" :class="liveState === 'ok' ? 'ok' : (liveState === 'down' ? 'down' : 'warn')"></span>
-                    {{ liveStateLabel }}
+                <span class="live-pill" :class="livePaused ? 'warn' : liveState" :title="livePaused ? '实时轮询已暂停，点击右侧继续恢复' : livePillTitle">
+                    <span class="dot" :class="livePaused ? 'warn' : (liveState === 'ok' ? 'ok' : (liveState === 'down' ? 'down' : 'warn'))"></span>
+                    {{ livePaused ? '已暂停' : liveStateLabel }}
                 </span>
+                <button v-if="page === 'dashboard'" class="btn mini ghost" @click="toggleLivePause" :aria-pressed="livePaused">
+                    {{ livePaused ? '继续' : '暂停' }}
+                </button>
                 <span class="clock" v-if="page === 'dashboard' && updatedAtText">{{ updatedAtText }}</span>
                 <div class="range-chip" v-if="page === 'dashboard'">
                     <button :class="{ on: liveRange === 60 }" :aria-pressed="liveRange === 60" @click="setLiveRange(60)">1m</button>
@@ -93,6 +99,16 @@
                 <div v-if="metricsError" class="banner warn">
                     <strong>实时中断</strong>
                     <span>{{ metricsError }}</span>
+                </div>
+
+                <div v-if="securityWarnings.length" class="posture-list" role="status" aria-label="安全与运维体检提示">
+                    <div v-for="w in securityWarnings" :key="w.id" class="posture-item" :class="w.level">
+                        <strong>{{ w.level === 'danger' ? '高风险' : '提醒' }}</strong>
+                        <span>{{ w.text }}</span>
+                        <button v-if="w.actionLabel" type="button" class="btn mini" @click="handleSecurityAction(w.action)">
+                            {{ w.actionLabel }}
+                        </button>
+                    </div>
                 </div>
 
                 <div class="runtime-strip">
@@ -506,14 +522,20 @@
                         <button class="btn primary ml-auto" @click="openRouteDrawer(null)">新增路由</button>
                     </div>
                     <div v-if="routesError" class="banner warn" role="status">读取失败：{{ routesError }}<span v-if="routes.length">；仍显示上次成功读取的数据</span><button class="btn mini ml-auto" @click="fetchRoutes(true)">重试</button></div>
+                    <div v-if="routes.length" class="filter-bar">
+                        <input v-model="routeSearch" class="filter-input" placeholder="筛选 ID / 前缀 / 服务 / Host / 插件">
+                        <span v-if="routeSearch" class="muted">匹配 {{ filteredRoutes.length }} / {{ routes.length }} 条</span>
+                    </div>
                     <div v-if="!routes.length && !routesError" class="empty">还没有路由，点右上角加一条。</div>
-                    <table v-if="routes.length" class="table">
+                    <div v-else-if="routes.length && !filteredRoutes.length" class="empty slim">没有匹配「{{ routeSearch }}」的路由。</div>
+                    <div v-if="filteredRoutes.length" class="table-wrap">
+                    <table class="table">
                         <thead><tr>
                             <th>ID</th><th>前缀</th><th>转发到（服务 → 分组 · 权重 · 占比）</th>
                             <th>stripPrefix</th><th>插件编排</th><th class="w-actions"></th>
                         </tr></thead>
                         <tbody>
-                        <tr v-for="r in routes" :key="r.businessPrefix + r.id">
+                        <tr v-for="r in filteredRoutes" :key="r.businessPrefix + r.id">
                             <td>{{ r.id || '-' }}</td>
                             <td>
                                 <code>{{ r.businessPrefix }}</code>
@@ -577,6 +599,7 @@
                         </tr>
                         </tbody>
                     </table>
+                    </div>
                 </div>
             </section>
 
@@ -617,7 +640,8 @@
                     <div v-if="!filteredPluginCatalog.length && !pluginsError" class="empty slim">
                         {{ pluginCatalog.length ? '没有匹配筛选条件的插件。' : '尚未从 Gateway 读取到已注册插件。' }}
                     </div>
-                    <table v-else class="table">
+                    <div v-else class="table-wrap">
+                    <table class="table">
                         <thead><tr>
                             <th>插件名</th><th class="num-col">默认优先级</th><th>来源</th><th>说明</th><th>已挂载路由</th>
                         </tr></thead>
@@ -643,6 +667,7 @@
                         </tr>
                         </tbody>
                     </table>
+                    </div>
                 </div>
 
                 <div class="card">
@@ -708,17 +733,33 @@
                         </div>
                     </div>
                     <div v-if="instancesError" class="banner warn" role="status">读取失败：{{ instancesError }}<span v-if="instances.length">；仍显示上次成功读取的数据</span></div>
+                    <div v-if="instances.length" class="filter-bar">
+                        <input v-model="instanceSearch" class="filter-input" placeholder="按服务 / 实例 ID / 地址 / 分组筛选">
+                        <label class="filter-check">
+                            <input type="checkbox" v-model="instanceUnhealthyOnly">
+                            <span>仅看不健康</span>
+                        </label>
+                        <span v-if="instanceSearch || instanceUnhealthyOnly" class="muted">
+                            匹配 {{ filteredInstances.length }} / {{ instances.length }} 个
+                        </span>
+                    </div>
                     <div v-if="!instances.length && !instancesError" class="empty">当前没有注册实例</div>
-                    <table v-if="instances.length" class="table">
+                    <div v-else-if="instances.length && !filteredInstances.length" class="empty slim">没有匹配当前筛选条件的实例。</div>
+                    <div v-if="filteredInstances.length" class="table-wrap">
+                    <table class="table">
                         <thead><tr>
                             <th>服务</th><th>实例 ID</th><th>地址</th><th>分组</th>
                             <th>健康</th><th>临时</th><th class="num-col">权重</th><th class="num-col">最近心跳</th><th class="num-col">已空闲</th>
                         </tr></thead>
                         <tbody>
-                        <tr v-for="ins in instances" :key="ins.instanceId">
+                        <tr v-for="ins in filteredInstances" :key="ins.instanceId">
                             <td><code>{{ ins.serviceName }}</code></td>
                             <td>{{ ins.instanceId }}</td>
-                            <td>{{ ins.host }}:{{ ins.port }}</td>
+                            <td>
+                                <button type="button" class="addr-copy-btn" @click="copyInstanceAddr(ins)" title="点击复制地址">
+                                    {{ ins.host }}:{{ ins.port }}
+                                </button>
+                            </td>
                             <td>{{ ins.group || '-' }}</td>
                             <td><span class="badge" :class="ins.healthy ? 'ok' : 'bad'">{{ ins.healthy ? '健康' : '不健康' }}</span></td>
                             <td>{{ ins.ephemeral ? '临时' : '持久' }}</td>
@@ -728,8 +769,13 @@
                         </tr>
                         </tbody>
                     </table>
+                    </div>
 
                     <div v-if="sdkGuideOpen" class="sdk-panel">
+                        <div v-if="nameserverData && !nameserverClientApiEnabled" class="banner warn" role="status">
+                            <strong>HTTP Client API 当前未启用</strong>
+                            <span>请在 <code>rover-nameserver.yml</code> 中设置 <code>clientApiEnabled: true</code>（生产务必同时配置 <code>token</code>）后再接入。</span>
+                        </div>
                         <div class="sdk-head">
                             <div class="sdk-tabs" role="tablist" aria-label="接入语言选择">
                                 <button type="button" class="sdk-tab" :class="{ on: sdkLang === 'curl' }" @click="sdkLang = 'curl'">cURL / HTTP</button>
@@ -737,7 +783,13 @@
                                 <button type="button" class="sdk-tab" :class="{ on: sdkLang === 'node' }" @click="sdkLang = 'node'">Node.js</button>
                                 <button type="button" class="sdk-tab" :class="{ on: sdkLang === 'go' }" @click="sdkLang = 'go'">Go</button>
                             </div>
-                            <button type="button" class="btn mini" @click="copySdkSnippet">复制代码</button>
+                            <div style="display:flex;align-items:center;gap:8px;">
+                                <span class="badge" :class="nameserverClientApiEnabled ? 'ok' : 'warn'">
+                                    {{ nameserverClientApiEnabled ? 'HTTP API 已启用' : 'HTTP API 未启用' }}
+                                </span>
+                                <span v-if="nameserverTokenConfigured" class="badge comp">需 Bearer Token</span>
+                                <button type="button" class="btn mini" @click="copySdkSnippet">复制代码</button>
+                            </div>
                         </div>
                         <pre class="sdk-code"><code>{{ sdkSnippet }}</code></pre>
                     </div>
@@ -1831,6 +1883,25 @@
                 <label>stripPrefix</label>
                 <input v-model="routeForm.stripPrefix" placeholder="/api/demo">
             </div>
+            <div class="field">
+                <label>Hosts（Radix Tree 域名匹配，逗号分隔，支持 *.svc.local）</label>
+                <input v-model="routeForm.hostsText" placeholder="留空匹配任意 Host，如 api.rover.internal, *.svc.local">
+            </div>
+            <div class="field">
+                <label>HTTP Methods（留空匹配全部方法）</label>
+                <div class="chips">
+                    <button type="button"
+                            v-for="m in routeHttpMethodOptions"
+                            :key="m"
+                            class="chip-btn"
+                            :class="{ on: (routeForm.methods || []).includes(m) }"
+                            @click="toggleRouteMethod(m)">{{ m }}</button>
+                </div>
+            </div>
+            <div class="field">
+                <label>Priority（Radix Tree 显式优先级，数值越大越优先，留空默认 0）</label>
+                <input v-model="routeForm.priority" type="number" step="1" placeholder="如 100">
+            </div>
             <div class="field" v-if="dynamicDiscovery">
                 <label>上游从哪来</label>
                 <select v-model="routeForm.upstreamKind" class="nice-select">
@@ -2149,6 +2220,35 @@
             <button class="btn ghost" @click="closePluginTemplateDrawer" :disabled="pluginTemplateSaving">取消</button>
         </div>
     </aside>
+
+    <!-- ================= 修改口令弹窗 ================= -->
+    <div v-if="passwordModalOpen" class="modal-mask" @click.self="closePasswordModal">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pwdModalTitle">
+            <div class="modal-head">
+                <h2 id="pwdModalTitle">修改控制台口令</h2>
+                <button type="button" class="btn mini ghost" @click="closePasswordModal">关闭</button>
+            </div>
+            <div v-if="passwordError" class="banner danger" role="alert">{{ passwordError }}</div>
+            <div class="field">
+                <label for="curPwd">当前口令</label>
+                <input id="curPwd" type="password" v-model="passwordForm.currentPassword" autocomplete="current-password" placeholder="输入当前口令">
+            </div>
+            <div class="field">
+                <label for="newPwd">新口令（至少 12 位）</label>
+                <input id="newPwd" type="password" v-model="passwordForm.newPassword" autocomplete="new-password" placeholder="输入不少于 12 位的新口令">
+            </div>
+            <div class="field">
+                <label for="cfmPwd">确认新口令</label>
+                <input id="cfmPwd" type="password" v-model="passwordForm.confirmPassword" autocomplete="new-password" placeholder="再次输入新口令" @keydown.enter="submitPasswordChange">
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn ghost" @click="closePasswordModal" :disabled="passwordSaving">取消</button>
+                <button type="button" class="btn primary" @click="submitPasswordChange" :disabled="passwordSaving">
+                    {{ passwordSaving ? '保存中...' : '确认修改' }}
+                </button>
+            </div>
+        </div>
+    </div>
 
     <div class="toast-wrap">
         <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type">{{ t.message }}</div>
