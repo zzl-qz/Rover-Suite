@@ -69,25 +69,18 @@ class AgentOperationsWebTest {
         var json = new com.fasterxml.jackson.databind.ObjectMapper().readTree(response.getContentAsString());
         java.nio.file.Path archive = java.nio.file.Path.of(json.get("path").asText());
         org.junit.jupiter.api.Assertions.assertTrue(java.nio.file.Files.isRegularFile(archive));
-        org.junit.jupiter.api.Assertions.assertTrue(archive.toString().endsWith(".zip"));
+        org.junit.jupiter.api.Assertions.assertTrue(archive.toString().endsWith(".db"));
 
-        java.nio.file.Path restored = java.nio.file.Files.createTempDirectory("agent-admin-backup-restore");
         try {
-            org.h2.tools.Restore.execute(archive.toString(), restored.toString(), "rover");
-            String database = restored.resolve("rover").toString();
-            try (var recovered = new com.rover.agent.runtime.repository.JdbcAgentStore(database)) {
+            try (var recovered = new com.rover.agent.runtime.repository.JdbcAgentStore(archive.toString())) {
                 org.junit.jupiter.api.Assertions.assertTrue(recovered.audit(control.resourceNamespace(), 0, 1000).stream()
                         .anyMatch(row -> row.aggregateId().equals(marker)));
                 org.junit.jupiter.api.Assertions.assertTrue(recovered.healthy());
             }
         } finally {
-            try (var paths = java.nio.file.Files.walk(restored)) {
-                paths.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
-                    try { java.nio.file.Files.deleteIfExists(path); }
-                    catch (java.io.IOException failure) { throw new java.io.UncheckedIOException(failure); }
-                });
-            }
             java.nio.file.Files.deleteIfExists(archive);
+            java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(archive + "-wal"));
+            java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(archive + "-shm"));
         }
     }
 

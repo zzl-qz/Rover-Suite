@@ -3,9 +3,12 @@ package com.rover.admin.security;
 import com.rover.admin.config.AdminProperties;
 import com.rover.agent.core.port.AgentAccess;
 import com.rover.agent.core.port.RouteControlPort;
-import jakarta.annotation.PreDestroy;
+import com.rover.common.db.DatabaseConfig;
+import com.rover.common.db.RoverDataSource;
+import com.rover.common.db.SqlDialect;
+import com.rover.common.db.SqlSchemaHelper;
 import jakarta.annotation.PostConstruct;
-import java.io.File;
+import jakarta.annotation.PreDestroy;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -13,8 +16,8 @@ import java.sql.*;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.*;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 /** 当前单进程的实时账号授权及仅限告警入口的机器令牌。秘密只在创建时返回一次。 */
@@ -68,23 +71,22 @@ public class AgentSecurityService implements AgentAccess {
         this.alertOwner = alertOwner;
         this.clock = clock;
         this.store = store;
+        DatabaseConfig dbConfig = properties.toDatabaseConfig();
         try {
-            File dbFile = new File(properties.getLogStorePath());
-            if (dbFile.getParentFile() != null) { dbFile.getParentFile().mkdirs(); }
-            connection = DriverManager.getConnection("jdbc:h2:file:" + properties.getLogStorePath()
-                    + ";DB_CLOSE_DELAY=0;AUTO_SERVER=TRUE;WRITE_DELAY=0", "sa", "");
+            connection = RoverDataSource.openDirectConnection(dbConfig);
             try (Statement statement = connection.createStatement()) {
                 statement.execute("CREATE TABLE IF NOT EXISTS admin_agent_control (resource_namespace VARCHAR(64) PRIMARY KEY, stopped BOOLEAN NOT NULL, stop_generation BIGINT NOT NULL DEFAULT 0)");
-                statement.execute("ALTER TABLE admin_agent_control ADD COLUMN IF NOT EXISTS stop_generation BIGINT NOT NULL DEFAULT 0");
                 statement.execute("CREATE TABLE IF NOT EXISTS admin_agent_write_resume (resource_namespace VARCHAR(64) NOT NULL, stop_generation BIGINT NOT NULL, approver VARCHAR(128) NOT NULL, policy_version VARCHAR(32) NOT NULL, approved_at BIGINT NOT NULL, PRIMARY KEY(resource_namespace, stop_generation, approver))");
-                statement.execute("ALTER TABLE admin_agent_write_resume ADD COLUMN IF NOT EXISTS policy_version VARCHAR(32) DEFAULT 'write-resume-v1' NOT NULL");
                 statement.execute("CREATE TABLE IF NOT EXISTS admin_agent_token (token_id VARCHAR(64) PRIMARY KEY, "
                         + "principal VARCHAR(128) NOT NULL, token_hash VARCHAR(64) UNIQUE NOT NULL, "
                         + "resource_namespace VARCHAR(64) NOT NULL, expires_at BIGINT NOT NULL, revoked BOOLEAN NOT NULL, "
                         + "created_by VARCHAR(128) NOT NULL)");
-                statement.execute("ALTER TABLE admin_agent_token ADD COLUMN IF NOT EXISTS purpose VARCHAR(16) DEFAULT 'ALERT' NOT NULL");
             }
-        } catch (SQLException ex) { throw new IllegalStateException("打开机器身份存储失败", ex); }
+            SqlDialect dialect = SqlDialect.forType(dbConfig.type());
+            SqlSchemaHelper.addColumnIfAbsent(connection, dialect, "admin_agent_control", "stop_generation", "BIGINT NOT NULL DEFAULT 0");
+            SqlSchemaHelper.addColumnIfAbsent(connection, dialect, "admin_agent_write_resume", "policy_version", "VARCHAR(32) DEFAULT 'write-resume-v1' NOT NULL");
+            SqlSchemaHelper.addColumnIfAbsent(connection, dialect, "admin_agent_token", "purpose", "VARCHAR(16) DEFAULT 'ALERT' NOT NULL");
+        } catch (SQLException ex) { throw new IllegalStateException("打开机器身份存储失败: " + dbConfig.displayTarget(), ex); }
     }
 
     @PostConstruct void validateProduction() {
@@ -190,10 +192,29 @@ public class AgentSecurityService implements AgentAccess {
                 }
             } catch (SQLException ex) { throw new IllegalStateException("读取停写代次失败，保持停写", ex); }
             long now = clock.millis();
-            try (PreparedStatement insert = connection.prepareStatement("MERGE INTO admin_agent_write_resume(resource_namespace,stop_generation,approver,policy_version,approved_at) KEY(resource_namespace,stop_generation,approver) VALUES(?,?,?,?,?)")) {
-                insert.setString(1, control.resourceNamespace()); insert.setLong(2, generation);
-                insert.setString(3, actor); insert.setString(4, WRITE_RESUME_POLICY_VERSION); insert.setLong(5, now);
-                insert.executeUpdate();
+            try {
+                int updated;
+                try (PreparedStatement update = connection.prepareStatement(
+                        "UPDATE admin_agent_write_resume SET policy_version=?, approved_at=? "
+                                + "WHERE resource_namespace=? AND stop_generation=? AND approver=?")) {
+                    update.setString(1, WRITE_RESUME_POLICY_VERSION);
+                    update.setLong(2, now);
+                    update.setString(3, control.resourceNamespace());
+                    update.setLong(4, generation);
+                    update.setString(5, actor);
+                    updated = update.executeUpdate();
+                }
+                if (updated == 0) {
+                    try (PreparedStatement insert = connection.prepareStatement(
+                            "INSERT INTO admin_agent_write_resume(resource_namespace,stop_generation,approver,policy_version,approved_at) VALUES(?,?,?,?,?)")) {
+                        insert.setString(1, control.resourceNamespace());
+                        insert.setLong(2, generation);
+                        insert.setString(3, actor);
+                        insert.setString(4, WRITE_RESUME_POLICY_VERSION);
+                        insert.setLong(5, now);
+                        insert.executeUpdate();
+                    }
+                }
                 audit("WRITE_RESUME_APPROVED", control.resourceNamespace(), actor, Map.of("generation", generation));
             } catch (SQLException ex) { throw new IllegalStateException("恢复审批保存失败，继续保持停写", ex); }
             WriteResumeState state = readWriteResumeState(generation, now);

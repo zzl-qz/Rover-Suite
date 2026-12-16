@@ -1,10 +1,12 @@
 package com.rover.admin.security;
 
 import com.rover.admin.config.AdminProperties;
+import com.rover.common.db.DatabaseConfig;
+import com.rover.common.db.RoverDataSource;
+import com.rover.common.db.SqlDialect;
+import com.rover.common.db.SqlSchemaHelper;
 import jakarta.annotation.PreDestroy;
-import java.io.File;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -22,7 +24,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 
 /**
- * 控制台账号存在记录库同一份 H2 里的 {@code admin_user} 表。
+ * 控制台账号存在记录库同一份数据库里的 {@code admin_user} 表（默认 SQLite，支持 MySQL / PostgreSQL / H2）。
  *
  * 目前只有一个共用账号：表是空的就写入 admin / admin。已有记录不覆盖，避免重启把口令打回默认值。
  */
@@ -44,20 +46,15 @@ public class AdminUserStore implements UserDetailsService {
 
     public AdminUserStore(AdminProperties properties, PasswordEncoder encoder) {
         this.encoder = encoder;
-        String dbPath = properties.getLogStorePath();
-        File file = new File(dbPath);
-        if (file.getParentFile() != null) {
-            file.getParentFile().mkdirs();
-        }
-        String jdbcUrl = "jdbc:h2:file:" + dbPath + ";DB_CLOSE_DELAY=0;AUTO_SERVER=TRUE";
+        DatabaseConfig dbConfig = properties.toDatabaseConfig();
         try {
-            connection = DriverManager.getConnection(jdbcUrl, "sa", "");
-            ensureTable();
+            connection = RoverDataSource.openDirectConnection(dbConfig);
+            ensureTable(SqlDialect.forType(dbConfig.type()));
             seedIfEmpty(encoder, properties.getBootstrapPassword());
         } catch (SQLException ex) {
-            throw new IllegalStateException("打开控制台用户表失败: " + jdbcUrl, ex);
+            throw new IllegalStateException("打开控制台用户表失败: " + dbConfig.displayTarget(), ex);
         }
-        log.info("控制台用户表已就绪，默认账号 {}。库文件 {}.mv.db", DEFAULT_USERNAME, file.getAbsolutePath());
+        log.info("控制台用户表已就绪，默认账号 {}。存储位置: {}", DEFAULT_USERNAME, dbConfig.displayTarget());
     }
 
     @Override
@@ -79,15 +76,15 @@ public class AdminUserStore implements UserDetailsService {
         }
     }
 
-    private void ensureTable() throws SQLException {
+    private void ensureTable(SqlDialect dialect) throws SQLException {
         try (Statement statement = connection.createStatement()) {
             statement.execute("CREATE TABLE IF NOT EXISTS admin_user ("
                     + "username VARCHAR(64) PRIMARY KEY, "
                     + "password_hash VARCHAR(100) NOT NULL)");
-            statement.execute("ALTER TABLE admin_user ADD COLUMN IF NOT EXISTS roles VARCHAR(200) DEFAULT 'ADMIN' NOT NULL");
-            statement.execute("ALTER TABLE admin_user ADD COLUMN IF NOT EXISTS resource_namespace VARCHAR(64)");
-            statement.execute("ALTER TABLE admin_user ADD COLUMN IF NOT EXISTS enabled BOOLEAN DEFAULT TRUE NOT NULL");
         }
+        SqlSchemaHelper.addColumnIfAbsent(connection, dialect, "admin_user", "roles", "VARCHAR(200) DEFAULT 'ADMIN' NOT NULL");
+        SqlSchemaHelper.addColumnIfAbsent(connection, dialect, "admin_user", "resource_namespace", "VARCHAR(64)");
+        SqlSchemaHelper.addColumnIfAbsent(connection, dialect, "admin_user", "enabled", "BOOLEAN DEFAULT TRUE NOT NULL");
     }
 
     public synchronized Account account(String username) {
@@ -134,13 +131,29 @@ public class AdminUserStore implements UserDetailsService {
         if (hash == null) { throw new IllegalArgumentException("新账号必须提供口令"); }
         final String passwordHash = hash;
         return transaction(() -> {
-        try (PreparedStatement statement = connection.prepareStatement("MERGE INTO admin_user (username,password_hash,roles,resource_namespace,enabled) KEY(username) VALUES(?,?,?,?,?)")) {
-            statement.setString(1, username);
-            statement.setString(2, passwordHash);
-            statement.setString(3, roles.stream().sorted().collect(java.util.stream.Collectors.joining(",")));
-            statement.setString(4, namespace);
-            statement.setBoolean(5, enabled);
-            statement.executeUpdate();
+        String sortedRoles = roles.stream().sorted().collect(java.util.stream.Collectors.joining(","));
+        try {
+            int updated;
+            try (PreparedStatement update = connection.prepareStatement(
+                    "UPDATE admin_user SET password_hash=?, roles=?, resource_namespace=?, enabled=? WHERE username=?")) {
+                update.setString(1, passwordHash);
+                update.setString(2, sortedRoles);
+                update.setString(3, namespace);
+                update.setBoolean(4, enabled);
+                update.setString(5, username);
+                updated = update.executeUpdate();
+            }
+            if (updated == 0) {
+                try (PreparedStatement insert = connection.prepareStatement(
+                        "INSERT INTO admin_user (username,password_hash,roles,resource_namespace,enabled) VALUES(?,?,?,?,?)")) {
+                    insert.setString(1, username);
+                    insert.setString(2, passwordHash);
+                    insert.setString(3, sortedRoles);
+                    insert.setString(4, namespace);
+                    insert.setBoolean(5, enabled);
+                    insert.executeUpdate();
+                }
+            }
             Account saved = account(username);
             try (PreparedStatement audit = connection.prepareStatement("INSERT INTO agent_audit(event_kind,aggregate_id,actor,resource_namespace,payload_json,created_at) VALUES(?,?,?,?,?,?)")) {
                 audit.setString(1, "ACCOUNT_CHANGED"); audit.setString(2, username);

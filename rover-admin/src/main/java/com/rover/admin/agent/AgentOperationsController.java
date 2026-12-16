@@ -6,6 +6,8 @@ import com.rover.agent.core.port.AgentAccess.Permission;
 import com.rover.agent.core.port.RouteControlPort;
 import com.rover.agent.runtime.repository.AgentStore;
 import com.rover.agent.runtime.task.InvestigationTaskRegistry;
+import com.rover.common.db.DatabaseConfig;
+import com.rover.common.db.DatabaseType;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.UUID;
@@ -22,10 +24,17 @@ public class AgentOperationsController {
     private final RouteControlPort control;
     private final InvestigationTaskRegistry tasks;
     private final Path backups;
+    private final DatabaseType databaseType;
     public AgentOperationsController(AgentStore store, AgentSecurityService security, RouteControlPort control,
                                      InvestigationTaskRegistry tasks, AdminProperties properties) {
         this.store = store; this.security = security; this.control = control; this.tasks = tasks;
-        this.backups = Path.of(properties.getLogStorePath()).toAbsolutePath().getParent().resolve("backups");
+        DatabaseConfig dbConfig = properties.toDatabaseConfig();
+        this.databaseType = dbConfig.type();
+        Path embeddedFile = dbConfig.embeddedFile();
+        Path parentDir = embeddedFile != null && embeddedFile.toAbsolutePath().getParent() != null
+                ? embeddedFile.toAbsolutePath().getParent()
+                : Path.of("./rover-logs").toAbsolutePath();
+        this.backups = parentDir.resolve("backups");
     }
     public record OperationStatus(boolean persistent, boolean healthy, boolean writesStopped, boolean draining,
                                   long uncertainActions, int schemaVersion,
@@ -131,7 +140,8 @@ public class AgentOperationsController {
     }
     @PostMapping("/backups") public Object backup(Authentication actor) {
         security.require(actor.getName(), Permission.MANAGE_SYSTEM);
-        String id = "agent-" + System.currentTimeMillis() + "-" + UUID.randomUUID() + ".zip";
+        String ext = databaseType == DatabaseType.H2 ? ".zip" : ".db";
+        String id = "agent-" + System.currentTimeMillis() + "-" + UUID.randomUUID() + ext;
         Path destination = backups.resolve(id);
         store.durable().appendAudit("BACKUP_REQUESTED", id, actor.getName(), control.resourceNamespace(), Map.of("id", id));
         store.durable().backup(destination);

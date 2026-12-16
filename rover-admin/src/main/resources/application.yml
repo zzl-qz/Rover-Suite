@@ -92,9 +92,19 @@ rover:
     # 需与 Gateway / Nameserver 的 adminToken 一致；留空=对端也不鉴权（仅本机调试）
     admin-token: ""
 
-    # 落盘记录库（H2）：目录/文件缺失自动创建；本机运行数据，已在 .gitignore 忽略（rover-logs/、*.mv.db）。
-    # 绝对路径钉死，换机器改这里；DB 文件 = rover-logs/rover.mv.db。
-    log-store-path: e:/roverSuite/rover-admin/rover-logs/rover
+    # 持久化存储（默认内置 SQLite 单文件，零配置开箱即用；支持通过配置无缝切换 MySQL / PostgreSQL / 兼容 H2）：
+    #   - type: sqlite（默认） | mysql | postgresql（别名 pg） | h2
+    #   - 嵌入式（sqlite/h2）只需配 path（留空则沿用 log-store-path），DB 文件默认 ./rover-logs/rover.db
+    #   - 集中式（mysql/postgresql）填写 url / username / password，可支撑多节点共享同一库
+    storage:
+      type: ${ROVER_ADMIN_STORAGE_TYPE:sqlite}
+      path: ${ROVER_ADMIN_STORAGE_PATH:}
+      url: ${ROVER_ADMIN_STORAGE_URL:}
+      username: ${ROVER_ADMIN_STORAGE_USERNAME:}
+      password: ${ROVER_ADMIN_STORAGE_PASSWORD:}
+      max-pool-size: ${ROVER_ADMIN_STORAGE_MAX_POOL_SIZE:0}
+    # 兼容旧版配置：当 storage.path 与 storage.url 均为空时作为嵌入式库路径（目录/文件缺失自动创建，已在 .gitignore 忽略）
+    log-store-path: ${ROVER_ADMIN_LOG_STORE_PATH:./rover-logs/rover}
     # 诊断证据类保留天数（配置变更/健康翻转/审计等，尽量不丢）；默认 30
     log-retention-days: 30
     # 遥测类保留天数（指标采样/慢链路等，量大，短保留防膨胀）；默认 3
