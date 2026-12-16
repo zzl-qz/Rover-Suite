@@ -859,7 +859,7 @@ final class NettyUpstreamClient {
                             // 握手成功就是上游健康的证据，不用等流结束（可能是几小时后）
                             exchange.options.established();
                         }
-                        HttpProxyClient.notifyStreamStarted(exchange.clientCtx.channel());
+                        exchange.options.streamStarted();
                     }
                     writeResponseHeaders(exchange.clientCtx, response, exchange.eventStream);
                     return;

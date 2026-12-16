@@ -626,21 +626,6 @@ public class HttpProxyClient {
         }
     }
 
-    /**
-     * 入站处理器为本次请求登记的「长连接已建立」回调。
-     * 响应被识别为事件流（SSE）后触发一次：归还在途许可（避免订阅流占满整机闸门），
-     * 并把请求耗时固定在首包时刻（避免把整条流的时长记成请求延迟）。
-     */
-    public static final AttributeKey<Runnable> STREAM_STARTED_HOOK =
-            AttributeKey.valueOf("rover.proxy.streamStartedHook");
-
-    static void notifyStreamStarted(io.netty.channel.Channel channel) {
-        Runnable hook = channel.attr(STREAM_STARTED_HOOK).getAndSet(null);
-        if (hook != null) {
-            hook.run();
-        }
-    }
-
     static void markResponseStarted(ChannelHandlerContext ctx, int statusCode) {
         ctx.channel().attr(RESPONSE_STATUS).set(statusCode);
         ctx.channel().attr(RESPONSE_STARTED).set(Boolean.TRUE);

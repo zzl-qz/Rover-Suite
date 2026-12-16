@@ -114,6 +114,20 @@ public class GatewayRequestContext implements RequestContext {
     private boolean responseComplete = true;
     private final java.util.List<com.rover.gateway.core.trace.ResponseObservation.Attempt> attempts = new ArrayList<>();
     private final AtomicBoolean metricsRecorded = new AtomicBoolean();
+    private final AtomicBoolean streamStartedNotified = new AtomicBoolean();
+    private Runnable onStreamStarted;
+
+    /** 登记事件流（SSE）首包到达时的回调（例如提前归还在途处理许可）。 */
+    public void setOnStreamStarted(Runnable callback) {
+        this.onStreamStarted = callback;
+    }
+
+    /** 触发一次事件流首包回调；重复调用无副作用。 */
+    public void notifyStreamStarted() {
+        if (streamStartedNotified.compareAndSet(false, true) && onStreamStarted != null) {
+            onStreamStarted.run();
+        }
+    }
 
     public void setRoute(RouteConfig value) {
         route = value;

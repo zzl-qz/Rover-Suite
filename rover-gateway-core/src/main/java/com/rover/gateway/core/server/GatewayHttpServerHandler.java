@@ -38,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -163,7 +164,7 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         }
 
         // 许可只能还一次：SSE 识别后会提前还，链路结束时还会再走一遍，用标志位去重。
-        java.util.concurrent.atomic.AtomicBoolean permitReturned = new java.util.concurrent.atomic.AtomicBoolean();
+        AtomicBoolean permitReturned = new AtomicBoolean();
         Runnable permitRelease = () -> {
             if (permitReturned.compareAndSet(false, true)) {
                 runtime.releaseProcessingPermit();
@@ -172,8 +173,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
 
         runtime.getMetricsRegistry().requestStarted(); // 在途数量加1，给仪表盘使用的
         GatewayRequestContext context = new GatewayRequestContext(ctx, request, requestPath, maxBodyBytes);
-        // 代理层识别出 SSE 后触发：延迟口径固定在首包，同时提前归还许可。
-        ctx.channel().attr(HttpProxyClient.STREAM_STARTED_HOOK).set(() -> {
+        // 代理层识别出 SSE 后通过显式回调触发：延迟口径固定在首包，同时提前归还许可。
+        context.setOnStreamStarted(() -> {
             context.markStreamStarted();
             permitRelease.run();
         });
@@ -202,7 +203,6 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             if (!handedOff) {
                 context.getBodyPipe().abort();
                 clearInbound(ctx);
-                ctx.channel().attr(HttpProxyClient.STREAM_STARTED_HOOK).set(null);
                 releaseOccupy(ctx.channel());
                 permitRelease.run();
             }
@@ -259,7 +259,6 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         } finally {
             context.getBodyPipe().abort();
             clearInbound(ctx);
-            ctx.channel().attr(HttpProxyClient.STREAM_STARTED_HOOK).set(null);
             releaseOccupy(ctx.channel());
             runtime.getMetricsRegistry().requestFinished();
             try { runtime.getMetricsRegistry().recordCompleted(context); }
