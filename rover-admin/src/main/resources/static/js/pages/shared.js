@@ -5,17 +5,18 @@ window.RoverAdminPages.shared = {
         const ICONS = RoverAdminIcons.ICONS;
         return {
             page: 'dashboard',
+            mobileNavOpen: false,
             nav: [
-                { id: 'dashboard', label: '仪表盘', icon: ICONS.dashboard },
-                { id: 'metrics', label: '指标诊断', icon: ICONS.traces },
-                { id: 'workbench', label: 'Agent 工作台', icon: ICONS.workbench },
-                { id: 'traces', label: '请求追踪', icon: ICONS.traces },
-                { id: 'routes', label: '路由管理', icon: ICONS.routes },
-                { id: 'plugins', label: '插件中心', icon: ICONS.plugins },
-                { id: 'instances', label: '实例管理', icon: ICONS.instances },
-                { id: 'events', label: '最近事件', icon: ICONS.events },
-                { id: 'configs', label: '配置管理', icon: ICONS.configs },
-                { id: 'model', label: '模型配置', icon: ICONS.model },
+                { id: 'dashboard', label: '仪表盘', group: '观测与诊断', icon: ICONS.dashboard },
+                { id: 'metrics', label: '指标诊断', group: '观测与诊断', icon: ICONS.traces },
+                { id: 'traces', label: '请求追踪', group: '观测与诊断', icon: ICONS.traces },
+                { id: 'events', label: '最近事件', group: '观测与诊断', icon: ICONS.events },
+                { id: 'routes', label: '路由管理', group: '流量与治理', icon: ICONS.routes },
+                { id: 'plugins', label: '插件中心', group: '流量与治理', icon: ICONS.plugins },
+                { id: 'instances', label: '实例管理', group: '流量与治理', icon: ICONS.instances },
+                { id: 'workbench', label: 'Agent 工作台', group: '智能与系统', icon: ICONS.workbench },
+                { id: 'configs', label: '配置管理', group: '智能与系统', icon: ICONS.configs },
+                { id: 'model', label: '模型配置', group: '智能与系统', icon: ICONS.model },
             ],
             loading: false,
             updatedAt: 0,
@@ -34,22 +35,36 @@ window.RoverAdminPages.shared = {
     },
 
     computed: {
+        navGroups() {
+            const groups = [];
+            const byName = new Map();
+            for (const item of this.nav) {
+                const name = item.group || '导航';
+                if (!byName.has(name)) {
+                    const entry = { name, items: [] };
+                    byName.set(name, entry);
+                    groups.push(entry);
+                }
+                byName.get(name).items.push(item);
+            }
+            return groups;
+        },
         pageTitle() {
             const item = this.nav.find(n => n.id === this.page);
             return item ? item.label : '';
         },
         pageSubtitle() {
             return {
-                dashboard: '数字看不懂就悬停；顶栏 1m/5m 决定「近窗」多长',
-                metrics: '全局指标、版本与上游实例观测；可见时每 10 秒刷新',
-                workbench: '多轮追问的调查工作台。会话、原话和调查过程会保留',
-                traces: '点一行在表内展开阶段耗时',
-                routes: '路由规则热更新与落盘',
-                plugins: '已注册插件目录与可复用插件组合模板热更新',
-                instances: 'Nameserver 注册实例',
-                events: '可按类型/服务筛选，分页看；最多缓存 200 条',
-                configs: '按组件改运行时配置，脏了才保存',
-                model: '配置模型服务；保存即生效，密钥加密落盘',
+                dashboard: 'Gateway 数据面与 Nameserver 控制面实时总览',
+                metrics: '全局延迟、拒绝重试、版本分组与上游实例诊断',
+                workbench: '多轮追问的故障调查工作台，保留会话与证据链',
+                traces: '点击任意请求展开全链路阶段耗时',
+                routes: 'Radix Tree 路由匹配、灰度权重与插件热更新',
+                plugins: '按优先级编排的网关插件链与可复用模板',
+                instances: 'Nameserver 实时实例快照与多语言 HTTP 接入',
+                events: '按类型与服务筛选系统事件（最多缓存 200 条）',
+                configs: '按组件编辑运行时参数并即时下发',
+                model: '配置 Ops Agent 模型服务，密钥加密落盘',
             }[this.page] || '';
         },
         liveState() {
@@ -116,8 +131,12 @@ window.RoverAdminPages.shared = {
             }, 3200);
         },
         ...RoverAdminFormatters,
+        toggleMobileNav() {
+            this.mobileNavOpen = !this.mobileNavOpen;
+        },
         switchPage(page) {
             this.page = page;
+            this.mobileNavOpen = false;
             const refreshing = this.refreshAll();
             if (page === 'dashboard') {
                 this.disposeCharts();

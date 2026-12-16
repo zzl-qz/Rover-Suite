@@ -174,11 +174,14 @@ window.RoverAdminPages.dashboard = {
                     text: `近 ${this.liveRange} 秒无请求`,
                     left: 'center',
                     top: 'middle',
-                    textStyle: { color: '#7a857c', fontSize: 14, fontWeight: 500 },
+                    textStyle: { color: '#707b82', fontSize: 13, fontWeight: 500 },
                 } : { text: '' },
                 tooltip: {
                     show: !idle,
                     trigger: 'axis',
+                    backgroundColor: '#152028',
+                    borderWidth: 0,
+                    textStyle: { color: '#ffffff', fontSize: 12 },
                     formatter: (params) => {
                         const p = params[0];
                         return `${p.axisValue}<br/>该秒完成 <b>${p.data}</b> 个请求`;
@@ -188,19 +191,19 @@ window.RoverAdminPages.dashboard = {
                     show: !idle,
                     type: 'category',
                     data: series.map(p => this.fmtSecond(p.second)),
-                    axisLine: { lineStyle: { color: '#c4cbc3' } },
-                    axisLabel: { color: '#5a655e', fontSize: 11 },
+                    axisLine: { lineStyle: { color: '#d7dfe4' } },
+                    axisLabel: { color: '#5a6268', fontSize: 11 },
                 },
                 yAxis: {
                     show: !idle,
                     type: 'value',
                     name: '请求/秒',
-                    nameTextStyle: { color: '#5a655e', fontSize: 11, padding: [0, 0, 0, 8] },
+                    nameTextStyle: { color: '#5a6268', fontSize: 11, padding: [0, 0, 0, 8] },
                     minInterval: 1,
                     // 峰值×1.15 再取整档；纵轴不是容量上限
                     max: idle ? 1 : this.niceCeil(peak),
-                    splitLine: { show: !idle, lineStyle: { color: '#dfe3db' } },
-                    axisLabel: { color: '#5a655e', fontSize: 11 },
+                    splitLine: { show: !idle, lineStyle: { color: '#eef1f3' } },
+                    axisLabel: { color: '#5a6268', fontSize: 11 },
                 },
                 series: idle ? [] : [{
                     name: '请求/秒',
@@ -210,8 +213,8 @@ window.RoverAdminPages.dashboard = {
                     step: 'end',
                     showSymbol: false,
                     data: series.map(p => p.count),
-                    lineStyle: { color: '#3f5a38', width: 2 },
-                    areaStyle: { color: 'rgba(63, 90, 56, 0.16)' },
+                    lineStyle: { color: '#1b6c80', width: 2 },
+                    areaStyle: { color: 'rgba(27, 108, 128, 0.11)' },
                 }],
             }, true);
         },
@@ -227,7 +230,7 @@ window.RoverAdminPages.dashboard = {
                         text: `近 ${this.liveRange} 秒无状态码样本`,
                         left: 'center',
                         top: 'middle',
-                        textStyle: { color: '#7a857c', fontSize: 14, fontWeight: 500 },
+                        textStyle: { color: '#707b82', fontSize: 13, fontWeight: 500 },
                     },
                     series: [],
                     legend: { show: false },
@@ -237,17 +240,24 @@ window.RoverAdminPages.dashboard = {
             }
             chart.setOption({
                 title: { text: '' },
-                tooltip: { show: true, trigger: 'item', formatter: '{b}: {c} ({d}%)' },
-                legend: { show: true, bottom: 0, textStyle: { color: '#5a655e', fontSize: 12 } },
+                tooltip: {
+                    show: true,
+                    trigger: 'item',
+                    backgroundColor: '#152028',
+                    borderWidth: 0,
+                    textStyle: { color: '#ffffff', fontSize: 12 },
+                    formatter: '{b}: {c} ({d}%)',
+                },
+                legend: { show: true, bottom: 0, textStyle: { color: '#5a6268', fontSize: 12 } },
                 series: [{
                     type: 'pie',
-                    radius: ['46%', '70%'],
+                    radius: ['50%', '72%'],
                     center: ['50%', '44%'],
                     avoidLabelOverlap: true,
-                    itemStyle: { borderRadius: 0, borderColor: '#f4f5f2', borderWidth: 2 },
+                    itemStyle: { borderRadius: 2, borderColor: '#ffffff', borderWidth: 2 },
                     label: { show: false },
-                    emphasis: { label: { show: true, fontWeight: 'bold', fontSize: 14 } },
-                    color: ['#3f5a38', '#6d8a62', '#c17a22', '#a33b35'],
+                    emphasis: { label: { show: true, fontWeight: 'bold', fontSize: 13 } },
+                    color: ['#1b6c80', '#2f70bb', '#a86f0c', '#c4242a'],
                     data: [
                         { name: '2xx', value: s['2xx'] || 0 },
                         { name: '3xx', value: s['3xx'] || 0 },

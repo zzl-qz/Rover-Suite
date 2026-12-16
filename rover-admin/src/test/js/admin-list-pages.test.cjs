@@ -125,3 +125,51 @@ test('model status refresh preserves dirty form values and ignores older respons
     assert.equal(state.modelForm.customModel, 'edited-model');
     assert.equal(state.modelConfig.baseUrl, 'http://server.test/v1');
 });
+
+test('instances page generates multi-language HTTP registration and discovery snippets', () => {
+    const state = page('instances', () => Promise.resolve([]));
+    state.nameserverData = { managePort: 9889 };
+    state.instances = [{ serviceName: 'billing-service', instanceId: 'b-1' }];
+    assert.equal(state.sdkBaseUrl, 'http://127.0.0.1:9889');
+
+    for (const [lang, expected] of [
+        ['curl', '/v1/client/instances?serviceName=billing-service'],
+        ['python', 'RoverNameserverClient("http://127.0.0.1:9889"'],
+        ['node', 'new RoverNameserverClient({ baseUrl: \'http://127.0.0.1:9889\' })'],
+        ['go', 'client.Discover(ctx, "billing-service"'],
+    ]) {
+        state.sdkLang = lang;
+        assert.ok(state.sdkSnippet.includes(expected), `${lang} snippet should contain ${expected}`);
+    }
+});
+
+test('shared page groups navigation into 3 sections and closes mobile drawer on switchPage', () => {
+    const file = join(__dirname, '../../main/resources/static/js/pages/shared.js');
+    const context = {
+        window: {},
+        RoverAdminIcons: { ICONS: new Proxy({}, { get: () => '<svg/>' }) },
+        RoverAdminFormatters: {},
+        RoverAdminApi: { api: () => Promise.resolve({}) },
+    };
+    vm.runInNewContext(readFileSync(file, 'utf8'), context);
+    const definition = context.window.RoverAdminPages.shared;
+    const state = definition.data();
+    state.refreshAll = () => Promise.resolve();
+    state.disposeCharts = () => {};
+    state.$nextTick = fn => fn();
+    state.initCharts = () => {};
+    for (const [key, method] of Object.entries(definition.methods)) {
+        if (key !== 'refreshAll') state[key] = method.bind(state);
+    }
+    for (const [key, get] of Object.entries(definition.computed || {})) {
+        Object.defineProperty(state, key, { get: get.bind(state) });
+    }
+
+    assert.deepEqual(Array.from(state.navGroups, g => g.name), ['观测与诊断', '流量与治理', '智能与系统']);
+    assert.equal(state.navGroups.reduce((n, g) => n + g.items.length, 0), state.nav.length);
+    state.toggleMobileNav();
+    assert.equal(state.mobileNavOpen, true);
+    state.switchPage('routes');
+    assert.equal(state.page, 'routes');
+    assert.equal(state.mobileNavOpen, false);
+});

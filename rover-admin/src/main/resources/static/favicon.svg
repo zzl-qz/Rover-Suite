@@ -1,5 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect x="1" y="1" width="30" height="30" rx="2" fill="#e6e9e4" stroke="#3f5a38" stroke-width="2"/>
-  <text x="16" y="22" text-anchor="middle" font-size="15" font-weight="500"
-        font-family="IBM Plex Mono, ui-monospace, monospace" fill="#3f5a38">R</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect x="2" y="2" width="28" height="28" rx="7" fill="#1b6c80"/>
+  <path d="M9 16h7l6-5M16 16l6 5" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="9" cy="16" r="2.2" fill="#ffffff"/>
+  <circle cx="22" cy="11" r="2.2" fill="#ffffff"/>
+  <circle cx="22" cy="21" r="2.2" fill="#ffffff"/>
 </svg>
