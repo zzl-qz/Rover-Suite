@@ -21,6 +21,12 @@ public final class ManageApiPaths {
     public static final String ROUTES_ROLLBACK = ROUTES + "/rollback";
     /** 操作记录查询前缀：/_manage/routes/operations/{operationId}。 */
     public static final String ROUTES_OPERATIONS = ROUTES + "/operations/";
+    /** 已注册路由插件清单（只读）。 */
+    public static final String PLUGINS = PREFIX + "/plugins";
+    /** 单条路由插件编排热更新入口。 */
+    public static final String ROUTES_PLUGINS = ROUTES + "/plugins";
+    /** 可复用命名插件组合（PluginConfig）管理入口。 */
+    public static final String PLUGIN_CONFIGS = PREFIX + "/plugin-configs";
     public static final String METRICS = PREFIX + "/metrics";
     public static final String METRICS_LIVE = METRICS + "/live";
     /** 路由 × 上游实例的窗口观测（只读）。 */
