@@ -1,5 +1,6 @@
 package com.rover.gateway.core.config;
 
+import com.rover.common.db.DatabaseConfig;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -30,7 +31,8 @@ public record GatewayOptions(
         int streamConnectRatePerSecond,
         int streamConnectBurst,
         int streamRetryAfterSeconds,
-        List<String> trustedProxies) {
+        List<String> trustedProxies,
+        DatabaseConfig storage) {
 
     public GatewayOptions {
         ioTransport = normalizeOrDefault(ioTransport, "auto");
@@ -188,6 +190,7 @@ public record GatewayOptions(
         private int streamConnectBurst = 0;
         private int streamRetryAfterSeconds = GatewayDefaults.STREAM_RETRY_AFTER_SECONDS;
         private List<String> trustedProxies = List.of();
+        private DatabaseConfig storage;
 
         private Builder() {
         }
@@ -214,6 +217,7 @@ public record GatewayOptions(
             this.streamConnectBurst = source.streamConnectBurst;
             this.streamRetryAfterSeconds = source.streamRetryAfterSeconds;
             this.trustedProxies = source.trustedProxies;
+            this.storage = source.storage;
         }
 
         public Builder ioTransport(String value) { this.ioTransport = value; return this; }
@@ -237,6 +241,7 @@ public record GatewayOptions(
         public Builder streamConnectBurst(int value) { this.streamConnectBurst = value; return this; }
         public Builder streamRetryAfterSeconds(int value) { this.streamRetryAfterSeconds = value; return this; }
         public Builder trustedProxies(List<String> value) { this.trustedProxies = value == null ? List.of() : value; return this; }
+        public Builder storage(DatabaseConfig value) { this.storage = value; return this; }
 
         public GatewayOptions build() {
             return new GatewayOptions(
@@ -245,7 +250,7 @@ public record GatewayOptions(
                     outboundIdleTimeoutSeconds, streamIdleTimeoutSeconds, maxSseConnections,
                     maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
                     streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
-                    streamConnectBurst, streamRetryAfterSeconds, trustedProxies);
+                    streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage);
         }
     }
 }

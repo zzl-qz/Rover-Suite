@@ -233,7 +233,7 @@ public class GatewayHttpServer {
                 serviceDiscovery,
                 configManager,
                 this.adminToken,
-                new RouteOverlayStore(),
+                new RouteOverlayStore(RouteOverlayStore.DEFAULT_PATH, this.options.storage()),
                 this.options);
         // 插件在 Runtime 构造期间注册自己的配置，随后再读取 overlay 才能恢复插件已保存的值。
         if (this.adminEnabled) {

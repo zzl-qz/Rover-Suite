@@ -108,9 +108,9 @@ class GatewayRuntimeChangeTest {
     @Test
     void overlayWriteFailureKeepsOldRoutesInMemory() throws IOException {
         // 用无效文件占住路由事务 DB 路径；旁边的实例隔离 DB 仍可正常启动。
-        Path blocked = tempDir.resolve("blocked.json.state.mv.db");
-        Files.writeString(blocked, "not a directory");
         RouteOverlayStore brokenStore = new RouteOverlayStore(tempDir.resolve("blocked.json"));
+        Path blocked = brokenStore.operations().databaseFile();
+        Files.writeString(blocked, "not a directory");
 
         GatewayRuntime runtime = runtime(brokenStore, List.of(versionedRoute("r1", "/api/a", 100)));
         assertEquals(0, runtime.getRevision(), "初始版本应为 0");
@@ -203,9 +203,10 @@ class GatewayRuntimeChangeTest {
     @Test
     void failedStorageWithoutDurableReceiptRemainsUnknownAndCanBeRetriedAfterRecovery() throws IOException {
         // 用无效文件占住路由事务 DB 路径；隔离库仍可工作，便于单独测试路由存储故障。
-        Path blocked = tempDir.resolve("blocked-retry.json.state.mv.db");
+        RouteOverlayStore brokenStore = new RouteOverlayStore(tempDir.resolve("blocked-retry.json"));
+        Path blocked = brokenStore.operations().databaseFile();
         Files.writeString(blocked, "not a directory");
-        GatewayRuntime runtime = runtime(new RouteOverlayStore(tempDir.resolve("blocked-retry.json")),
+        GatewayRuntime runtime = runtime(brokenStore,
                 List.of(versionedRoute("r1", "/api/a", 100)));
 
         assertThrows(IllegalStateException.class,

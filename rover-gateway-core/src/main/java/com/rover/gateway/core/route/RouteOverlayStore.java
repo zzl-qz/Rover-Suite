@@ -1,6 +1,7 @@
 package com.rover.gateway.core.route;
 
 import com.rover.common.config.ConfigFiles;
+import com.rover.common.db.DatabaseConfig;
 import com.rover.common.json.JsonCodec;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -53,12 +54,20 @@ public class RouteOverlayStore {
      * @param path overlay 文件路径
      */
     public RouteOverlayStore(Path path) {
-        this(path, java.time.Clock.systemUTC());
+        this(path, null, java.time.Clock.systemUTC());
     }
 
     public RouteOverlayStore(Path path, java.time.Clock clock) {
+        this(path, null, clock);
+    }
+
+    public RouteOverlayStore(Path path, DatabaseConfig storageConfig) {
+        this(path, storageConfig, java.time.Clock.systemUTC());
+    }
+
+    public RouteOverlayStore(Path path, DatabaseConfig storageConfig, java.time.Clock clock) {
         this.path = path;
-        this.operations = new RouteOperationStore(path, clock);
+        this.operations = new RouteOperationStore(path, storageConfig, clock);
     }
 
     public RouteOperationStore operations() { return operations; }

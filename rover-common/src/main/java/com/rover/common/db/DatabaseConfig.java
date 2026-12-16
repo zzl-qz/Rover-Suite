@@ -18,7 +18,7 @@ public record DatabaseConfig(
         int maxPoolSize,
         long connectionTimeoutMillis) {
 
-    public static final int DEFAULT_EMBEDDED_POOL_SIZE = 1;
+    public static final int DEFAULT_EMBEDDED_POOL_SIZE = 4;
     public static final int DEFAULT_EXTERNAL_POOL_SIZE = 10;
     public static final long DEFAULT_CONNECTION_TIMEOUT_MILLIS = 10_000L;
 

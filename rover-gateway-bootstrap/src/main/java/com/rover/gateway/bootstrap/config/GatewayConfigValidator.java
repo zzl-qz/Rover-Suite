@@ -68,6 +68,7 @@ final class GatewayConfigValidator {
         validateRateLimit(gateway.getRateLimit());
         validateCircuitBreaker(gateway.getCircuitBreaker());
         validateObservability(config);
+        validateStorage(config);
 
         DiscoveryType discoveryType = config.getDiscoveryType();
         if (discoveryType == DiscoveryType.NAMESERVER) {
@@ -90,6 +91,19 @@ final class GatewayConfigValidator {
     private static void validatePort(int port) {
         if (port <= 0 || port > 65535) {
             throw new IllegalStateException("Gateway 端口配置非法：" + port);
+        }
+    }
+
+    private static void validateStorage(GatewayConfig config) {
+        GatewayConfig.StorageProperties storage = config.gatewayProperties().getStorage();
+        if (storage == null) {
+            return;
+        }
+        validateNotNegative("storage.maxPoolSize", storage.getMaxPoolSize());
+        try {
+            config.toStorageConfig();
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalStateException("storage 配置非法：" + ex.getMessage(), ex);
         }
     }
 

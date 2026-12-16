@@ -1,35 +1,55 @@
 package com.rover.gateway.core.config;
 
 import com.rover.common.config.ConfigItem;
+import com.rover.common.db.DatabaseConfig;
+import com.rover.common.db.RoverDataSource;
+import com.rover.common.db.SqlSchemaHelper;
 import com.rover.common.json.JsonCodec;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** Durable receipt for the one narrowly allowlisted Agent configuration action. */
-public final class GatewayConfigActionStore {
+/** Gateway 配置变更动作的持久操作回执库（默认 SQLite，支持配置切换 MySQL / PostgreSQL / H2）。 */
+public final class GatewayConfigActionStore implements AutoCloseable {
     public static final String TRACE_SAMPLE_RATE = GatewayRuntimeConfigKeys.TRACE_SAMPLE_RATE;
     private static final java.util.Set<String> ALLOWED_VALUES = java.util.Set.of("0", "1");
-    private final String url;
+    private final RoverDataSource dataSource;
     private final GatewayRuntimeConfigManager configs;
 
     public GatewayConfigActionStore(Path routeOverlay, GatewayRuntimeConfigManager configs) {
-        Path database = routeOverlay.toAbsolutePath().resolveSibling(routeOverlay.getFileName() + ".config-actions");
-        // The write-ahead intent must reach durable storage before the config overlay is changed.
-        // H2's default delayed write window could otherwise lose PREPARED after a host crash.
-        this.url = "jdbc:h2:file:" + database.toString().replace('\\', '/')
-                + ";WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE;LOCK_TIMEOUT=5000";
+        this(routeOverlay, configs, null);
+    }
+
+    public GatewayConfigActionStore(Path routeOverlay, GatewayRuntimeConfigManager configs, DatabaseConfig storageConfig) {
+        Path basePath = routeOverlay.toAbsolutePath().resolveSibling(routeOverlay.getFileName() + ".config-actions");
+        DatabaseConfig dbConfig = storageConfig == null
+                ? DatabaseConfig.sqlite(basePath)
+                : storageConfig.deriveSibling(basePath);
+        this.dataSource = RoverDataSource.open(dbConfig);
         this.configs = java.util.Objects.requireNonNull(configs);
         try (Connection c = open(); var s = c.createStatement()) {
-            s.execute("CREATE TABLE IF NOT EXISTS gateway_config_action(operation_id VARCHAR(128) PRIMARY KEY, request_hash VARCHAR(64) NOT NULL, config_key VARCHAR(128) NOT NULL, expected_value VARCHAR(256) NOT NULL, desired_value VARCHAR(256) NOT NULL, actor VARCHAR(128) NOT NULL, status VARCHAR(32) NOT NULL, result_json CLOB, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)");
-        } catch (Exception ex) { throw new IllegalStateException("初始化配置动作回执库失败", ex); }
+            s.execute(SqlSchemaHelper.adaptDdl(
+                    "CREATE TABLE IF NOT EXISTS gateway_config_action(operation_id VARCHAR(128) PRIMARY KEY, request_hash VARCHAR(64) NOT NULL, config_key VARCHAR(128) NOT NULL, expected_value VARCHAR(256) NOT NULL, desired_value VARCHAR(256) NOT NULL, actor VARCHAR(128) NOT NULL, status VARCHAR(32) NOT NULL, result_json CLOB, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)",
+                    dataSource.dialect()));
+        } catch (Exception ex) {
+            dataSource.close();
+            throw new IllegalStateException("初始化配置动作回执库失败", ex);
+        }
+    }
+
+    public DatabaseConfig databaseConfig() {
+        return dataSource.config();
+    }
+
+    @Override
+    public void close() {
+        dataSource.close();
     }
 
     public synchronized Receipt execute(String operationId, String key, String expected, String desired, String actor) {
@@ -111,7 +131,7 @@ public final class GatewayConfigActionStore {
                 .orElseThrow(() -> new IllegalStateException("白名单配置项未注册"));
     }
 
-    private Connection open() throws Exception { return DriverManager.getConnection(url, "sa", ""); }
+    private Connection open() throws Exception { return dataSource.getConnection(); }
     private static void validate(String operationId, String key, String expected, String desired, String actor) {
         if (operationId == null || !operationId.matches("[A-Za-z0-9._:-]{1,128}") || !TRACE_SAMPLE_RATE.equals(key)
                 || !validExpected(expected) || !ALLOWED_VALUES.contains(desired) || Double.parseDouble(expected) == Double.parseDouble(desired)

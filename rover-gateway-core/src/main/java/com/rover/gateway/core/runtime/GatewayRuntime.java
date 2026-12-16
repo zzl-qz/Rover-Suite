@@ -137,9 +137,11 @@ public class GatewayRuntime {
         this.serviceDiscovery = serviceDiscovery;
         this.configManager = configManager;
         this.routeOverlayStore = routeOverlayStore;
-        this.configActionStore = new GatewayConfigActionStore(routeOverlayStore.getPath(), configManager);
+        this.configActionStore = new GatewayConfigActionStore(
+                routeOverlayStore.getPath(), configManager, this.options.storage());
         try {
-            this.instanceIsolationStore = new RouteInstanceIsolationStore(routeOverlayStore.getPath());
+            this.instanceIsolationStore = new RouteInstanceIsolationStore(
+                    routeOverlayStore.getPath(), this.options.storage());
         } catch (RuntimeException ex) {
             throw new IllegalStateException("Gateway 实例隔离持久存储不可用，拒绝启动以避免忽略已隔离实例", ex);
         }
@@ -415,12 +417,15 @@ public class GatewayRuntime {
         return streamCoordinator.drainIsolatedInstance(routeUid, generation, host, port);
     }
 
-    /** 释放运行时持有的定时任务、插件资源和出站连接池。 */
+    /** 释放运行时持有的定时任务、插件资源、持久存储连接池和出站连接池。 */
     public void close() {
         streamCoordinator.stop();
         assembler.close();
         LoadBalancerFactory.shutdown();
         proxyClient.close();
+        routeOverlayStore.operations().close();
+        instanceIsolationStore.close();
+        configActionStore.close();
     }
 
     // ------------------------------------------------------------------ 内部辅助

@@ -1,6 +1,8 @@
 package com.rover.gateway.bootstrap.config;
 
 import com.rover.common.constants.NameserverConstants;
+import com.rover.common.db.DatabaseConfig;
+import com.rover.common.db.DatabaseType;
 import com.rover.common.plugin.PluginSpiLoader;
 import com.rover.common.spi.loadbalance.LoadBalancer;
 import com.rover.gateway.core.config.GatewayDefaults;
@@ -147,7 +149,36 @@ public class GatewayConfig {
         if (trusted != null && !trusted.isEmpty()) {
             builder.trustedProxies(trusted);
         }
+        builder.storage(toStorageConfig());
         return builder.build();
+    }
+
+    /**
+     * 解析 Gateway 持久化存储配置。
+     * 未显式配置时默认返回 null（由各存储默认在 overlay 同目录创建内置 SQLite 单文件）。
+     */
+    public DatabaseConfig toStorageConfig() {
+        StorageProperties storage = gatewayProperties().getStorage();
+        if (storage == null) {
+            return null;
+        }
+        boolean hasType = storage.getType() != null && !storage.getType().isBlank();
+        boolean hasUrl = storage.getUrl() != null && !storage.getUrl().isBlank();
+        boolean hasPath = storage.getPath() != null && !storage.getPath().isBlank();
+        if (!hasType && !hasUrl && !hasPath) {
+            return null;
+        }
+        DatabaseType resolvedType = !hasType && hasUrl
+                ? DatabaseType.detectFromJdbcUrl(storage.getUrl())
+                : DatabaseType.from(storage.getType());
+        if (resolvedType.isEmbedded() && !hasUrl && !hasPath) {
+            // 仅指定 type=sqlite / type=h2 而未指定路径时，沿用默认 overlay 目录（通过非空占位路径触发 deriveSibling）
+            String fallbackPath = com.rover.gateway.core.route.RouteOverlayStore.DEFAULT_PATH.toString();
+            return DatabaseConfig.resolve(resolvedType.name(), fallbackPath, null,
+                    storage.getUsername(), storage.getPassword(), storage.getMaxPoolSize());
+        }
+        return DatabaseConfig.resolve(storage.getType(), storage.getPath(), storage.getUrl(),
+                storage.getUsername(), storage.getPassword(), storage.getMaxPoolSize());
     }
 
     private static void overrideIfPositive(int value, java.util.function.IntConsumer setter) {
@@ -242,6 +273,7 @@ public class GatewayConfig {
         fill(discovery::getNacos, discovery::setNacos, NacosProperties::new);
         fill(gateway::getMetrics, gateway::setMetrics, MetricsProperties::new);
         fill(gateway::getTrace, gateway::setTrace, TraceProperties::new);
+        fill(gateway::getStorage, gateway::setStorage, StorageProperties::new);
         return gateway;
     }
 
@@ -291,7 +323,22 @@ public class GatewayConfig {
         private DiscoveryProperties discovery = new DiscoveryProperties();
         private MetricsProperties metrics = new MetricsProperties();
         private TraceProperties trace = new TraceProperties();
+        private StorageProperties storage = new StorageProperties();
         private List<RouteProperties> routes = new ArrayList<>();
+    }
+
+    @Data
+    public static class StorageProperties {
+        /** 数据库类型：sqlite（默认内置）| mysql | postgresql | h2。 */
+        private String type;
+        /** 嵌入式数据库（sqlite / h2）基础文件路径；留空默认落在 routes.overlay.json 同目录。 */
+        private String path;
+        /** 外置数据库（mysql / postgresql）完整 JDBC URL。 */
+        private String url;
+        private String username;
+        private String password;
+        /** 连接池大小；<=0 按数据库类型取默认值（嵌入式 1，外置 10）。 */
+        private int maxPoolSize;
     }
 
     @Data

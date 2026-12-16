@@ -23,12 +23,13 @@ public class GatewayApplication {
 
         // 加载gateway配置文件
         GatewayConfig config = new GatewayConfigLoader().load();
+        GatewayOptions options = config.toGatewayOptions();
         List<RouteConfig> routes = config.toRouteConfigs();
 
         // Admin 关闭时只认 YAML，避免历史管理面覆盖干扰部署配置。
         // 仅没有事务库时，旧 JSON 缺失/为空/不可解析可回退 YAML；已有事务库损坏必须拒绝启动。
         // 而不是把「读不出覆盖文件」当成「路由表是空的」——后者会让网关以零路由启动。
-        RouteOverlayStore overlayStore = new RouteOverlayStore();
+        RouteOverlayStore overlayStore = new RouteOverlayStore(RouteOverlayStore.DEFAULT_PATH, options.storage());
         RouteOverlayStore.AppliedState applied = config.isAdminEnabled() ? overlayStore.loadOrNull() : null;
         if (applied != null) {
             routes = applied.routes();
@@ -46,10 +47,11 @@ public class GatewayApplication {
             // overlay 之后的最终路由才订阅，Mapper 不再提前扫一遍 YAML
             discoverySettings.setSubscribeServices(DiscoverySettings.subscribeSpecsFrom(routes));
         }
-        log.info("discovery.type={}, routeCount={}", discoverySettings.getType(), routes.size());
+        log.info("discovery.type={}, routeCount={}, storage={}",
+                discoverySettings.getType(),
+                routes.size(),
+                options.storage() == null ? "sqlite(default)" : options.storage().displayTarget());
 
-        // 合并 YAML > -D > 默认值，生成显式强类型运行期选项（不再污染全局 System.properties）
-        GatewayOptions options = config.toGatewayOptions();
         log.info("proxy.outbound={}, connectTimeoutMillis={}, requestTimeoutMillis={}, maxConnectionsPerEventLoop={}, maxPendingAcquires={}, maxInflight={}, inboundIdleTimeoutSeconds={}, outboundIdleTimeoutSeconds={}",
                 options.proxyOutbound(),
                 config.getConnectTimeoutMillisOrDefault(),
