@@ -8,10 +8,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * 按完成时间统计最终请求，独立于重试次数与 trace 采样。固定 300 个秒槽；每槽最多 256 个资源维度。
- * 槽内短锁保证计数/直方图一致；若实测争用再分片，不能用负数夹零掩盖计数竞争。
+ * 热路径完全无锁：每槽持有不可变引用的 {@link SecondBucket}，仅在秒切换瞬间双重检查替换；
+ * 桶内全部指标与 18 个延迟直方图桶基于 {@link LongAdder} 无锁累加，读快照直接读取目标秒桶不阻塞写入。
  */
 public final class FinalResponseWindow {
 
@@ -20,6 +24,15 @@ public final class FinalResponseWindow {
 
     private static final long MILLIS_PER_SECOND = 1000L;
     private static final double P95_QUANTILE = 0.95;
+    private static final int HTTP_5XX_MIN = 500;
+    private static final int HTTP_5XX_MAX_EXCLUSIVE = 600;
+    private static final String ORIGIN_UPSTREAM = "UPSTREAM";
+    private static final String ORIGIN_GATEWAY = "GATEWAY";
+    private static final String TAG_NONE = "NONE";
+    private static final String QUALITY_OUT_OF_RANGE = "OUT_OF_RANGE";
+    private static final String QUALITY_PARTIAL = "PARTIAL";
+    private static final String QUALITY_EMPTY = "EMPTY";
+    private static final String QUALITY_AVAILABLE = "AVAILABLE";
     private static final long[] BOUNDS = {
             1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048,
             4096, 8192, 16384, 32768, 65536, Long.MAX_VALUE
@@ -36,26 +49,15 @@ public final class FinalResponseWindow {
     public void record(long completedAtMillis, int status, long durationMillis, ResponseObservation observation) {
         long second = Math.floorDiv(completedAtMillis, MILLIS_PER_SECOND);
         Slot slot = slots[(int) Math.floorMod(second, slots.length)];
-        synchronized (slot) {
-            if (slot.second > second) {
-                // 延迟写入不能覆盖已经复用的新槽。
-                return;
-            }
-            if (slot.second != second) {
-                slot.reset(second);
-            }
-            Key key = Key.of(observation);
-            Counts counts = slot.rows.get(key);
-            if (counts == null && slot.rows.size() >= MAX_DIMENSIONS_PER_SECOND) {
-                slot.droppedDimensions++;
-                return;
-            }
-            if (counts == null) {
-                counts = new Counts();
-                slot.rows.put(key, counts);
-            }
-            counts.add(status, durationMillis, observation);
+        SecondBucket bucket = slot.getOrAdvance(second);
+        if (bucket == null) {
+            return;
         }
+        BucketCounts counts = bucket.resolveOrDrop(Key.of(observation));
+        if (counts == null) {
+            return;
+        }
+        counts.add(status, durationMillis, observation);
     }
 
     /** [fromMillis, toMillis]；最前一秒对齐，明确暴露启动覆盖和维度截断。 */
@@ -97,22 +99,23 @@ public final class FinalResponseWindow {
         long dropped = 0;
 
         for (long second = firstSecond; !outOfRange && second <= lastSecond; second++) {
-            Slot slot = slots[(int) Math.floorMod(second, slots.length)];
-            synchronized (slot) {
-                if (slot.second != second) {
+            SecondBucket bucket = slots[(int) Math.floorMod(second, slots.length)].getIfMatches(second);
+            if (bucket == null) {
+                continue;
+            }
+            dropped += bucket.droppedDimensions.sum();
+            for (Map.Entry<Key, BucketCounts> entry : bucket.rows.entrySet()) {
+                Key key = entry.getKey();
+                if (!Objects.equals(routeId, key.routeId)) {
                     continue;
                 }
-                dropped += slot.droppedDimensions;
-                slot.rows.forEach((key, count) -> {
-                    if (!Objects.equals(routeId, key.routeId)) {
-                        return;
-                    }
-                    total.merge(count);
-                    mergeBounded(dimensions, key, count);
-                    Key versionKey = new Key(
-                            key.routeId, key.resourceUid, key.generation, key.serviceName, key.group, null);
-                    mergeBounded(versions, versionKey, count);
-                });
+                Counts snapshot = entry.getValue().snapshot();
+                if (snapshot.requests == 0) {
+                    continue;
+                }
+                total.merge(snapshot);
+                mergeBounded(dimensions, key, snapshot);
+                mergeBounded(versions, key.withoutHostPort(), snapshot);
             }
         }
 
@@ -143,6 +146,15 @@ public final class FinalResponseWindow {
         return result;
     }
 
+    /** 2 的幂次上界直方图定位，O(1) 无循环分支，等价于首项满足 cost <= BOUNDS[i] 的索引。 */
+    static int histogramIndex(long cost) {
+        if (cost <= 1L) {
+            return 0;
+        }
+        int bitWidth = Long.SIZE - Long.numberOfLeadingZeros(cost - 1L);
+        return Math.min(bitWidth, BOUNDS.length - 1);
+    }
+
     private static void mergeBounded(Map<Key, Counts> target, Key key, Counts count) {
         if (target.containsKey(key) || target.size() < MAX_DIMENSIONS_PER_SECOND) {
             target.computeIfAbsent(key, ignored -> new Counts()).merge(count);
@@ -151,12 +163,12 @@ public final class FinalResponseWindow {
 
     private static String qualityStatus(boolean outOfRange, boolean partial, long requests) {
         if (outOfRange) {
-            return "OUT_OF_RANGE";
+            return QUALITY_OUT_OF_RANGE;
         }
         if (partial) {
-            return "PARTIAL";
+            return QUALITY_PARTIAL;
         }
-        return requests == 0 ? "EMPTY" : "AVAILABLE";
+        return requests == 0 ? QUALITY_EMPTY : QUALITY_AVAILABLE;
     }
 
     private static List<String> buildLimitations(boolean outOfRange, boolean partial,
@@ -216,20 +228,180 @@ public final class FinalResponseWindow {
                     observation.group(),
                     observation.hostPort());
         }
-    }
 
-    private static final class Slot {
-        long second = Long.MIN_VALUE;
-        long droppedDimensions;
-        final Map<Key, Counts> rows = new LinkedHashMap<>();
-
-        void reset(long value) {
-            second = value;
-            rows.clear();
-            droppedDimensions = 0;
+        Key withoutHostPort() {
+            return new Key(routeId, resourceUid, generation, serviceName, group, null);
         }
     }
 
+    /** 固定环形槽位：持有当前秒桶的 volatile 引用，仅秒切换时加槽锁替换。 */
+    private static final class Slot {
+        private static final SecondBucket EMPTY = new SecondBucket(Long.MIN_VALUE);
+
+        private volatile SecondBucket current = EMPTY;
+
+        SecondBucket getOrAdvance(long second) {
+            SecondBucket bucket = current;
+            if (bucket.second == second) {
+                return bucket;
+            }
+            if (bucket.second > second) {
+                // 延迟写入不能覆盖已经复用的新槽。
+                return null;
+            }
+            synchronized (this) {
+                bucket = current;
+                if (bucket.second == second) {
+                    return bucket;
+                }
+                if (bucket.second > second) {
+                    return null;
+                }
+                SecondBucket next = new SecondBucket(second);
+                current = next;
+                return next;
+            }
+        }
+
+        SecondBucket getIfMatches(long second) {
+            SecondBucket bucket = current;
+            return bucket.second == second ? bucket : null;
+        }
+    }
+
+    /** 单秒维度容器：已存在维度与超限拒收路径均完全无锁，仅首次新增维度（每秒至多 256 次）串行准入。 */
+    private static final class SecondBucket {
+        final long second;
+        final ConcurrentHashMap<Key, BucketCounts> rows = new ConcurrentHashMap<>();
+        final LongAdder droppedDimensions = new LongAdder();
+        final AtomicInteger dimensionCount = new AtomicInteger();
+
+        SecondBucket(long second) {
+            this.second = second;
+        }
+
+        BucketCounts resolveOrDrop(Key key) {
+            BucketCounts existing = rows.get(key);
+            if (existing != null) {
+                return existing;
+            }
+            if (dimensionCount.get() >= MAX_DIMENSIONS_PER_SECOND) {
+                // dimensionCount 在 rows.put 之后自增；此处复查保证刚放行的第 256 个维度绝不被误丢。
+                existing = rows.get(key);
+                if (existing != null) {
+                    return existing;
+                }
+                droppedDimensions.increment();
+                return null;
+            }
+            synchronized (this) {
+                existing = rows.get(key);
+                if (existing != null) {
+                    return existing;
+                }
+                if (dimensionCount.get() >= MAX_DIMENSIONS_PER_SECOND) {
+                    droppedDimensions.increment();
+                    return null;
+                }
+                BucketCounts created = new BucketCounts();
+                rows.put(key, created);
+                dimensionCount.incrementAndGet();
+                return created;
+            }
+        }
+    }
+
+    /** 并发无锁写入桶：全部指标与 18 个延迟直方图桶使用 LongAdder，消除高并发 CAS/锁争用。 */
+    private static final class BucketCounts {
+        final LongAdder final5xx = new LongAdder();
+        final LongAdder upstream5xx = new LongAdder();
+        final LongAdder gateway5xx = new LongAdder();
+        final LongAdder incomplete = new LongAdder();
+        final LongAdder attempts = new LongAdder();
+        final LongAdder sumMillis = new LongAdder();
+        final ConcurrentHashMap<String, LongAdder> reasons = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, LongAdder> phases = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, LongAdder> origins = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, LongAdder> attemptPhases = new ConcurrentHashMap<>();
+        final LongAdder[] histogram = new LongAdder[BOUNDS.length];
+
+        BucketCounts() {
+            Arrays.setAll(histogram, ignored -> new LongAdder());
+        }
+
+        void add(int status, long cost, ResponseObservation observation) {
+            // 先写直方图桶（即请求总数来源），再写派生计数；与 snapshot() 倒序读取配合，保证并发读下总数与直方图严格一致。
+            histogram[histogramIndex(cost)].increment();
+            sumMillis.add(Math.max(0L, cost));
+            if (status >= HTTP_5XX_MIN && status < HTTP_5XX_MAX_EXCLUSIVE) {
+                final5xx.increment();
+                if (ORIGIN_UPSTREAM.equals(observation.responseOrigin())) {
+                    upstream5xx.increment();
+                } else if (ORIGIN_GATEWAY.equals(observation.responseOrigin())) {
+                    gateway5xx.increment();
+                }
+            }
+            if (!observation.responseComplete()) {
+                incomplete.increment();
+            }
+            incrementTag(origins, observation.responseOrigin());
+            incrementTag(phases, observation.failurePhase());
+            incrementTag(reasons, observation.rejectReason());
+            List<ResponseObservation.Attempt> attemptList = observation.attempts();
+            int attemptSize = attemptList.size();
+            if (attemptSize > 0) {
+                attempts.add(attemptSize);
+                for (int i = 0; i < attemptSize; i++) {
+                    incrementTag(attemptPhases, attemptList.get(i).failurePhase());
+                }
+            }
+        }
+
+        /** 拍取单次读快照，保证同一维度的 total/dimensions/versions 聚合口径完全自洽。 */
+        Counts snapshot() {
+            Counts copy = new Counts();
+            copyTags(copy.attemptPhases, attemptPhases);
+            copyTags(copy.reasons, reasons);
+            copyTags(copy.phases, phases);
+            copyTags(copy.origins, origins);
+            copy.attempts = attempts.sum();
+            copy.incomplete = incomplete.sum();
+            copy.upstream5xx = upstream5xx.sum();
+            copy.gateway5xx = gateway5xx.sum();
+            copy.final5xx = final5xx.sum();
+            copy.sumMillis = sumMillis.sum();
+            long total = 0L;
+            for (int i = 0; i < histogram.length; i++) {
+                long count = histogram[i].sum();
+                copy.histogram[i] = count;
+                total += count;
+            }
+            copy.requests = total;
+            return copy;
+        }
+
+        private static void incrementTag(ConcurrentHashMap<String, LongAdder> map, String key) {
+            if (key == null || key.isBlank() || TAG_NONE.equals(key)) {
+                return;
+            }
+            LongAdder counter = map.get(key);
+            if (counter == null) {
+                counter = map.computeIfAbsent(key, ignored -> new LongAdder());
+            }
+            counter.increment();
+        }
+
+        private static void copyTags(Map<String, Long> into, ConcurrentHashMap<String, LongAdder> from) {
+            from.forEach((key, adder) -> {
+                long value = adder.sum();
+                if (value > 0L) {
+                    into.put(key, value);
+                }
+            });
+        }
+    }
+
+    /** 读路径单线程聚合累加器：承接多秒快照合并与 JSON 序列化。 */
     private static final class Counts {
         long requests;
         long final5xx;
@@ -243,34 +415,6 @@ public final class FinalResponseWindow {
         final Map<String, Long> origins = new LinkedHashMap<>();
         final Map<String, Long> attemptPhases = new LinkedHashMap<>();
         final long[] histogram = new long[BOUNDS.length];
-
-        void add(int status, long cost, ResponseObservation observation) {
-            requests++;
-            sumMillis += Math.max(0, cost);
-            if (status >= 500 && status < 600) {
-                final5xx++;
-                if ("UPSTREAM".equals(observation.responseOrigin())) {
-                    upstream5xx++;
-                }
-                if ("GATEWAY".equals(observation.responseOrigin())) {
-                    gateway5xx++;
-                }
-            }
-            if (!observation.responseComplete()) {
-                incomplete++;
-            }
-            increment(origins, observation.responseOrigin());
-            increment(phases, observation.failurePhase());
-            increment(reasons, observation.rejectReason());
-            attempts += observation.attempts().size();
-            observation.attempts().forEach(attempt -> increment(attemptPhases, attempt.failurePhase()));
-
-            int index = 0;
-            while (index < BOUNDS.length - 1 && cost > BOUNDS[index]) {
-                index++;
-            }
-            histogram[index]++;
-        }
 
         void merge(Counts other) {
             requests += other.requests;
@@ -323,13 +467,7 @@ public final class FinalResponseWindow {
             return null;
         }
 
-        static void increment(Map<String, Long> map, String key) {
-            if (key != null && !key.isBlank() && !"NONE".equals(key)) {
-                map.merge(key, 1L, Long::sum);
-            }
-        }
-
-        static void mergeMap(Map<String, Long> into, Map<String, Long> from) {
+        private static void mergeMap(Map<String, Long> into, Map<String, Long> from) {
             from.forEach((key, value) -> into.merge(key, value, Long::sum));
         }
     }

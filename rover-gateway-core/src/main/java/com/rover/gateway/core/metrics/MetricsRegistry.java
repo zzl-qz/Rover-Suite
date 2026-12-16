@@ -75,8 +75,8 @@ public class MetricsRegistry {
     /** 活跃连接数（Netty 接入连接，只增只减不随窗口过期）。 */
     final AtomicInteger activeConnections = new AtomicInteger();
 
-    /** 在途请求数（正在处理中未返回的请求）。 */
-    final AtomicInteger inflightRequests = new AtomicInteger();
+    /** 在途请求数（正在处理中未返回的请求），底层使用 LongAdder 消除高并发 CAS 争用。 */
+    final InflightCounter inflightRequests = new InflightCounter();
 
     /** 全局按秒环形窗口。 */
     final MetricsTimeRing globalRing = new MetricsTimeRing(RING_SECONDS);
@@ -296,15 +296,20 @@ public class MetricsRegistry {
         if (!settings.isEnabled()) {
             return;
         }
-        inflightRequests.incrementAndGet();
+        inflightRequests.increment();
     }
 
-    /** 记录一个请求处理结束（在途 -1），夹到 0。 */
+    /** 记录一个请求处理结束（在途 -1），读取时夹到 0 消除热路径 CAS 争用。 */
     public void requestFinished() {
         if (!settings.isEnabled()) {
             return;
         }
-        inflightRequests.updateAndGet(v -> Math.max(0, v - 1));
+        inflightRequests.decrement();
+    }
+
+    /** 当前在途请求数（非负快照）。 */
+    public int getInflightRequests() {
+        return inflightRequests.get();
     }
 
     /** 记一次 503 原因。只在拒绝路径调用，关指标也加。 */
@@ -592,6 +597,30 @@ public class MetricsRegistry {
             row.put("connectFail", connectFail.sum());
             row.put("timeout", timeout.sum());
             return row;
+        }
+    }
+
+    /**
+     * 基于 {@link LongAdder} 的无锁在途请求计数器。
+     * 保留 {@link #get()} 签名兼容同包只读导出器，读取时夹到 0 防止瞬态交叉观测出现负值。
+     */
+    static final class InflightCounter {
+        private final LongAdder adder = new LongAdder();
+
+        void increment() {
+            adder.increment();
+        }
+
+        void decrement() {
+            adder.decrement();
+        }
+
+        int get() {
+            return Math.max(0, (int) adder.sum());
+        }
+
+        long sum() {
+            return adder.sum();
         }
     }
 }
