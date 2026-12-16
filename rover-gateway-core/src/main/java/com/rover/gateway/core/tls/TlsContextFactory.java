@@ -13,11 +13,19 @@ import io.netty.handler.ssl.SslProvider;
 import io.netty.handler.ssl.SupportedCipherSuiteFilter;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import java.io.File;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.util.Collection;
 import java.util.List;
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
 
 /**
  * Netty 服务端（含 HTTP/2 ALPN）与出站客户端 {@link SslContext} 构造工厂。
@@ -107,6 +115,43 @@ public final class TlsContextFactory {
             handler.engine().setSSLParameters(params);
         }
         return handler;
+    }
+
+    /**
+     * 为 JDK {@code HttpsURLConnection}（如主动健康检查）构建与出站 Netty 同口径的 {@link SSLContext}。
+     * 未配置自定义信任或跳过校验时返回 {@code null}（沿用 JVM 默认信任库）。
+     */
+    public static SSLContext buildJdkClientSslContext(TlsSettings settings) {
+        TlsSettings effective = settings == null ? TlsSettings.disabled() : settings;
+        if (!effective.outboundInsecureSkipVerify() && effective.outboundTrustCertPath() == null) {
+            return null;
+        }
+        try {
+            TrustManager[] managers;
+            if (effective.outboundInsecureSkipVerify()) {
+                managers = InsecureTrustManagerFactory.INSTANCE.getTrustManagers();
+            } else {
+                File trustFile = requireReadableFile(effective.outboundTrustCertPath(), "出站 CA 信任证书文件");
+                KeyStore keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
+                keyStore.load(null, null);
+                CertificateFactory factory = CertificateFactory.getInstance("X.509");
+                try (InputStream in = Files.newInputStream(trustFile.toPath())) {
+                    Collection<? extends Certificate> certs = factory.generateCertificates(in);
+                    int idx = 0;
+                    for (Certificate cert : certs) {
+                        keyStore.setCertificateEntry("ca-" + idx++, cert);
+                    }
+                }
+                TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+                tmf.init(keyStore);
+                managers = tmf.getTrustManagers();
+            }
+            SSLContext sslContext = SSLContext.getInstance("TLS");
+            sslContext.init(null, managers, null);
+            return sslContext;
+        } catch (Exception err) {
+            throw new IllegalStateException("构建出站 JDK SSLContext 失败", err);
+        }
     }
 
     private static File requireReadableFile(String rawPath, String label) {

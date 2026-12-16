@@ -5,6 +5,8 @@ import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
 
 /**
  * 出站 HTTPS/WSS 客户端 TLS 上下文持有器与作用域传递工具。
@@ -52,14 +54,15 @@ public final class OutboundTlsSupport {
 
         private Holder(TlsSettings settings) {
             TlsSettings effective = settings == null ? TlsSettings.disabled() : settings;
-            this.stateRef = new AtomicReference<>(new State(effective, null));
+            this.stateRef = new AtomicReference<>(new State(effective, null, null, false));
         }
 
         /** 原子热更新出站 TLS 策略：新上下文编译成功后再切换，失败不影响旧连接。 */
         public void reload(TlsSettings settings) {
             TlsSettings effective = settings == null ? TlsSettings.disabled() : settings;
             SslContext compiled = TlsContextFactory.buildClientContext(effective);
-            stateRef.set(new State(effective, compiled));
+            SSLContext jdkContext = TlsContextFactory.buildJdkClientSslContext(effective);
+            stateRef.set(new State(effective, compiled, jdkContext, true));
         }
 
         /** 为出站 https/wss 连接创建带 SNI 与主机名校验（除非显式跳过）的 {@link SslHandler}。 */
@@ -69,20 +72,48 @@ public final class OutboundTlsSupport {
             return TlsContextFactory.newClientSslHandler(current.context(), alloc, host, port, verifyHostname);
         }
 
+        /** 为 JDK {@link HttpsURLConnection}（如主动健康检查）应用与 Netty 一致的出站信任策略。 */
+        public void configureHttpsConnection(HttpsURLConnection connection) {
+            State current = ensureJdkContext();
+            if (current.jdkContext() != null) {
+                connection.setSSLSocketFactory(current.jdkContext().getSocketFactory());
+            }
+            if (current.settings().outboundInsecureSkipVerify()) {
+                connection.setHostnameVerifier((hostname, session) -> true);
+            }
+        }
+
         private State ensureContext() {
             State current = stateRef.get();
             if (current.context() != null) {
                 return current;
             }
             SslContext built = TlsContextFactory.buildClientContext(current.settings());
-            State updated = new State(current.settings(), built);
+            State updated = new State(current.settings(), built, current.jdkContext(), current.jdkInitialized());
             if (stateRef.compareAndSet(current, updated)) {
                 return updated;
             }
             return stateRef.get();
         }
 
-        private record State(TlsSettings settings, SslContext context) {
+        private State ensureJdkContext() {
+            State current = stateRef.get();
+            if (current.jdkInitialized()) {
+                return current;
+            }
+            SSLContext built = TlsContextFactory.buildJdkClientSslContext(current.settings());
+            State updated = new State(current.settings(), current.context(), built, true);
+            if (stateRef.compareAndSet(current, updated)) {
+                return updated;
+            }
+            return stateRef.get();
+        }
+
+        private record State(
+                TlsSettings settings,
+                SslContext context,
+                SSLContext jdkContext,
+                boolean jdkInitialized) {
         }
     }
 }

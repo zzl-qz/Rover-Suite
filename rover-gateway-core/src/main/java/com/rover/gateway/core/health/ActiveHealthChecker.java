@@ -3,12 +3,14 @@ package com.rover.gateway.core.health;
 import com.rover.common.constants.HttpConstants;
 import com.rover.common.model.ServiceInstance;
 import com.rover.common.util.Checks;
+import com.rover.gateway.core.tls.OutboundTlsSupport;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
+import javax.net.ssl.HttpsURLConnection;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -48,6 +50,7 @@ public final class ActiveHealthChecker implements AutoCloseable {
     private final HealthCheckSettings settings;
     private final InstanceHealthTracker tracker;
     private final Supplier<List<ServiceInstance>> targetSupplier;
+    private final OutboundTlsSupport.Holder outboundTls = OutboundTlsSupport.resolveOrDefault();
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
@@ -237,6 +240,9 @@ public final class ActiveHealthChecker implements AutoCloseable {
             String urlStr = target.scheme() + "://" + formatHost(target.host()) + ":"
                     + target.port() + settings.httpPath();
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            if (conn instanceof HttpsURLConnection httpsConn) {
+                outboundTls.configureHttpsConnection(httpsConn);
+            }
             conn.setRequestMethod(HttpConstants.METHOD_GET);
             conn.setConnectTimeout(settings.timeoutMillis());
             conn.setReadTimeout(settings.timeoutMillis());

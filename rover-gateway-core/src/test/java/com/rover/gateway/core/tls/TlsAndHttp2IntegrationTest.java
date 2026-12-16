@@ -1,8 +1,12 @@
 package com.rover.gateway.core.tls;
 
+import com.rover.common.model.ServiceInstance;
 import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.discovery.DiscoveryType;
+import com.rover.gateway.core.health.ActiveHealthChecker;
+import com.rover.gateway.core.health.HealthCheckSettings;
+import com.rover.gateway.core.health.InstanceHealthTracker;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteValidator;
 import com.rover.gateway.core.server.GatewayHttpServer;
@@ -36,6 +40,7 @@ import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +53,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -373,6 +379,59 @@ class TlsAndHttp2IntegrationTest {
         badScheme.setBusinessPrefix("/bad");
         badScheme.setTargetUrl("ftp://files.example.com");
         assertThrows(IllegalArgumentException.class, () -> validator.normalizeAndValidate(List.of(badScheme)));
+    }
+
+    @Test
+    void activeHealthCheckerHonorsCustomOutboundTrustCertAndSkipVerify() throws Exception {
+        TestPemCerts.Material cert = TestPemCerts.generate(
+                tempDir, "hc-https", "127.0.0.1", "ip:127.0.0.1,dns:localhost");
+        AtomicInteger hits = new AtomicInteger();
+        HttpsServer upstream = startHttpsUpstream(cert, hits);
+        try {
+            ServiceInstance instance = new ServiceInstance();
+            instance.setServiceName("secure-svc");
+            instance.setHost("127.0.0.1");
+            instance.setPort(upstream.getAddress().getPort());
+            instance.setMetadata(Map.of("scheme", "https"));
+            HealthCheckSettings hc = HealthCheckSettings.builder()
+                    .enabled(true)
+                    .type(HealthCheckSettings.Type.HTTP)
+                    .httpPath("/health")
+                    .timeoutMillis(2_000)
+                    .unhealthyThreshold(1)
+                    .healthyThreshold(1)
+                    .build();
+            String hostPort = "127.0.0.1:" + upstream.getAddress().getPort();
+
+            InstanceHealthTracker trustedTracker = new InstanceHealthTracker(hc);
+            OutboundTlsSupport.Holder trustedHolder = OutboundTlsSupport.createHolder(
+                    TlsSettings.builder().outboundTrustCertPath(cert.certPem()).build());
+            try (ActiveHealthChecker trustedChecker = OutboundTlsSupport.withHolder(
+                    trustedHolder, () -> new ActiveHealthChecker(hc, trustedTracker, () -> List.of(instance)))) {
+                trustedChecker.probeOnce();
+                assertTrue(trustedTracker.isHealthy(hostPort));
+            }
+
+            InstanceHealthTracker untrustedTracker = new InstanceHealthTracker(hc);
+            OutboundTlsSupport.Holder untrustedHolder = OutboundTlsSupport.createHolder(TlsSettings.disabled());
+            try (ActiveHealthChecker untrustedChecker = OutboundTlsSupport.withHolder(
+                    untrustedHolder, () -> new ActiveHealthChecker(hc, untrustedTracker, () -> List.of(instance)))) {
+                untrustedChecker.probeOnce();
+                assertFalse(untrustedTracker.isHealthy(hostPort));
+            }
+
+            InstanceHealthTracker skipTracker = new InstanceHealthTracker(hc);
+            OutboundTlsSupport.Holder skipHolder = OutboundTlsSupport.createHolder(
+                    TlsSettings.builder().outboundInsecureSkipVerify(true).build());
+            try (ActiveHealthChecker skipChecker = OutboundTlsSupport.withHolder(
+                    skipHolder, () -> new ActiveHealthChecker(hc, skipTracker, () -> List.of(instance)))) {
+                skipChecker.probeOnce();
+                assertTrue(skipTracker.isHealthy(hostPort));
+            }
+            assertEquals(2, hits.get());
+        } finally {
+            upstream.stop(0);
+        }
     }
 
     private GatewayHttpServer buildGateway(int port, String prefix, String targetUrl, TlsSettings tls) {
