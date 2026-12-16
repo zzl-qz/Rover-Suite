@@ -410,8 +410,38 @@ public class GatewayRequestContext implements RequestContext {
             String contentType,
             Map<String, String> headers,
             String body) {
+        if (completed.get()) {
+            return;
+        }
         HttpResponseStatus responseStatus = HttpResponseStatus.valueOf(status);
+        byte[] payload = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
+        FullHttpResponse response = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1,
+                responseStatus,
+                payload.length == 0 ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(payload));
+        try {
+            if (headers != null && !headers.isEmpty()) {
+                for (Map.Entry<String, String> entry : headers.entrySet()) {
+                    String name = entry.getKey();
+                    String value = entry.getValue();
+                    if (name != null && !name.isBlank() && value != null) {
+                        response.headers().set(name, value);
+                    }
+                }
+            }
+            if (contentType != null && !contentType.isBlank()) {
+                response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+            } else if (!response.headers().contains(HttpHeaderNames.CONTENT_TYPE)) {
+                response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_TEXT_UTF8);
+            }
+            response.headers().remove(HttpHeaderNames.TRANSFER_ENCODING);
+            response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, payload.length);
+        } catch (RuntimeException ex) {
+            response.release();
+            throw ex;
+        }
         if (!completed.compareAndSet(false, true)) {
+            response.release();
             return;
         }
         this.responseOrigin = ORIGIN_GATEWAY;
@@ -419,26 +449,6 @@ public class GatewayRequestContext implements RequestContext {
                 ? PHASE_INTERNAL
                 : PHASE_FILTER;
         this.statusCode = responseStatus.code();
-        byte[] payload = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
-        FullHttpResponse response = new DefaultFullHttpResponse(
-                HttpVersion.HTTP_1_1,
-                responseStatus,
-                payload.length == 0 ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(payload));
-        if (headers != null && !headers.isEmpty()) {
-            for (Map.Entry<String, String> entry : headers.entrySet()) {
-                String name = entry.getKey();
-                String value = entry.getValue();
-                if (name != null && !name.isBlank() && value != null) {
-                    response.headers().set(name, value);
-                }
-            }
-        }
-        if (contentType != null && !contentType.isBlank()) {
-            response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
-        } else if (!response.headers().contains(HttpHeaderNames.CONTENT_TYPE)) {
-            response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_TEXT_UTF8);
-        }
-        response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, payload.length);
         if (channelContext != null) {
             channelContext.writeAndFlush(response);
         } else {
