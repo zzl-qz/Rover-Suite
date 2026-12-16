@@ -117,7 +117,12 @@ public final class SnapshotTools {
         for (String reference : List.of("/api/logs", "/api/knowledge", "/api/agent/timeline")) {
             String text = snapshots.get(reference);
             if (text != null && !text.isBlank()) {
-                core.put(reference.equals("/api/logs") ? "历史日志" : reference.equals("/api/agent/timeline") ? "发布与变更时间线" : "运维知识参考", text);
+                String label = switch (reference) {
+                    case "/api/logs" -> "历史日志";
+                    case "/api/agent/timeline" -> "发布与变更时间线";
+                    default -> "运维知识参考";
+                };
+                core.put(label, text);
             }
         }
         return core;

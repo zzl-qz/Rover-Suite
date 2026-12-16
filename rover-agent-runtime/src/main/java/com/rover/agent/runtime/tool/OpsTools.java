@@ -71,7 +71,9 @@ public final class OpsTools {
     private TraceSnapshot traces;
     private List<RouteUpstreamSnapshot> routeUpstreams;
     private boolean upstreamMetricsRead;
-    private record QueryKey(AgentCapability capability, ResourceTarget target, String path, com.rover.agent.core.model.TimeRange range) { }
+    private record QueryKey(AgentCapability capability, ResourceTarget target, String path,
+                            com.rover.agent.core.model.TimeRange range) {
+    }
     private record ReadAttempt(int count, boolean retryable, String text) { }
     private record LogKey(String type, String target, Integer hours, com.rover.agent.core.model.TimeRange range) { }
     private final java.util.Map<Object, ReadAttempt> reads = new java.util.HashMap<>();
@@ -246,7 +248,10 @@ public final class OpsTools {
         evidence.addAll(result.evidence());
         limitations.addAll(result.limitations());
         String rendered = render(result);
-        reads.put(key, new ReadAttempt(previous == null ? 1 : previous.count() + 1, result.retryable(), fence(AgentCapability.LOG_QUERY, rendered)));
+        reads.put(key, new ReadAttempt(
+                previous == null ? 1 : previous.count() + 1,
+                result.retryable(),
+                fence(AgentCapability.LOG_QUERY, rendered)));
         task.step(AgentStepType.LOG_INVESTIGATION, STEP_LOG, StepStatus.COMPLETED,
                 result.evidence().isEmpty() ? rendered : brief(result));
         markSafePoint(result);
@@ -447,8 +452,10 @@ public final class OpsTools {
             return null;
         }
         String path = task.path() == null || task.path().isBlank() ? investigatedPath : task.path();
-        Findings findings = com.rover.agent.core.investigation.HypothesisAssessment.evaluate(new FindingsInput(path, route, routeRead, discovery,
-                instances, traces, routeUpstreams, task.timeRange()), evidence());
+        FindingsInput findingsInput = new FindingsInput(
+                path, route, routeRead, discovery, instances, traces, routeUpstreams, task.timeRange());
+        Findings findings = com.rover.agent.core.investigation.HypothesisAssessment.evaluate(
+                findingsInput, evidence());
         task.reportPlan(task.resumePlan().assessed(findings.hypotheses(), task.resumePlan().progress()));
         return findings;
     }

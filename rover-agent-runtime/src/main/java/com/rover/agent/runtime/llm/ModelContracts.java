@@ -16,7 +16,8 @@ public final class ModelContracts {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             for (String value : values) {
                 byte[] data = (value == null ? "" : value).getBytes(StandardCharsets.UTF_8);
-                digest.update(java.nio.ByteBuffer.allocate(4).putInt(data.length).array()); digest.update(data);
+                digest.update(java.nio.ByteBuffer.allocate(4).putInt(data.length).array());
+                digest.update(data);
             }
             return HexFormat.of().formatHex(digest.digest());
         } catch (java.security.NoSuchAlgorithmException ex) { throw new IllegalStateException(ex); }

@@ -123,15 +123,30 @@ public final class InvestigationTask {
     }
 
     void restore(TaskView saved, com.rover.agent.core.event.TaskSnapshot stream, AgentCheckpoint mark) {
-        createdAtMillis = saved.createdAtMillis(); incidentId = saved.incidentId(); path = saved.path(); target = saved.target();
-        taskType = saved.taskType(); plan = saved.plan(); steps.addAll(saved.steps()); evidence.addAll(saved.evidence());
-        executedCapabilities.addAll(saved.executedCapabilities()); recalls = saved.recalls();
+        createdAtMillis = saved.createdAtMillis();
+        incidentId = saved.incidentId();
+        path = saved.path();
+        target = saved.target();
+        taskType = saved.taskType();
+        plan = saved.plan();
+        steps.addAll(saved.steps());
+        evidence.addAll(saved.evidence());
+        executedCapabilities.addAll(saved.executedCapabilities());
+        recalls = saved.recalls();
         if (stream != null) {
             eventSeq = stream.coveredEventId();
-            if (stream.analysis() != null) { analysis.append(stream.analysis()); }
-            if (stream.thinking() != null) { thinking.append(stream.thinking()); }
+            if (stream.analysis() != null) {
+                analysis.append(stream.analysis());
+            }
+            if (stream.thinking() != null) {
+                thinking.append(stream.thinking());
+            }
         }
-        if (mark != null) { checkpointSeq = mark.sequenceNo(); lastRoundNo = mark.roundNo(); lastToolCallCount = mark.toolCallCount(); }
+        if (mark != null) {
+            checkpointSeq = mark.sequenceNo();
+            lastRoundNo = mark.roundNo();
+            lastToolCallCount = mark.toolCallCount();
+        }
     }
 
     public synchronized int resumeRounds() { return lastRoundNo; }

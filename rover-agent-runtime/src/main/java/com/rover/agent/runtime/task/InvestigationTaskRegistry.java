@@ -56,34 +56,52 @@ public final class InvestigationTaskRegistry implements TaskRetirement {
     private final com.fasterxml.jackson.databind.ObjectMapper json = new com.fasterxml.jackson.databind.ObjectMapper();
 
     public void persistence(com.rover.agent.runtime.repository.JdbcAgentStore store) { durable = store; }
-    public void handler(String kind, java.util.function.BiConsumer<InvestigationTask,String> handler) { handlers.put(kind, handler); }
+    public void handler(String kind, java.util.function.BiConsumer<InvestigationTask, String> handler) {
+        handlers.put(kind, handler);
+    }
 
     /** 启动完成后再恢复，确保认证服务、端口与模型均已装配。 */
     @org.springframework.context.event.EventListener(org.springframework.context.event.ContextRefreshedEvent.class)
     public void startRecovery() {
         if (durable != null && recoveryStarted.compareAndSet(false, true)) {
             deadlines.scheduleWithFixedDelay(() -> {
-                if (draining || workers.isShutdown()) { return; }
-                try { durable.pendingJobs().forEach(this::schedule); }
-                catch (RuntimeException failure) { log.error("持久任务调度失败，停止接收任务", failure); beginDrain(); }
+                if (draining || workers.isShutdown()) {
+                    return;
+                }
+                try {
+                    durable.pendingJobs().forEach(this::schedule);
+                } catch (RuntimeException failure) {
+                    log.error("持久任务调度失败，停止接收任务", failure);
+                    beginDrain();
+                }
             }, 0, 250, TimeUnit.MILLISECONDS);
         }
     }
 
     /** 先持久化可重建的输入，再报告已受理；读 Job 可重放，外部写操作不走此队列。 */
     public void enqueue(InvestigationTask task, String kind, Object payload, Runnable fallback) {
-        if (durable == null) { execute(fallback); return; }
+        if (durable == null) {
+            execute(fallback);
+            return;
+        }
         durable.enqueueJob(task.taskId(), kind, payload);
-        durable.pendingJobs().stream().filter(job -> job.taskId().equals(task.taskId())).findFirst().ifPresent(this::schedule);
+        durable.pendingJobs().stream()
+                .filter(job -> job.taskId().equals(task.taskId()))
+                .findFirst()
+                .ifPresent(this::schedule);
     }
 
     private void schedule(com.rover.agent.runtime.repository.JdbcAgentStore.Job pending) {
-        if (!handlers.containsKey(pending.kind()) || !scheduled.add(pending.taskId())) { return; }
+        if (!handlers.containsKey(pending.kind()) || !scheduled.add(pending.taskId())) {
+            return;
+        }
         try {
             executeWorker(() -> {
                 try {
                     var job = durable.claimJob(pending.taskId(), pending.attempt()).orElse(null);
-                    if (job == null) { return; }
+                    if (job == null) {
+                        return;
+                    }
                     TaskView claimed = records.find(job.taskId()).orElse(null);
                     if (claimed == null || !claimed.status().active()) {
                         durable.finishJob(job.taskId(), job.attempt());
@@ -92,10 +110,15 @@ public final class InvestigationTaskRegistry implements TaskRetirement {
                     InvestigationTask task = executing.get(job.taskId());
                     if (task == null) {
                         TaskView saved = records.find(job.taskId()).orElse(null);
-                        if (saved == null || !saved.status().active()) { durable.finishJob(job.taskId(), job.attempt()); return; }
-                        task = new InvestigationTask(saved.taskId(), saved.sessionId(), saved.question(), records::save, events,
-                                metrics, checkpoints, runLimits, deadlines);
-                        task.restore(saved, records.streamSnapshot(job.taskId()).orElse(null), checkpoints.latest(job.taskId()).orElse(null));
+                        if (saved == null || !saved.status().active()) {
+                            durable.finishJob(job.taskId(), job.attempt());
+                            return;
+                        }
+                        task = new InvestigationTask(saved.taskId(), saved.sessionId(), saved.question(),
+                                records::save, events, metrics, checkpoints, runLimits, deadlines);
+                        task.restore(saved,
+                                records.streamSnapshot(job.taskId()).orElse(null),
+                                checkpoints.latest(job.taskId()).orElse(null));
                         executing.put(job.taskId(), task);
                         TaskView current = records.find(job.taskId()).orElse(null);
                         if (current == null || !current.status().active()) {
@@ -105,31 +128,66 @@ public final class InvestigationTaskRegistry implements TaskRetirement {
                         }
                     }
                     final long attempt = job.attempt();
-                    if (job.budgetJson() != null) { task.restoreBudget(json.readValue(job.budgetJson(), AgentRunBudget.State.class)); }
+                    if (job.budgetJson() != null) {
+                        task.restoreBudget(json.readValue(job.budgetJson(), AgentRunBudget.State.class));
+                    }
                     task.budget().persistTo(state -> durable.saveBudget(job.taskId(), attempt, state));
                     task.budget().validateWith(() -> {
-                        if (!durable.currentAttempt(job.taskId(), attempt)) { throw new IllegalStateException("任务 attempt 已失效"); }
+                        if (!durable.currentAttempt(job.taskId(), attempt)) {
+                            throw new IllegalStateException("任务 attempt 已失效");
+                        }
                     });
-                    task.snapshotSink(view -> durable.withCurrentAttempt(job.taskId(), attempt, () -> records.save(view)));
-                    task.eventSink((view, event) -> durable.withCurrentAttempt(job.taskId(), attempt, () -> records.saveEvent(view, event)));
+                    task.snapshotSink(view ->
+                            durable.withCurrentAttempt(job.taskId(), attempt, () -> records.save(view)));
+                    task.eventSink((view, event) ->
+                            durable.withCurrentAttempt(job.taskId(), attempt, () -> records.saveEvent(view, event)));
                     task.transactionalEvents(true);
-                    task.checkpointSink((view, checkpoint) -> durable.withCurrentAttempt(job.taskId(), attempt, () -> checkpoints.save(view, checkpoint)));
+                    task.checkpointSink((view, checkpoint) ->
+                            durable.withCurrentAttempt(job.taskId(), attempt,
+                                    () -> checkpoints.save(view, checkpoint)));
                     events.open(job.taskId());
-                    try (var actor = com.rover.agent.core.util.AuditActor.enter(durable.sessions().find(task.sessionId()).map(com.rover.agent.core.model.Session::userId).orElse(null))) {
+                    String sessionActor = durable.sessions().find(task.sessionId())
+                            .map(com.rover.agent.core.model.Session::userId)
+                            .orElse(null);
+                    try (var actor = com.rover.agent.core.util.AuditActor.enter(sessionActor)) {
                         handlers.get(job.kind()).accept(task, job.payloadJson());
                     }
-                    if (!task.view().status().active()) { durable.finishJob(job.taskId(), attempt); }
+                    if (!task.view().status().active()) {
+                        durable.finishJob(job.taskId(), attempt);
+                    }
                 } catch (Exception failure) {
                     log.error("持久任务执行失败: {}", pending.taskId(), failure);
                     InvestigationTask task = executing.get(pending.taskId());
-                    if (task != null && !draining) { task.fail("任务恢复或执行失败，请检查持久存储及输入"); }
-                } finally { scheduled.remove(pending.taskId()); }
+                    if (task != null && !draining) {
+                        task.fail("任务恢复或执行失败，请检查持久存储及输入");
+                    }
+                } finally {
+                    scheduled.remove(pending.taskId());
+                }
             });
-        } catch (RejectedExecutionException busy) { scheduled.remove(pending.taskId()); }
+        } catch (RejectedExecutionException busy) {
+            scheduled.remove(pending.taskId());
+        }
     }
-    public boolean draining() { return draining; }
-    public void beginDrain() { synchronized (registrationLock) { draining = true; } }
-    public void resumeAccepting() { synchronized (registrationLock) { if (workers.isShutdown()) { throw new IllegalStateException("执行器已关闭"); } draining = false; } }
+
+    public boolean draining() {
+        return draining;
+    }
+
+    public void beginDrain() {
+        synchronized (registrationLock) {
+            draining = true;
+        }
+    }
+
+    public void resumeAccepting() {
+        synchronized (registrationLock) {
+            if (workers.isShutdown()) {
+                throw new IllegalStateException("执行器已关闭");
+            }
+            draining = false;
+        }
+    }
 
     /** 内存实现与默认执行参数；接入持久化后由组合根注入具体实现。 */
     public InvestigationTaskRegistry() {
@@ -335,7 +393,10 @@ public final class InvestigationTaskRegistry implements TaskRetirement {
                 });
                 workers.shutdownNow();
             }
-        } catch (InterruptedException ex) { Thread.currentThread().interrupt(); workers.shutdownNow(); }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            workers.shutdownNow();
+        }
         deadlines.shutdownNow();
     }
 
