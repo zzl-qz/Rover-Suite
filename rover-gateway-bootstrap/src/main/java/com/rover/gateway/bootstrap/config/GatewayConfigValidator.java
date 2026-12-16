@@ -8,10 +8,13 @@ import com.rover.gateway.bootstrap.config.GatewayConfig.GatewayProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NameserverProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NacosProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.CircuitBreakerProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.HealthCheckProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.OtlpProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RateLimitProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteConditionProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteTargetProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.TlsProperties;
 import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
@@ -79,6 +82,9 @@ final class GatewayConfigValidator {
         validateRateLimit(gateway.getRateLimit());
         validateCircuitBreaker(gateway.getCircuitBreaker());
         validateObservability(config);
+        validateTls(config, gateway.getTls());
+        validateHealthCheck(gateway.getHealthCheck());
+        validateOtlp(gateway.getOtlp());
         validateStorage(config);
         Set<String> validPluginConfigIds = validatePluginConfigs(gateway.getPluginConfigs());
 
@@ -210,6 +216,67 @@ final class GatewayConfigValidator {
         double sampleRate = config.getTraceSampleRateOrDefault();
         if (sampleRate < 0 || sampleRate > 1) {
             throw new IllegalArgumentException("trace.sampleRate 必须在 0~1 之间");
+        }
+    }
+
+    private static void validateTls(GatewayConfig config, TlsProperties tls) {
+        if (tls == null || !tls.isEnabled()) {
+            return;
+        }
+        GatewayConfigMapper.toTlsSettings(config).validateForInbound();
+    }
+
+    private static void validateHealthCheck(HealthCheckProperties hc) {
+        if (hc == null) {
+            return;
+        }
+        GatewayConfigMapper.parseHealthCheckType(hc.getType());
+        Checks.isTrue(hc.getIntervalMillis() >= 0L,
+                () -> new IllegalArgumentException("healthCheck.intervalMillis 不能为负数：" + hc.getIntervalMillis()));
+        Checks.isTrue(hc.getTimeoutMillis() >= 0,
+                () -> new IllegalArgumentException("healthCheck.timeoutMillis 不能为负数：" + hc.getTimeoutMillis()));
+        Checks.isTrue(hc.getUnhealthyThreshold() >= 0,
+                () -> new IllegalArgumentException(
+                        "healthCheck.unhealthyThreshold 不能为负数：" + hc.getUnhealthyThreshold()));
+        Checks.isTrue(hc.getHealthyThreshold() >= 0,
+                () -> new IllegalArgumentException(
+                        "healthCheck.healthyThreshold 不能为负数：" + hc.getHealthyThreshold()));
+        if (hc.getExpectedStatuses() != null) {
+            for (Integer status : hc.getExpectedStatuses()) {
+                Checks.isTrue(status != null && status >= 100 && status <= 599,
+                        () -> new IllegalArgumentException("healthCheck.expectedStatuses 必须位于 100~599：" + status));
+            }
+        }
+    }
+
+    private static void validateOtlp(OtlpProperties otlp) {
+        if (otlp == null) {
+            return;
+        }
+        Checks.isTrue(otlp.getBatchSize() >= 0,
+                () -> new IllegalArgumentException("otlp.batchSize 不能为负数：" + otlp.getBatchSize()));
+        Checks.isTrue(otlp.getFlushIntervalMillis() >= 0L,
+                () -> new IllegalArgumentException(
+                        "otlp.flushIntervalMillis 不能为负数：" + otlp.getFlushIntervalMillis()));
+        Checks.isTrue(otlp.getQueueCapacity() >= 0,
+                () -> new IllegalArgumentException("otlp.queueCapacity 不能为负数：" + otlp.getQueueCapacity()));
+        Checks.isTrue(otlp.getTimeoutMillis() >= 0L,
+                () -> new IllegalArgumentException("otlp.timeoutMillis 不能为负数：" + otlp.getTimeoutMillis()));
+        if (!otlp.isEnabled()) {
+            return;
+        }
+        String endpoint = otlp.getEndpoint();
+        if (endpoint == null || endpoint.isBlank()) {
+            return;
+        }
+        try {
+            URI uri = new URI(endpoint.strip());
+            String scheme = uri.getScheme();
+            boolean validScheme = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+            Checks.isTrue(validScheme && uri.getHost() != null && !uri.getHost().isBlank(),
+                    () -> new IllegalArgumentException("otlp.endpoint 必须为合法 http/https URL：" + endpoint));
+        } catch (URISyntaxException ex) {
+            throw new IllegalArgumentException("otlp.endpoint 格式非法：" + endpoint, ex);
         }
     }
 

@@ -84,6 +84,9 @@ public class GatewayApplication {
                 .traceSlowThresholdMillis(config.getTraceSlowThresholdMillisOrDefault())
                 .traceSampleRate(config.getTraceSampleRateOrDefault())
                 .dispatchOnEventLoop(options.dispatchOnEventLoop())
+                .tls(config.toTlsSettings())
+                .healthCheck(config.toHealthCheckSettings())
+                .otlp(config.toOtlpSettings())
                 .pluginConfigs(GatewayConfigMapper.toPluginConfigs(config))
                 .options(options)
                 .build();

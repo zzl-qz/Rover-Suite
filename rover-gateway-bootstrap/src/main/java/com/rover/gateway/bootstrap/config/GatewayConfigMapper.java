@@ -6,28 +6,37 @@ import com.rover.gateway.bootstrap.config.GatewayConfig.FilterProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NameserverProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NacosProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.CircuitBreakerProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.HealthCheckProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.OtlpProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RateLimitProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteConditionProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteTargetProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.SniCertProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.TlsProperties;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
+import com.rover.gateway.core.health.HealthCheckSettings;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
 import com.rover.gateway.core.route.RouteCondition;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.server.CorsSettings;
+import com.rover.gateway.core.tls.TlsSettings;
+import com.rover.gateway.core.trace.OtlpSettings;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Gateway YAML → core 运行时对象（CORS / Filter / Route / Discovery / PluginConfigs）。
@@ -211,6 +220,94 @@ public final class GatewayConfigMapper {
             settings.setProviderProperties(provider);
         }
         return settings;
+    }
+
+    static TlsSettings toTlsSettings(GatewayConfig config) {
+        TlsSettings outboundBase = TlsSettings.outboundFromSystemProperties();
+        TlsProperties tls = config == null ? null : config.gatewayProperties().getTls();
+        if (tls == null) {
+            return outboundBase;
+        }
+        TlsSettings.Builder builder = TlsSettings.builder()
+                .enabled(tls.isEnabled())
+                .certPath(tls.getCertPath())
+                .keyPath(tls.getKeyPath())
+                .keyPassword(tls.getKeyPassword())
+                .http2Enabled(tls.isHttp2Enabled())
+                .protocols(tls.getProtocols())
+                .outboundInsecureSkipVerify(
+                        tls.isOutboundInsecureSkipVerify() || outboundBase.outboundInsecureSkipVerify())
+                .outboundTrustCertPath(trimToNull(tls.getOutboundTrustCertPath()) != null
+                        ? tls.getOutboundTrustCertPath()
+                        : outboundBase.outboundTrustCertPath());
+        if (tls.getSniCerts() != null && !tls.getSniCerts().isEmpty()) {
+            Map<String, TlsSettings.CertPair> mapped = new LinkedHashMap<>(tls.getSniCerts().size());
+            for (Map.Entry<String, SniCertProperties> entry : tls.getSniCerts().entrySet()) {
+                SniCertProperties pair = entry.getValue();
+                mapped.put(entry.getKey(), pair == null ? null
+                        : new TlsSettings.CertPair(pair.getCertPath(), pair.getKeyPath(), pair.getKeyPassword()));
+            }
+            builder.sniCerts(mapped);
+        }
+        return builder.build();
+    }
+
+    static HealthCheckSettings toHealthCheckSettings(GatewayConfig config) {
+        HealthCheckProperties hc = config == null ? null : config.gatewayProperties().getHealthCheck();
+        if (hc == null) {
+            return HealthCheckSettings.defaults();
+        }
+        HealthCheckSettings.Type type = parseHealthCheckType(hc.getType());
+        Set<Integer> expected = null;
+        if (hc.getExpectedStatuses() != null && !hc.getExpectedStatuses().isEmpty()) {
+            expected = new LinkedHashSet<>();
+            for (Integer status : hc.getExpectedStatuses()) {
+                if (status != null) {
+                    expected.add(status);
+                }
+            }
+        }
+        return HealthCheckSettings.builder()
+                .enabled(hc.isEnabled())
+                .type(type)
+                .httpPath(hc.getHttpPath())
+                .intervalMillis(hc.getIntervalMillis())
+                .timeoutMillis(hc.getTimeoutMillis())
+                .unhealthyThreshold(hc.getUnhealthyThreshold())
+                .healthyThreshold(hc.getHealthyThreshold())
+                .expectedStatuses(expected)
+                .build();
+    }
+
+    static OtlpSettings toOtlpSettings(GatewayConfig config) {
+        OtlpProperties otlp = config == null ? null : config.gatewayProperties().getOtlp();
+        if (otlp == null) {
+            return OtlpSettings.defaults();
+        }
+        return OtlpSettings.builder()
+                .enabled(otlp.isEnabled())
+                .endpoint(otlp.getEndpoint())
+                .serviceName(otlp.getServiceName())
+                .headers(otlp.getHeaders())
+                .batchSize(otlp.getBatchSize())
+                .flushIntervalMillis(otlp.getFlushIntervalMillis())
+                .queueCapacity(otlp.getQueueCapacity())
+                .timeoutMillis(otlp.getTimeoutMillis())
+                .build();
+    }
+
+    static HealthCheckSettings.Type parseHealthCheckType(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return HealthCheckSettings.DEFAULT_TYPE;
+        }
+        String normalized = raw.trim().toUpperCase(Locale.ROOT);
+        if ("TCP".equals(normalized)) {
+            return HealthCheckSettings.Type.TCP;
+        }
+        if ("HTTP".equals(normalized)) {
+            return HealthCheckSettings.Type.HTTP;
+        }
+        throw new IllegalArgumentException("healthCheck.type 仅支持 tcp/http：" + raw);
     }
 
     static boolean hasStaticUpstream(RouteProperties route) {

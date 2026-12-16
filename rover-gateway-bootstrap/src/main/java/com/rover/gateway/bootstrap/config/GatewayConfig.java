@@ -13,9 +13,12 @@ import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
+import com.rover.gateway.core.health.HealthCheckSettings;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.server.CorsSettings;
+import com.rover.gateway.core.tls.TlsSettings;
+import com.rover.gateway.core.trace.OtlpSettings;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -265,6 +268,21 @@ public class GatewayConfig {
         return GatewayConfigMapper.toDiscoverySettings(this);
     }
 
+    /** 把 yml 的 tls 配置转为 core 的不可变 TlsSettings。 */
+    public TlsSettings toTlsSettings() {
+        return GatewayConfigMapper.toTlsSettings(this);
+    }
+
+    /** 把 yml 的 healthCheck 配置转为 core 的不可变 HealthCheckSettings。 */
+    public HealthCheckSettings toHealthCheckSettings() {
+        return GatewayConfigMapper.toHealthCheckSettings(this);
+    }
+
+    /** 把 yml 的 otlp 配置转为 core 的不可变 OtlpSettings。 */
+    public OtlpSettings toOtlpSettings() {
+        return GatewayConfigMapper.toOtlpSettings(this);
+    }
+
     GatewayProperties gatewayProperties() {
         if (rover == null) {
             rover = new RoverProperties();
@@ -281,6 +299,9 @@ public class GatewayConfig {
         fill(discovery::getNacos, discovery::setNacos, NacosProperties::new);
         fill(gateway::getMetrics, gateway::setMetrics, MetricsProperties::new);
         fill(gateway::getTrace, gateway::setTrace, TraceProperties::new);
+        fill(gateway::getTls, gateway::setTls, TlsProperties::new);
+        fill(gateway::getHealthCheck, gateway::setHealthCheck, HealthCheckProperties::new);
+        fill(gateway::getOtlp, gateway::setOtlp, OtlpProperties::new);
         fill(gateway::getStorage, gateway::setStorage, StorageProperties::new);
         fill(gateway::getPluginConfigs, gateway::setPluginConfigs, LinkedHashMap::new);
         return gateway;
@@ -332,6 +353,9 @@ public class GatewayConfig {
         private DiscoveryProperties discovery = new DiscoveryProperties();
         private MetricsProperties metrics = new MetricsProperties();
         private TraceProperties trace = new TraceProperties();
+        private TlsProperties tls = new TlsProperties();
+        private HealthCheckProperties healthCheck = new HealthCheckProperties();
+        private OtlpProperties otlp = new OtlpProperties();
         private StorageProperties storage = new StorageProperties();
         /** 可复用命名插件组合（模板）：key 为组合 ID，value 为 插件名 -> 插件参数表。 */
         private Map<String, Map<String, Map<String, Object>>> pluginConfigs = new LinkedHashMap<>();
@@ -363,6 +387,51 @@ public class GatewayConfig {
         private boolean enabled = true;
         private long slowThresholdMillis = GatewayDefaults.TRACE_SLOW_THRESHOLD_MILLIS;
         private double sampleRate = GatewayDefaults.TRACE_SAMPLE_RATE;
+    }
+
+    @Data
+    public static class TlsProperties {
+        private boolean enabled = false;
+        private String certPath;
+        private String keyPath;
+        private String keyPassword;
+        private boolean http2Enabled = true;
+        private Map<String, SniCertProperties> sniCerts = new LinkedHashMap<>();
+        private List<String> protocols = new ArrayList<>();
+        private boolean outboundInsecureSkipVerify = false;
+        private String outboundTrustCertPath;
+    }
+
+    @Data
+    public static class SniCertProperties {
+        private String certPath;
+        private String keyPath;
+        private String keyPassword;
+    }
+
+    @Data
+    public static class HealthCheckProperties {
+        private boolean enabled = HealthCheckSettings.DEFAULT_ENABLED;
+        /** tcp | http */
+        private String type = HealthCheckSettings.DEFAULT_TYPE.name().toLowerCase();
+        private String httpPath = HealthCheckSettings.DEFAULT_HTTP_PATH;
+        private long intervalMillis = HealthCheckSettings.DEFAULT_INTERVAL_MILLIS;
+        private int timeoutMillis = HealthCheckSettings.DEFAULT_TIMEOUT_MILLIS;
+        private int unhealthyThreshold = HealthCheckSettings.DEFAULT_UNHEALTHY_THRESHOLD;
+        private int healthyThreshold = HealthCheckSettings.DEFAULT_HEALTHY_THRESHOLD;
+        private List<Integer> expectedStatuses = new ArrayList<>();
+    }
+
+    @Data
+    public static class OtlpProperties {
+        private boolean enabled = OtlpSettings.DEFAULT_ENABLED;
+        private String endpoint = OtlpSettings.DEFAULT_ENDPOINT;
+        private String serviceName = OtlpSettings.DEFAULT_SERVICE_NAME;
+        private Map<String, String> headers = new LinkedHashMap<>();
+        private int batchSize = OtlpSettings.DEFAULT_BATCH_SIZE;
+        private long flushIntervalMillis = OtlpSettings.DEFAULT_FLUSH_INTERVAL_MILLIS;
+        private int queueCapacity = OtlpSettings.DEFAULT_QUEUE_CAPACITY;
+        private long timeoutMillis = OtlpSettings.DEFAULT_TIMEOUT_MILLIS;
     }
 
     @Data

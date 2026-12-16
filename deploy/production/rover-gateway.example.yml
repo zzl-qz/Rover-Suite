@@ -19,7 +19,7 @@ rover:
       # 请求没收齐、客户端半截不送就关。不写或 0=30
       # requestIdleTimeoutSeconds: 30
     proxy:
-      # 默认 netty 只转发 http 上游。上游必须 https 时改为 jdk（回滚路径，吞吐较低），改完需重启
+      # 默认 netty 原生支持 http/https/ws/wss 出站。jdk 为历史回滚路径（吞吐较低），改完需重启
       # outbound: netty
       # 超时/连接池不写或写 0 用默认。连接池是每条 EventLoop × 每个后端，不是整机一个数字
       connectTimeoutMillis: 3000
@@ -27,6 +27,43 @@ rover:
       # maxConnectionsPerEventLoop: 64
       # maxPendingAcquires: 256
       # idleTimeoutSeconds: 60
+    # 原生 TLS/SNI 证书与 HTTP/2 ALPN（默认关闭；开启后自动协商 h2 / http/1.1，支持热重载证书）
+    tls:
+      enabled: false
+      # certPath: /etc/rover/certs/default.crt
+      # keyPath: /etc/rover/certs/default.key
+      # keyPassword: ""
+      # http2Enabled: true
+      # protocols:
+      #   - TLSv1.3
+      #   - TLSv1.2
+      # sniCerts:
+      #   api.example.com:
+      #     certPath: /etc/rover/certs/api.crt
+      #     keyPath: /etc/rover/certs/api.key
+      # outboundInsecureSkipVerify: false
+      # outboundTrustCertPath: /etc/rover/certs/upstream-ca.crt
+    # 主动上游健康检查（默认关闭；未启用时零后台线程，同时支持 K8s /healthz 与 /readyz 探针）
+    healthCheck:
+      enabled: false
+      # type: tcp # tcp | http
+      # httpPath: /health
+      # intervalMillis: 5000
+      # timeoutMillis: 1500
+      # unhealthyThreshold: 3
+      # healthyThreshold: 2
+      # expectedStatuses: [200, 204]
+    # 轻量异步 OTLP/HTTP JSON 链路导出（配合 W3C traceparent 透传；默认关闭，零外部 OpenTelemetry SDK 依赖）
+    otlp:
+      enabled: false
+      # endpoint: http://127.0.0.1:4318/v1/traces
+      # serviceName: rover-gateway
+      # headers:
+      #   Authorization: "Bearer REPLACE_WITH_OTLP_TOKEN"
+      # batchSize: 128
+      # flushIntervalMillis: 2000
+      # queueCapacity: 4096
+      # timeoutMillis: 3000
     filters:
       enabled: true
       pluginDir: plugins
