@@ -225,16 +225,17 @@ public class HttpProxyClient {
             InboundBodyPipe body,
             boolean writeClientError,
             ProxyOptions options) {
+        ProxyOptions effectiveOptions = options == null ? ProxyOptions.NONE : options;
         if (WebSocketProxyClient.isWebSocketRequest(request)) {
             if (webSocketClient == null) {
                 return CompletableFuture.completedFuture(ProxyResult.gateway(502, 0, false, false));
             }
-            return webSocketClient.forwardAsync(ctx, request, targetUrl, body, writeClientError, options);
+            return webSocketClient.forwardAsync(ctx, request, targetUrl, body, writeClientError, effectiveOptions);
         }
         if (nettyClient != null) {
-            return nettyClient.forwardAsync(ctx, request, targetUrl, body, writeClientError, options);
+            return nettyClient.forwardAsync(ctx, request, targetUrl, body, writeClientError, effectiveOptions);
         }
-        return forwardViaJdk(ctx, request, targetUrl, body, writeClientError);
+        return forwardViaJdk(ctx, request, targetUrl, body, writeClientError, effectiveOptions);
     }
 
     /** 仅补发首次转发明确延迟的错误响应。 */
@@ -357,18 +358,23 @@ public class HttpProxyClient {
             HttpRequest request,
             String targetUrl,
             InboundBodyPipe body,
-            boolean writeClientError) {
+            boolean writeClientError,
+            ProxyOptions options) {
         long startNanos = System.nanoTime();
         inFlight.incrementAndGet();
         return body.collectBytes().thenCompose(bytes -> {
+            String effectiveTargetUrl = targetUrl;
             try {
-                java.net.http.HttpRequest proxyRequest = buildJdkRequest(ctx, request, targetUrl, bytes);
+                effectiveTargetUrl = ProxyHeaderSupport.resolveTargetUrl(targetUrl, options.rewrittenRequestUri());
+                java.net.http.HttpRequest proxyRequest = buildJdkRequest(ctx, request, effectiveTargetUrl, bytes);
+                String finalTargetUrl = effectiveTargetUrl;
                 return httpClient
                         .sendAsync(proxyRequest,
-                                info -> new JdkStreamingResponseSubscriber(ctx, info, DEFAULT_MAX_RESPONSE_BYTES))
+                                info -> new JdkStreamingResponseSubscriber(
+                                        ctx, info, DEFAULT_MAX_RESPONSE_BYTES, options.responseHeaderOps()))
                         .handle((proxyResponse, err) -> {
                             if (err != null) {
-                                return handleJdkError(ctx, err, targetUrl, startNanos, writeClientError);
+                                return handleJdkError(ctx, err, finalTargetUrl, startNanos, writeClientError);
                             }
                             return ProxyResult.upstream(
                                     proxyResponse.statusCode(),
@@ -376,7 +382,7 @@ public class HttpProxyClient {
                         });
             } catch (Exception err) {
                 return CompletableFuture.completedFuture(
-                        handleJdkError(ctx, err, targetUrl, startNanos, writeClientError));
+                        handleJdkError(ctx, err, effectiveTargetUrl, startNanos, writeClientError));
             }
         }).exceptionally(err -> {
             if (body.isAborted()) {

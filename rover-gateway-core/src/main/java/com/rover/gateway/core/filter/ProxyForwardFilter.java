@@ -5,6 +5,7 @@ import com.rover.common.spi.filter.Filter;
 import com.rover.common.spi.filter.FilterChain;
 import com.rover.common.spi.filter.RequestContext;
 import com.rover.common.spi.loadbalance.LoadBalancer;
+import com.rover.common.spi.plugin.ResponseHeaderOp;
 import com.rover.gateway.core.filter.circuit.InstanceCircuitBreaker;
 import com.rover.gateway.core.filter.retry.RetrySettings;
 import com.rover.gateway.core.metrics.MetricsRegistry;
@@ -16,6 +17,7 @@ import com.rover.gateway.core.route.RouteInstanceIsolationStore;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.trace.TracePhase;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -140,11 +142,14 @@ public class ProxyForwardFilter implements Filter {
             String requestPath,
             ChosenUpstream chosen,
             boolean writeClientError) {
-        String targetUrl = joinUrl(
-                chosen.baseUrl(),
-                gatewayContext.getRequest().uri(),
-                requestPath,
-                route.getStripPrefix());
+        String rewrittenUri = gatewayContext.rewrittenRequestUri();
+        String targetUrl = rewrittenUri != null
+                ? joinRewrittenUrl(chosen.baseUrl(), rewrittenUri)
+                : joinUrl(
+                        chosen.baseUrl(),
+                        gatewayContext.getRequest().uri(),
+                        requestPath,
+                        route.getStripPrefix());
         gatewayContext.setTargetUrl(targetUrl);
         log.debug("Gateway route matched: routeId={}, businessPrefix={}, version={}, targetUrl={}, lb={}",
                 route.getId(),
@@ -173,7 +178,14 @@ public class ProxyForwardFilter implements Filter {
                         targetUrl,
                         gatewayContext.getBodyPipe(),
                         writeClientError,
-                        buildProxyOptions(route, chosen.target(), instance, established, gatewayContext::notifyStreamStarted))
+                        buildProxyOptions(
+                                route,
+                                chosen.target(),
+                                instance,
+                                established,
+                                gatewayContext::notifyStreamStarted,
+                                gatewayContext.responseHeaderOps(),
+                                rewrittenUri))
                 .whenComplete((result, err) -> {
                     if (loadBalancer != null && instance != null) {
                         loadBalancer.onComplete(instance);
@@ -198,7 +210,9 @@ public class ProxyForwardFilter implements Filter {
             RouteTarget target,
             ServiceInstance instance,
             Runnable onEstablished,
-            Runnable onStreamStarted) {
+            Runnable onStreamStarted,
+            List<ResponseHeaderOp> responseHeaderOps,
+            String rewrittenRequestUri) {
         RouteInstanceIsolationStore.Key isolationKey = null;
         if (instance != null && route.getResourceUid() != null && !route.getResourceUid().isBlank()
                 && route.getId() != null && !route.getId().isBlank() && route.getGeneration() > 0) {
@@ -218,7 +232,9 @@ public class ProxyForwardFilter implements Filter {
                         target == null ? null : target.group(),
                         isolationKey),
                 onEstablished,
-                onStreamStarted);
+                onStreamStarted,
+                responseHeaderOps,
+                rewrittenRequestUri);
     }
 
     /** 仅对连接失败且请求体可重放的场景换台重试；超时、5xx 或已发出字节的不重试。 */
@@ -235,6 +251,12 @@ public class ProxyForwardFilter implements Filter {
             return false;
         }
         return !result.connectFail() && !result.timeout() && result.statusCode() < 500;
+    }
+
+    static String joinRewrittenUrl(String baseUrl, String rewrittenUri) {
+        String trimmedBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        String normalizedUri = rewrittenUri.startsWith("/") ? rewrittenUri : "/" + rewrittenUri;
+        return trimmedBase + normalizedUri;
     }
 
     static String joinUrl(String baseUrl, String requestUri, String requestPath, String stripPrefix) {

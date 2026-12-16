@@ -1,5 +1,6 @@
 package com.rover.gateway.core.proxy;
 
+import com.rover.common.spi.plugin.ResponseHeaderOp;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
@@ -24,15 +25,27 @@ final class JdkStreamingResponseSubscriber implements BodySubscriber<Void> {
     private final ChannelHandlerContext ctx;
     private final ResponseInfo info;
     private final int maxBytes;
+    private final List<ResponseHeaderOp> responseHeaderOps;
     private final CompletableFuture<Void> body = new CompletableFuture<>();
     private final AtomicBoolean failed = new AtomicBoolean();
     private Flow.Subscription subscription;
     private int received;
 
     JdkStreamingResponseSubscriber(ChannelHandlerContext ctx, ResponseInfo info, int maxBytes) {
+        this(ctx, info, maxBytes, List.of());
+    }
+
+    JdkStreamingResponseSubscriber(
+            ChannelHandlerContext ctx,
+            ResponseInfo info,
+            int maxBytes,
+            List<ResponseHeaderOp> responseHeaderOps) {
         this.ctx = ctx;
         this.info = info;
         this.maxBytes = maxBytes;
+        this.responseHeaderOps = responseHeaderOps == null || responseHeaderOps.isEmpty()
+                ? List.of()
+                : responseHeaderOps;
     }
 
     @Override
@@ -50,7 +63,7 @@ final class JdkStreamingResponseSubscriber implements BodySubscriber<Void> {
                 return;
             }
             try {
-                ProxyHeaderSupport.writeJdkResponseHeaders(ctx, info);
+                ProxyHeaderSupport.writeJdkResponseHeaders(ctx, info, responseHeaderOps);
                 subscription.request(1);
             } catch (Throwable ex) {
                 subscription.cancel();

@@ -141,9 +141,12 @@ final class NettyUpstreamClient {
             boolean writeClientError,
             ProxyOptions options) {
         long startNanos = System.nanoTime();
+        ProxyOptions effectiveOptions = options == null ? ProxyOptions.NONE : options;
+        String effectiveTargetUrl;
         URI uri;
         try {
-            uri = parseHttpTarget(targetUrl);
+            effectiveTargetUrl = ProxyHeaderSupport.resolveTargetUrl(targetUrl, effectiveOptions.rewrittenRequestUri());
+            uri = parseHttpTarget(effectiveTargetUrl);
         } catch (Exception err) {
             if (writeClientError) {
                 body.abort();
@@ -185,8 +188,8 @@ final class NettyUpstreamClient {
             return result;
         }
 
-        acquireAndSend(pool, loop, clientCtx, request, targetUrl, uri, port, body,
-                writeClientError, options, preAdmitted, startNanos, result, exchangeRef);
+        acquireAndSend(pool, loop, clientCtx, request, effectiveTargetUrl, uri, port, body,
+                writeClientError, effectiveOptions, preAdmitted, startNanos, result, exchangeRef);
         return result;
     }
 

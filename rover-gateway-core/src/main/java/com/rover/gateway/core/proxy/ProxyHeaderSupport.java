@@ -2,6 +2,7 @@ package com.rover.gateway.core.proxy;
 
 import com.rover.common.constants.HttpConstants;
 import com.rover.common.json.JsonCodec;
+import com.rover.common.spi.plugin.ResponseHeaderOp;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoop;
@@ -118,12 +119,22 @@ final class ProxyHeaderSupport {
 
     /** 透传 Netty 上游响应头，并标记客户端响应已经开始。 */
     static void writeNettyResponseHeaders(ChannelHandlerContext ctx, HttpResponse upstream, boolean eventStream) {
+        writeNettyResponseHeaders(ctx, upstream, eventStream, List.of());
+    }
+
+    /** 透传 Netty 上游响应头，在刷回客户端前按序应用插件登记的响应头改写操作。 */
+    static void writeNettyResponseHeaders(
+            ChannelHandlerContext ctx,
+            HttpResponse upstream,
+            boolean eventStream,
+            List<ResponseHeaderOp> responseHeaderOps) {
         DefaultHttpResponse response = new DefaultHttpResponse(HttpVersion.HTTP_1_1, upstream.status());
         for (Map.Entry<String, String> header : upstream.headers()) {
             if (!HopByHopHeaders.isHopByHop(header.getKey())) {
                 response.headers().add(header.getKey(), header.getValue());
             }
         }
+        applyResponseHeaderOps(response.headers(), responseHeaderOps);
         if (eventStream) {
             // 网关可以提前排空 SSE，用最后一个 chunk 结束，不能承诺上游原本的完整长度。
             HttpUtil.setTransferEncodingChunked(response, true);
@@ -140,6 +151,14 @@ final class ProxyHeaderSupport {
 
     /** 写出 JDK 上游响应状态行与头；Content-Length 单独透传，其余 hop-by-hop 丢掉。 */
     static void writeJdkResponseHeaders(ChannelHandlerContext ctx, ResponseInfo info) {
+        writeJdkResponseHeaders(ctx, info, List.of());
+    }
+
+    /** 写出 JDK 上游响应状态行与头，并在刷回客户端前应用插件登记的响应头改写操作。 */
+    static void writeJdkResponseHeaders(
+            ChannelHandlerContext ctx,
+            ResponseInfo info,
+            List<ResponseHeaderOp> responseHeaderOps) {
         HttpResponse response = new DefaultHttpResponse(
                 HttpVersion.HTTP_1_1,
                 HttpResponseStatus.valueOf(info.statusCode()));
@@ -148,6 +167,7 @@ final class ProxyHeaderSupport {
                 response.headers().set(name, values);
             }
         });
+        applyResponseHeaderOps(response.headers(), responseHeaderOps);
         // 上游有明确长度就带上，编码器走定长；没有则后续 HttpContent 由编码器做 chunked。
         List<String> contentLength = info.headers().allValues("content-length");
         if (!contentLength.isEmpty()) {
@@ -155,6 +175,42 @@ final class ProxyHeaderSupport {
         }
         markResponseStarted(ctx, info.statusCode());
         ctx.writeAndFlush(response);
+    }
+
+    /**
+     * 按序应用插件登记的响应头改写操作；空列表零开销直接返回。
+     * 严格跳过 hop-by-hop / 帧定界头（如 Transfer-Encoding、Content-Length），防止破坏 HTTP 帧结构。
+     */
+    static void applyResponseHeaderOps(HttpHeaders headers, List<ResponseHeaderOp> ops) {
+        if (ops == null || ops.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < ops.size(); i++) {
+            ResponseHeaderOp op = ops.get(i);
+            if (op == null || HopByHopHeaders.isHopByHop(op.name())) {
+                continue;
+            }
+            switch (op.action()) {
+                case SET -> headers.set(op.name(), op.value());
+                case ADD -> headers.add(op.name(), op.value());
+                case REMOVE -> headers.remove(op.name());
+            }
+        }
+    }
+
+    /** 若插件改写了请求 URI，保留原目标 URL 的 scheme/authority，替换为改写后的路径与 query；否则原样零分配返回。 */
+    static String resolveTargetUrl(String targetUrl, String rewrittenRequestUri) {
+        if (rewrittenRequestUri == null || rewrittenRequestUri.isBlank() || targetUrl == null || targetUrl.isBlank()) {
+            return targetUrl;
+        }
+        URI base = URI.create(targetUrl);
+        if (base.getScheme() == null || base.getRawAuthority() == null) {
+            return targetUrl;
+        }
+        String normalizedUri = rewrittenRequestUri.startsWith("/")
+                ? rewrittenRequestUri
+                : "/" + rewrittenRequestUri;
+        return base.getScheme() + "://" + base.getRawAuthority() + normalizedUri;
     }
 
     /** 代理失败时向客户端回写统一 JSON 错误；目标 URL 只写服务端脱敏日志，不回显给调用方。 */

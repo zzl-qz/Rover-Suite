@@ -77,7 +77,8 @@ final class NettyUpstreamResponseHandler extends ChannelInboundHandlerAdapter {
         if (exchange.eventStream && !admitAndRegisterEventStream(exchange)) {
             return;
         }
-        ProxyHeaderSupport.writeNettyResponseHeaders(exchange.clientCtx, response, exchange.eventStream);
+        ProxyHeaderSupport.writeNettyResponseHeaders(
+                exchange.clientCtx, response, exchange.eventStream, exchange.options.responseHeaderOps());
     }
 
     private boolean admitAndRegisterEventStream(NettyUpstreamExchange exchange) {
