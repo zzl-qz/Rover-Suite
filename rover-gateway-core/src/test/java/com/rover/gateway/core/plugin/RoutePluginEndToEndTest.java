@@ -72,6 +72,7 @@ class RoutePluginEndToEndTest {
                 .pluginConfigs(pluginConfigs)
                 .adminEnabled(true)
                 .adminToken(ADMIN_TOKEN)
+                .routeOverlayPath(tempDir.resolve("e2e-routes.overlay.json"))
                 .options(GatewayOptions.defaults().toBuilder().storage(tempStorage).build())
                 .registerPlugin("tenant-tag", 250, cfg -> {
                     String tag = PluginConfigReader.requiredString(cfg, "tag");
@@ -126,6 +127,7 @@ class RoutePluginEndToEndTest {
                 .bindHost("127.0.0.1")
                 .routes(List.of(globalRoute, routeLimited))
                 .filterSettings(filterSettings)
+                .routeOverlayPath(tempDir.resolve("rl-routes.overlay.json"))
                 .adminEnabled(false)
                 .build();
         server.start();

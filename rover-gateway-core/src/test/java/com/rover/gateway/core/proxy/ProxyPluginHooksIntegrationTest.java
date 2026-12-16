@@ -19,14 +19,19 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** 验证 Netty 与 JDK 双出站代理均正确支持插件 URI 重写、响应头改写（含帧定界头保护）与零插件快路径。 */
 class ProxyPluginHooksIntegrationTest {
+
+    @TempDir
+    Path tempDir;
 
     @ParameterizedTest
     @ValueSource(strings = {"netty", "jdk"})
@@ -53,6 +58,7 @@ class ProxyPluginHooksIntegrationTest {
         GatewayHttpServer server = GatewayHttpServer.builder(gatewayPort)
                 .routes(List.of(rewrittenRoute, plainRoute))
                 .filterSettings(filterSettings)
+                .routeOverlayPath(tempDir.resolve("proxy-" + outbound + "-routes.overlay.json"))
                 .adminEnabled(false)
                 .options(GatewayOptions.defaults().toBuilder().proxyOutbound(outbound).build())
                 .registerPlugin("rewrite-hook", 100, cfg -> (ctx, chain) -> {

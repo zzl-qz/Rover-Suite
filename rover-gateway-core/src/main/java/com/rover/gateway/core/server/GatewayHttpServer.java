@@ -28,6 +28,7 @@ import io.netty.handler.codec.http.HttpServerKeepAliveHandler;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -279,6 +280,9 @@ public class GatewayHttpServer {
                 builder.traceEnabled,
                 builder.traceSlowThresholdMillis,
                 builder.traceSampleRate);
+        Path overlayPath = builder.routeOverlayPath == null
+                ? RouteOverlayStore.DEFAULT_PATH
+                : builder.routeOverlayPath;
         this.runtime = new GatewayRuntime(
                 this.port,
                 builder.routes,
@@ -289,7 +293,7 @@ public class GatewayHttpServer {
                 serviceDiscovery,
                 configManager,
                 this.adminToken,
-                new RouteOverlayStore(RouteOverlayStore.DEFAULT_PATH, this.options.storage()),
+                new RouteOverlayStore(overlayPath, this.options.storage()),
                 this.options);
         // 插件在 Runtime 构造期间注册自己的配置，随后再读取 overlay 才能恢复插件已保存的值。
         if (this.adminEnabled) {
@@ -455,6 +459,7 @@ public class GatewayHttpServer {
         private double traceSampleRate = GatewayDefaults.TRACE_SAMPLE_RATE;
         private Boolean dispatchOnEventLoop;
         private GatewayOptions options;
+        private Path routeOverlayPath;
         private final List<RoutePluginFactory> customPlugins = new ArrayList<>();
         private Map<String, Map<String, Map<String, Object>>> pluginConfigs;
 
@@ -549,6 +554,12 @@ public class GatewayHttpServer {
 
         public Builder options(GatewayOptions value) {
             this.options = value;
+            return this;
+        }
+
+        /** 自定义路由 overlay 与本地嵌入式状态库基础路径（嵌入式运行或集成测试用于隔离磁盘状态）。 */
+        public Builder routeOverlayPath(Path value) {
+            this.routeOverlayPath = value;
             return this;
         }
 
