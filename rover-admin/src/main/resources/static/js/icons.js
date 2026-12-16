@@ -1,6 +1,7 @@
 /** 侧栏导航 SVG 图标。 */
 const ICONS = {
     dashboard: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>',
+    metrics: '<svg viewBox="0 0 24 24"><path d="M4 20V11M10 20V5M16 20v-7M22 20H2"/></svg>',
     routes: '<svg viewBox="0 0 24 24"><circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M8 19h6.5a3.5 3.5 0 0 0 3.5-3.5V7"/></svg>',
     plugins: '<svg viewBox="0 0 24 24"><path d="M12 2v5M7 7h10v4a5 5 0 0 1-10 0V7z"/><path d="M9 2v3M15 2v3M12 16v6"/></svg>',
     instances: '<svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 7h.01M6 17h.01"/></svg>',

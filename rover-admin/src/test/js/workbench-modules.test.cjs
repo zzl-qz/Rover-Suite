@@ -70,7 +70,7 @@ test('workbench modules satisfy line caps, zero XSS sinks, and unique composed e
     assert.equal(Object.keys(page.data()).length, 57);
     assert.equal(Object.keys(page.computed).length, 7);
     assert.equal(Object.keys(page.watch).length, 4);
-    assert.equal(Object.keys(page.methods).length, 137);
+    assert.equal(Object.keys(page.methods).length, 138);
 });
 
 test('helpers module formats durations, diff tables, progress states, and request context', () => {
@@ -209,6 +209,14 @@ test('sessions module groups sessions, sends prompts, and reuses 409 running tas
     assert.equal(state.wbTasks['t-existing'].status, 'RUNNING');
     assert.equal(state.wbPending.length, 0);
     assert.ok(calls.some(c => c.url === '/api/agent/tasks/t-existing'));
+
+    const toasts = [];
+    state.toast = (type, msg) => toasts.push({ type, msg });
+    state.wbSession = { sessionId: 'abcdef12-3456-7890' };
+    await state.wbCopySessionId();
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].type, 'success');
+    assert.ok(toasts[0].msg.includes('abcdef12'));
 });
 
 test('timeline module merges conversation turns, collapses intermediate broadcasts, and summarizes evidence', () => {

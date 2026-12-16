@@ -18,6 +18,20 @@ function fmtSecond(epochSecond) {
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 function fmtFullTime(millis) { return fmtTime(millis); }
+function fmtCompactTime(millis) {
+    if (!millis) return '-';
+    const d = new Date(millis);
+    if (Number.isNaN(d.getTime())) return '-';
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (d.getFullYear() === now.getFullYear()
+        && d.getMonth() === now.getMonth()
+        && d.getDate() === now.getDate()) {
+        return hhmm;
+    }
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+}
 function fmtUptime(seconds) {
     if (seconds === null || seconds === undefined) return '-';
     const s = Number(seconds);
@@ -259,5 +273,5 @@ function mdHtml(text, streaming) {
 }
 
 window.RoverAdminFormatters = {
-    num, fmtTime, fmtSecond, fmtFullTime, fmtUptime, fmtHeap, fmtCpu, idleText, niceCeil, escapeHtml, mdHtml,
+    num, fmtTime, fmtSecond, fmtFullTime, fmtCompactTime, fmtUptime, fmtHeap, fmtCpu, idleText, niceCeil, escapeHtml, mdHtml,
 };

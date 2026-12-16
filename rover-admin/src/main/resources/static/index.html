@@ -187,7 +187,8 @@
                                 <span class="card-hint">按近窗请求量排序；点一行看打到了哪些上游</span>
                             </div>
                             <div v-if="!(liveRoutes && liveRoutes.length)" class="empty slim">近窗还没有路由流量</div>
-                            <table v-else class="table compact">
+                            <div v-else class="table-wrap">
+                            <table class="table compact">
                                 <thead><tr>
                                     <th title="命中的路由 ID；「未匹配」= 没有任何路由接住这个路径">路由</th>
                                     <th class="num-col" title="上一整秒该路由完成的请求数">上一秒</th>
@@ -227,6 +228,7 @@
                                 </tr>
                                 </tbody>
                             </table>
+                            </div>
                         </div>
                     </div>
 
@@ -420,15 +422,15 @@
                     <div class="card">
                         <div class="card-head"><h2>全部已观测路由</h2><span class="card-hint">最近 {{ metricNum(fullMetrics.windowSeconds) }} 秒；状态码为累计值</span></div>
                         <div v-if="!metricsRoutes.length" class="empty">尚无路由请求记录；无流量的已配置路由可在下方选择诊断。</div>
-                        <div v-else class="diagnostic-table-wrap">
+                        <div v-else class="table-wrap diagnostic-table-wrap">
                             <table class="table">
-                                <thead><tr><th>路由</th><th>窗口请求</th><th>累计请求</th><th>窗口错误率</th><th>平均耗时</th><th>P95</th><th>累计 2xx / 3xx / 4xx / 5xx</th><th>详情</th></tr></thead>
+                                <thead><tr><th>路由</th><th class="num-col">窗口请求</th><th class="num-col">累计请求</th><th class="num-col">窗口错误率</th><th class="num-col">平均耗时</th><th class="num-col">P95</th><th class="num-col">累计 2xx / 3xx / 4xx / 5xx</th><th class="num-col">详情</th></tr></thead>
                                 <tbody><tr v-for="r in metricsRoutes" :key="r.routeId">
-                                    <td><code>{{ routeLabel(r.routeId) }}</code></td><td>{{ metricNum(r.windowRequests) }}</td><td>{{ metricNum(r.requests) }}</td>
-                                    <td>{{ r.windowRequests > 0 ? metricPercent(r.errorRate) : '—' }}</td>
-                                    <td>{{ metricLatency(r.avgMillis, r.windowRequests) }}</td><td>{{ metricLatency(r.p95Millis, r.windowRequests) }}</td>
-                                    <td>{{ metricNum(r.status && r.status['2xx']) }} / {{ metricNum(r.status && r.status['3xx']) }} / {{ metricNum(r.status && r.status['4xx']) }} / {{ metricNum(r.status && r.status['5xx']) }}</td>
-                                    <td><button class="btn mini ghost" @click="openMetrics(r.routeId)">诊断</button></td>
+                                    <td><code>{{ routeLabel(r.routeId) }}</code></td><td class="num-col">{{ metricNum(r.windowRequests) }}</td><td class="num-col">{{ metricNum(r.requests) }}</td>
+                                    <td class="num-col">{{ r.windowRequests > 0 ? metricPercent(r.errorRate) : '—' }}</td>
+                                    <td class="num-col">{{ metricLatency(r.avgMillis, r.windowRequests) }}</td><td class="num-col">{{ metricLatency(r.p95Millis, r.windowRequests) }}</td>
+                                    <td class="num-col">{{ metricNum(r.status && r.status['2xx']) }} / {{ metricNum(r.status && r.status['3xx']) }} / {{ metricNum(r.status && r.status['4xx']) }} / {{ metricNum(r.status && r.status['5xx']) }}</td>
+                                    <td class="num-col"><button class="btn mini ghost" @click="openMetrics(r.routeId)">诊断</button></td>
                                 </tr></tbody>
                             </table>
                         </div>
@@ -436,12 +438,12 @@
                     <div class="card">
                         <div class="card-head"><h2>全部已观测上游</h2><span class="card-hint">按地址跨路由汇总；平均耗时是窗口内上游往返耗时</span></div>
                         <div v-if="!metricsUpstreams.length" class="empty">尚无上游转发记录</div>
-                        <div v-else class="diagnostic-table-wrap">
+                        <div v-else class="table-wrap diagnostic-table-wrap">
                             <table class="table">
-                                <thead><tr><th>上游地址</th><th>窗口请求</th><th>累计请求</th><th>平均耗时</th><th>累计连接失败</th><th>累计超时</th></tr></thead>
+                                <thead><tr><th>上游地址</th><th class="num-col">窗口请求</th><th class="num-col">累计请求</th><th class="num-col">平均耗时</th><th class="num-col">累计连接失败</th><th class="num-col">累计超时</th></tr></thead>
                                 <tbody><tr v-for="u in metricsUpstreams" :key="u.hostPort">
-                                    <td><code>{{ u.hostPort }}</code></td><td>{{ metricNum(u.windowRequests) }}</td><td>{{ metricNum(u.requests) }}</td>
-                                    <td>{{ metricLatency(u.avgMillis, u.windowRequests) }}</td><td>{{ metricNum(u.connectFail) }}</td><td>{{ metricNum(u.timeout) }}</td>
+                                    <td><code>{{ u.hostPort }}</code></td><td class="num-col">{{ metricNum(u.windowRequests) }}</td><td class="num-col">{{ metricNum(u.requests) }}</td>
+                                    <td class="num-col">{{ metricLatency(u.avgMillis, u.windowRequests) }}</td><td class="num-col">{{ metricNum(u.connectFail) }}</td><td class="num-col">{{ metricNum(u.timeout) }}</td>
                                 </tr></tbody>
                             </table>
                         </div>
@@ -478,16 +480,16 @@
                             观测到未声明版本：{{ diagnosticVersionCheck.unexpectedGroups.map(versionLabel).join('、') }}，请核对近期配置变化。
                         </p>
                         <div v-if="!diagnosticVersions.length" class="empty slim">{{ routeMetrics.byVersion ? '无版本观测或声明，静态路由可直接查看下方实例。' : '当前网关未提供版本汇总。' }}</div>
-                        <div v-else class="diagnostic-table-wrap">
+                        <div v-else class="table-wrap diagnostic-table-wrap">
                             <table class="table">
-                                <thead><tr><th>版本 / 分组</th><th>配置权重 / 占比</th><th>窗口请求 / 实际占比</th><th>样本</th><th>窗口 5xx / 错误率</th><th>平均耗时</th><th>实例 P95 最大值</th><th>窗口连接失败 / 超时</th><th>累计无上游 / 熔断拒绝</th></tr></thead>
+                                <thead><tr><th>版本 / 分组</th><th class="num-col">配置权重 / 占比</th><th class="num-col">窗口请求 / 实际占比</th><th>样本</th><th class="num-col">窗口 5xx / 错误率</th><th class="num-col">平均耗时</th><th class="num-col">实例 P95 最大值</th><th class="num-col">窗口连接失败 / 超时</th><th class="num-col">累计无上游 / 熔断拒绝</th></tr></thead>
                                 <tbody><tr v-for="v in diagnosticVersions" :key="v.group">
                                     <td>{{ versionLabel(v.group) }} <span v-if="!v.declared" class="badge comp">未声明</span></td>
-                                    <td>{{ metricNum(v.weight) }} / {{ versionConfiguredShare(v) }}</td><td>{{ metricNum(v.windowRequests) }} / {{ versionTrafficShare(v) }}</td>
+                                    <td class="num-col">{{ metricNum(v.weight) }} / {{ versionConfiguredShare(v) }}</td><td class="num-col">{{ metricNum(v.windowRequests) }} / {{ versionTrafficShare(v) }}</td>
                                     <td><span class="badge" :class="v.sufficient ? 'comp' : 'warn'">{{ metricSampleState(v.sampleSize, v.sufficient) }}</span></td>
-                                    <td>{{ metricNum(v.status5xx) }} / {{ v.windowRequests > 0 ? metricPercent(v.errorRate) : '—' }}</td>
-                                    <td>{{ metricLatency(v.avgMillis, v.windowRequests) }}</td><td>{{ metricLatency(v.p95Millis, v.windowRequests) }}</td>
-                                    <td>{{ metricNum(v.connectFail) }} / {{ metricNum(v.timeout) }}</td><td>{{ metricNum(v.noUpstreamRejects) }} / {{ metricNum(v.circuitOpenRejects) }}</td>
+                                    <td class="num-col">{{ metricNum(v.status5xx) }} / {{ v.windowRequests > 0 ? metricPercent(v.errorRate) : '—' }}</td>
+                                    <td class="num-col">{{ metricLatency(v.avgMillis, v.windowRequests) }}</td><td class="num-col">{{ metricLatency(v.p95Millis, v.windowRequests) }}</td>
+                                    <td class="num-col">{{ metricNum(v.connectFail) }} / {{ metricNum(v.timeout) }}</td><td class="num-col">{{ metricNum(v.noUpstreamRejects) }} / {{ metricNum(v.circuitOpenRejects) }}</td>
                                 </tr></tbody>
                             </table>
                         </div>
@@ -496,15 +498,15 @@
 
                         <div class="diagnostic-section-head"><h3>上游实例观测</h3><span class="card-hint">全部计数为最近 {{ metricNum(routeMetrics.windowSeconds) }} 秒；耗时为上游往返口径</span></div>
                         <div v-if="!diagnosticInstances.length" class="empty slim">窗口内没有转发样本（也可能是路由未知）；不代表采集失败或实例健康。</div>
-                        <div v-else class="diagnostic-table-wrap">
+                        <div v-else class="table-wrap diagnostic-table-wrap">
                             <table class="table">
-                                <thead><tr><th>地址</th><th>版本 / 分组</th><th>请求 / 样本</th><th>2xx / 3xx / 4xx / 5xx</th><th>错误率</th><th>平均耗时</th><th>P95 / 耗时样本数</th><th>连接失败</th><th>超时</th></tr></thead>
+                                <thead><tr><th>地址</th><th>版本 / 分组</th><th class="num-col">请求 / 样本</th><th class="num-col">2xx / 3xx / 4xx / 5xx</th><th class="num-col">错误率</th><th class="num-col">平均耗时</th><th class="num-col">P95 / 耗时样本数</th><th class="num-col">连接失败</th><th class="num-col">超时</th></tr></thead>
                                 <tbody><tr v-for="u in diagnosticInstances" :key="u.hostPort">
                                     <td><code>{{ u.hostPort }}</code></td><td>{{ versionLabel(u.group) }}</td>
-                                    <td>{{ metricNum(u.windowRequests) }} / {{ metricSampleState(u.windowRequests) }}</td>
-                                    <td>{{ metricNum(u.status && u.status['2xx']) }} / {{ metricNum(u.status && u.status['3xx']) }} / {{ metricNum(u.status && u.status['4xx']) }} / {{ metricNum(u.status && u.status['5xx']) }}</td>
-                                    <td>{{ u.windowRequests > 0 ? metricPercent(u.errorRate) : '—' }}</td><td>{{ metricLatency(u.avgMillis, u.windowRequests) }}</td>
-                                    <td>{{ metricLatency(u.p95Millis, u.windowRequests) }} / {{ metricNum(u.p95Samples) }}</td><td>{{ metricNum(u.connectFail) }}</td><td>{{ metricNum(u.timeout) }}</td>
+                                    <td class="num-col">{{ metricNum(u.windowRequests) }} / {{ metricSampleState(u.windowRequests) }}</td>
+                                    <td class="num-col">{{ metricNum(u.status && u.status['2xx']) }} / {{ metricNum(u.status && u.status['3xx']) }} / {{ metricNum(u.status && u.status['4xx']) }} / {{ metricNum(u.status && u.status['5xx']) }}</td>
+                                    <td class="num-col">{{ u.windowRequests > 0 ? metricPercent(u.errorRate) : '—' }}</td><td class="num-col">{{ metricLatency(u.avgMillis, u.windowRequests) }}</td>
+                                    <td class="num-col">{{ metricLatency(u.p95Millis, u.windowRequests) }} / {{ metricNum(u.p95Samples) }}</td><td class="num-col">{{ metricNum(u.connectFail) }}</td><td class="num-col">{{ metricNum(u.timeout) }}</td>
                                 </tr></tbody>
                             </table>
                         </div>
@@ -812,10 +814,10 @@
                             <div v-if="wbSessions.length" class="wb-search-box">
                                 <input v-model="wbSessionSearch" class="wb-search-input" placeholder="筛选历史会话...">
                             </div>
-                            <div v-if="!wbSessions.length" class="empty slim" style="margin:12px;">
+                            <div v-if="!wbSessions.length" class="empty slim wb-empty">
                                 还没有会话，直接提问会自动创建。
                             </div>
-                            <div v-else-if="!wbSessionGroups.length" class="empty slim" style="margin:12px;">
+                            <div v-else-if="!wbSessionGroups.length" class="empty slim wb-empty">
                                 没有匹配的会话。
                             </div>
                             <div v-else class="wb-sessions">
@@ -827,8 +829,8 @@
                                             @click="wbSwitchSession(s.sessionId)">
                                         <span class="wb-session-title">{{ s.title || '未命名会话' }}</span>
                                         <div class="wb-session-row">
-                                            <span class="wb-session-meta">{{ fmtTime(wbSessionAt(s)) }}</span>
-                                            <span class="wb-session-meta">{{ (s.incidentIds || []).length }} 事件</span>
+                                            <span class="wb-session-meta" :title="fmtTime(wbSessionAt(s))">{{ fmtCompactTime(wbSessionAt(s)) }}</span>
+                                            <span class="wb-session-count">{{ (s.incidentIds || []).length }} 事件</span>
                                         </div>
                                     </button>
                                 </template>
@@ -862,7 +864,15 @@
                                     <button v-else type="button" class="wb-model-pill warn" @click="switchPage('model')" title="未启用 AI 模型时仅能进行基础诊断，点击前往配置">
                                         未配置模型 · 去配置
                                     </button>
-                                    <span v-if="wbSession" class="wb-session-meta">#{{ wbSession.sessionId.slice(0, 8) }}</span>
+                                    <button v-if="wbSession" type="button" class="wb-id-copy"
+                                            @click="wbCopySessionId"
+                                            :title="'点击复制完整会话 ID：' + wbSession.sessionId">
+                                        <span>#{{ wbSession.sessionId.slice(0, 8) }}</span>
+                                        <svg viewBox="0 0 16 16" aria-hidden="true">
+                                            <rect x="5" y="5" width="8" height="8" rx="1.5"/>
+                                            <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/>
+                                        </svg>
+                                    </button>
                                     <button type="button" class="btn mini ghost" @click="wbSideOpen = !wbSideOpen">
                                         {{ wbSideOpen ? '收起侧栏' : '展开侧栏' }}
                                     </button>
@@ -1157,10 +1167,12 @@
                                             {{ wbContextSummary() }}
                                             <button type="button" aria-label="清除范围" @click="wbClearContext">×</button>
                                         </span>
-                                        <span class="card-hint ml-auto wb-send-hint">Enter 发送 · Shift+Enter 换行</span>
-                                        <button class="btn primary mini ml-auto" type="submit" :disabled="wbSending || !wbInput.trim()">
-                                            {{ wbSending ? '提交中...' : '发送' }}
-                                        </button>
+                                        <div class="wb-form-right">
+                                            <span class="card-hint wb-send-hint">Enter 发送 · Shift+Enter 换行</span>
+                                            <button class="btn primary mini" type="submit" :disabled="wbSending || !wbInput.trim()">
+                                                {{ wbSending ? '提交中...' : '发送' }}
+                                            </button>
+                                        </div>
                                     </div>
                                 </div>
                             </form>
@@ -1212,7 +1224,7 @@
                                         </div>
                                         <p v-if="wbOperationsStatus && wbOperationsStatus.writesStopped" class="wb-side-desc">恢复需两名不同系统管理员在 15 分钟内审批；存储异常或存在未知结果时不可恢复。</p>
                                         <p v-if="wbOperationMessage" class="wb-side-desc">{{ wbOperationMessage }}</p>
-                                        <div v-if="wbReconciliationQueue.length" class="wb-side-section" style="padding-top:8px;">
+                                        <div v-if="wbReconciliationQueue.length" class="wb-reconcile-block">
                                             <div class="wb-side-section-head"><h3>未知结果对账</h3></div>
                                             <div v-for="item in wbReconciliationQueue" :key="item.actionId" class="wb-subcard">
                                                 <div><code>{{ item.businessPrefix || item.routeId }}</code> · {{ item.serviceName }}@{{ item.group }}</div>
@@ -1237,13 +1249,13 @@
                                         <p class="wb-side-desc">{{ wbAutonomyHealth ? wbAutonomyHealth.message : '仅授权指定路由与版本在小流量下自动归零；其余计划一律人工审批。' }}</p>
                                         <div class="field">
                                             <label>目标路由</label>
-                                            <select v-model="wbAutoRouteId" :disabled="wbAutoPolicyBusy">
+                                            <select v-model="wbAutoRouteId" class="nice-select" :disabled="wbAutoPolicyBusy">
                                                 <option v-for="item in wbAutoCandidates" :key="item.routeId" :value="item.routeId">{{ item.businessPrefix || item.routeId }}</option>
                                             </select>
                                         </div>
                                         <div class="field">
                                             <label>有流量的目标版本</label>
-                                            <select v-model="wbAutoTargetKey" :disabled="wbAutoPolicyBusy">
+                                            <select v-model="wbAutoTargetKey" class="nice-select" :disabled="wbAutoPolicyBusy">
                                                 <option v-for="item in wbAutoTargets()" :key="item.serviceName + ':' + item.group" :value="item.serviceName + ':' + item.group">{{ item.serviceName }}@{{ item.group }}（权重 {{ item.weight }}）</option>
                                             </select>
                                         </div>
@@ -1480,7 +1492,7 @@
                                         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px">
                                             <div class="field">
                                                 <label :for="'wb-plan-unit-' + action.actionId">目标单位</label>
-                                                <select :id="'wb-plan-unit-' + action.actionId" v-model="wbPlanEdits[action.actionId].requestedUnit" :disabled="!wbActionIdle(action)" required>
+                                                <select :id="'wb-plan-unit-' + action.actionId" class="nice-select" v-model="wbPlanEdits[action.actionId].requestedUnit" :disabled="!wbActionIdle(action)" required>
                                                     <option value="RAW_WEIGHT">相对权重</option>
                                                     <option value="TRAFFIC_PERCENT">流量占比（%）</option>
                                                 </select>
@@ -1608,8 +1620,8 @@
                         <span class="banner-hint">要看普通请求：去「配置管理」把 <code>gateway.trace.sampleRate</code> 改成 <code>1</code> 并保存（热更新，不用重启）。</span>
                     </div>
                     <div class="filter-bar">
-                        <input v-model="traceFilter.traceId" aria-label="按 traceId 过滤" placeholder="traceId 过滤" class="filter-input">
-                        <input v-model="traceFilter.path" aria-label="按请求路径过滤" placeholder="path 过滤" class="filter-input">
+                        <input v-model="traceFilter.traceId" aria-label="按 traceId 过滤" placeholder="traceId 过滤" class="filter-input" @keydown.enter="fetchTraces(true)">
+                        <input v-model="traceFilter.path" aria-label="按请求路径过滤" placeholder="path 过滤" class="filter-input" @keydown.enter="fetchTraces(true)">
                         <label class="filter-check">
                             <input type="checkbox" v-model="traceFilter.slow"> 只看慢请求
                         </label>
@@ -1620,10 +1632,11 @@
                         暂无请求记录。
                         <div class="empty-hint">网关有流量后按采样规则采集；点一行可展开阶段耗时。默认采样率 0 = 只记慢请求。</div>
                     </div>
-                    <table v-if="traces.length" class="table">
+                    <div v-if="traces.length" class="table-wrap">
+                    <table class="table">
                         <thead><tr>
                             <th>时间</th><th>traceId</th><th>方法</th><th>路径</th>
-                            <th>路由</th><th>目标</th><th>状态</th><th>总耗时</th>
+                            <th>路由</th><th>目标</th><th class="num-col">状态</th><th class="num-col">总耗时</th>
                         </tr></thead>
                         <tbody>
                         <template v-for="t in traces" :key="t.traceId">
@@ -1635,16 +1648,18 @@
                                 @click="selectTrace(t)"
                                 @keydown.enter.prevent.stop="selectTrace(t)"
                                 @keydown.space.prevent.stop="selectTrace(t)">
-                                <td>{{ fmtTime(t.startMillis) }}</td>
-                                <td><code class="trace-id">{{ t.traceId }}</code></td>
-                                <td>{{ t.method }}</td>
-                                <td>{{ t.path }}</td>
+                                <td class="time-col">{{ fmtTime(t.startMillis) }}</td>
+                                <td>
+                                    <button type="button" class="addr-copy-btn trace-id" @click.stop="copyTraceId(t.traceId)" title="点击复制 traceId">{{ t.traceId }}</button>
+                                </td>
+                                <td><span class="badge comp">{{ t.method }}</span></td>
+                                <td><code>{{ t.path }}</code></td>
                                 <td>{{ routeLabel(t.routeId) }}</td>
                                 <td class="ellipsis muted" :title="t.targetUrl">{{ t.targetUrl || '-' }}</td>
-                                <td><span class="badge" :class="statusBadge(t.statusCode)">{{ t.statusCode }}</span></td>
-                                <td>
+                                <td class="num-col"><span class="badge" :class="statusBadge(t.statusCode)">{{ t.statusCode }}</span></td>
+                                <td class="num-col time-col">
                                     <span :class="{ 'cost-slow': t.slow }">{{ num(t.totalCostMs) }}ms</span>
-                                    <span v-if="t.slow" class="badge warn">慢</span>
+                                    <span v-if="t.slow" class="badge warn" style="margin-left:4px;">慢</span>
                                 </td>
                             </tr>
                             <tr v-if="selectedTrace && selectedTrace.traceId === t.traceId" class="expand-row" :id="'trace-detail-' + t.traceId">
@@ -1655,11 +1670,11 @@
                                             总耗时 {{ num(selectedTrace.totalCostMs) }}ms
                                         </div>
                                         <div class="phase-table">
-                                            <div class="phase-row head"><span>阶段</span><span>耗时</span><span class="phase-bar-col">占总耗时</span></div>
+                                            <div class="phase-row head"><span>阶段</span><span class="num-col">耗时</span><span class="phase-bar-col">占总耗时</span></div>
                                             <div v-for="p in selectedTrace.phases" :key="p.name" class="phase-row"
                                                  :title="phaseTip(p.name)">
                                                 <span>{{ phaseLabel(p.name) }}</span>
-                                                <span>{{ num(p.costMs) }}ms</span>
+                                                <span class="num-col">{{ num(p.costMs) }}ms</span>
                                                 <span class="phase-bar-col">
                                                     <div class="phase-bar"><div class="phase-bar-fill"
                                                          :style="{ width: phasePercent(p.costMs) + '%' }"></div></div>
@@ -1673,6 +1688,7 @@
                         </template>
                         </tbody>
                     </table>
+                    </div>
                 </div>
             </section>
 
@@ -1696,13 +1712,14 @@
                     <div v-if="!filteredEvents.length && !eventsError" class="empty">
                         {{ events.length ? '没有符合筛选条件的事件。' : '暂无事件，客户端注册/注销后此处会实时展示。' }}
                     </div>
-                    <table v-if="filteredEvents.length" class="table">
+                    <div v-if="filteredEvents.length" class="table-wrap">
+                    <table class="table">
                         <thead><tr>
-                            <th>时间</th><th>类型</th><th>服务</th><th>实例</th><th>详情</th>
+                            <th class="time-col">时间</th><th>类型</th><th>服务</th><th>实例</th><th>详情</th>
                         </tr></thead>
                         <tbody>
                         <tr v-for="e in pagedEvents" :key="eventKey(e)" :class="{ flash: e._fresh }">
-                            <td>{{ fmtFullTime(e.timestampMillis) }}</td>
+                            <td class="time-col">{{ fmtFullTime(e.timestampMillis) }}</td>
                             <td><span class="badge" :class="eventBadge(e.type)">{{ eventLabel(e.type) }}</span></td>
                             <td><code>{{ e.serviceName }}</code></td>
                             <td>{{ e.instanceId || '-' }}</td>
@@ -1710,6 +1727,7 @@
                         </tr>
                         </tbody>
                     </table>
+                    </div>
                     <div class="pager" v-if="filteredEvents.length">
                         <button class="btn mini" :disabled="safeEventPage <= 1" @click="eventPage = safeEventPage - 1">上一页</button>
                         <span>第 {{ safeEventPage }} / {{ eventTotalPages }} 页 · 每页 {{ eventPageSize }} 条</span>
@@ -1726,6 +1744,7 @@
                         <div class="card-head">
                             <h2>{{ group.title }}</h2>
                             <span class="card-hint">{{ group.items.length }} 项 · 改完右侧会出现保存</span>
+                            <span v-if="group.items.some(isDirty)" class="badge warn ml-auto">{{ group.items.filter(isDirty).length }} 项待保存</span>
                         </div>
                         <div v-if="group.component === 'gateway'" class="banner tip slim">
                             <span>想看请求追踪里的普通流量：把 <code>gateway.trace.sampleRate</code> 设为 <code>1</code>。设为 <code>0</code> 时只记慢请求。</span>
@@ -1736,6 +1755,7 @@
                                 <div class="config-key"><code>{{ c.key }}</code>
                                     <span class="badge" :class="c.hotReloadable ? 'ok' : 'restart'">
                                         {{ c.hotReloadable ? '可热更新' : '需重启' }}</span>
+                                    <span v-if="isDirty(c)" class="badge warn">未保存</span>
                                 </div>
                                 <div class="muted">{{ c.description }}</div>
                                 <small class="muted">默认 {{ c.defaultValue }}</small>
@@ -1769,7 +1789,7 @@
                                     <button class="btn mini" @click="revertConfig(c)">撤销</button>
                                 </div>
                             </div>
-                            <span v-else class="bad">{{ c.description }}</span>
+                            <span v-else class="bad-text">{{ c.description }}</span>
                         </div>
                     </div>
                 </div>
@@ -1809,11 +1829,11 @@
                         <template v-if="!isCustom">
                             <div class="field wide">
                                 <label>主模型（后台指定）</label>
-                                <div class="muted"><code>{{ currentVendorMap.mainModel }}</code> <span class="card-hint">{{ currentVendorMap.baseUrl }}</span></div>
+                                <div class="model-readonly-val"><code>{{ currentVendorMap.mainModel }}</code> <span class="card-hint">{{ currentVendorMap.baseUrl }}</span></div>
                             </div>
                             <div class="field wide" v-if="currentVendorMap.fastModel">
                                 <label>快速模型（后台指定）</label>
-                                <div class="muted"><code>{{ currentVendorMap.fastModel }}</code> <span class="card-hint">用于目标识别和诊断事实选择；调查规划使用主模型</span></div>
+                                <div class="model-readonly-val"><code>{{ currentVendorMap.fastModel }}</code> <span class="card-hint">用于目标识别和诊断事实选择；调查规划使用主模型</span></div>
                             </div>
                         </template>
 
@@ -1861,7 +1881,7 @@
                                 :class="{ on: modelClearKey }" :disabled="modelSaving" @click="modelClearKey = !modelClearKey">
                             {{ modelClearKey ? '取消清除密钥' : '清除已存密钥' }}
                         </button>
-                        <span class="card-hint ml-auto" v-if="modelDirty">有未保存的改动</span>
+                        <span class="badge warn ml-auto" v-if="modelDirty">有未保存改动</span>
                     </div>
                     <div class="model-key-hint muted">{{ modelKeyHint }}</div>
                     <div class="model-key-hint muted">{{ modelThinkingHint }}</div>
@@ -2058,7 +2078,7 @@
             </div>
         </div>
         <div class="form-actions">
-            <button class="btn" @click="previewRoute" :disabled="previewingRoute">预览差异</button>
+            <button class="btn ghost" @click="previewRoute" :disabled="previewingRoute">预览差异</button>
             <button class="btn primary" @click="saveRoute" :disabled="savingRoute">保存并热更新</button>
             <button class="btn ghost" @click="closeRouteDrawer">取消</button>
         </div>

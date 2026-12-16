@@ -356,6 +356,19 @@
                 this.wbAtBottom = true;
                 this.wbScrollDown(true);
             },
+
+            async wbCopySessionId() {
+                const id = this.wbSession && this.wbSession.sessionId;
+                if (!id) return;
+                try {
+                    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+                        await navigator.clipboard.writeText(id);
+                    }
+                    if (typeof this.toast === 'function') this.toast('success', '已复制会话 ID：' + id.slice(0, 8));
+                } catch (e) {
+                    if (typeof this.toast === 'function') this.toast('error', '复制会话 ID 失败');
+                }
+            },
         },
     };
 })();

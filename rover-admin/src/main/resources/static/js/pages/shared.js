@@ -13,7 +13,7 @@ window.RoverAdminPages.shared = {
             passwordForm: { currentPassword: '', newPassword: '', confirmPassword: '' },
             nav: [
                 { id: 'dashboard', label: '仪表盘', group: '观测与诊断', icon: ICONS.dashboard },
-                { id: 'metrics', label: '指标诊断', group: '观测与诊断', icon: ICONS.traces },
+                { id: 'metrics', label: '指标诊断', group: '观测与诊断', icon: ICONS.metrics },
                 { id: 'traces', label: '请求追踪', group: '观测与诊断', icon: ICONS.traces },
                 { id: 'events', label: '最近事件', group: '观测与诊断', icon: ICONS.events },
                 { id: 'routes', label: '路由管理', group: '流量与治理', icon: ICONS.routes },

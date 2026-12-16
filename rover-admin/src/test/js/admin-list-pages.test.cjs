@@ -234,3 +234,18 @@ test('shared page groups navigation, computes security warnings, and toggles liv
     assert.ok(warnIds.includes('gw-admin-token'));
     assert.ok(warnIds.includes('ns-client-token'));
 });
+
+test('formatters fmtCompactTime formats today as HH:mm and older dates as MM-DD HH:mm', () => {
+    const file = join(__dirname, '../../main/resources/static/js/formatters.js');
+    const context = { window: {} };
+    vm.runInNewContext(readFileSync(file, 'utf8'), context);
+    const { fmtCompactTime } = context.window.RoverAdminFormatters;
+    assert.equal(fmtCompactTime(0), '-');
+    const now = new Date();
+    const todaySample = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 5, 12).getTime();
+    assert.equal(fmtCompactTime(todaySample), '09:05');
+    const olderSample = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2, 14, 30, 0);
+    const pad = n => String(n).padStart(2, '0');
+    const expectedOlder = `${pad(olderSample.getMonth() + 1)}-${pad(olderSample.getDate())} 14:30`;
+    assert.equal(fmtCompactTime(olderSample.getTime()), expectedOlder);
+});
