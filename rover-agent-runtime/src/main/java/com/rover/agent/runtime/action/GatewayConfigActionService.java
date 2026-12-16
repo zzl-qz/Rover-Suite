@@ -42,9 +42,15 @@ public final class GatewayConfigActionService {
     public GatewayConfigActionService(GatewayConfigActionRepository actions, AgentSessionRepository sessions,
             IncidentRepository incidents, AgentTaskRepository tasks, ConfigReadPort configs, RouteControlPort control,
             AgentAccess access, boolean asynchronous, java.util.function.BooleanSupplier durableReady) {
-        this.actions=actions; this.sessions=sessions; this.configs=configs; this.control=control;
-        this.incidents=incidents; this.tasks=tasks;
-        this.access=access; this.asynchronous=asynchronous; this.durableReady=durableReady;
+        this.actions = actions;
+        this.sessions = sessions;
+        this.configs = configs;
+        this.control = control;
+        this.incidents = incidents;
+        this.tasks = tasks;
+        this.access = access;
+        this.asynchronous = asynchronous;
+        this.durableReady = durableReady;
     }
 
     public GatewayConfigAction propose(String sessionId, String incidentId, String taskId,
@@ -82,8 +88,12 @@ public final class GatewayConfigActionService {
         // The legacy constructor is retained for isolated domain tests that do not assemble the record stores.
         if (incidents == null && tasks == null) return;
         if (incidentId != null && !incidentId.isBlank()) {
-            if (!session.incidentIds().contains(incidentId) || incidents == null
-                    || incidents.find(incidentId).filter(incident -> session.sessionId().equals(incident.sessionId())).isEmpty()) {
+            boolean incidentMissing = !session.incidentIds().contains(incidentId)
+                    || incidents == null
+                    || incidents.find(incidentId)
+                            .filter(incident -> session.sessionId().equals(incident.sessionId()))
+                            .isEmpty();
+            if (incidentMissing) {
                 throw invalid("事件不属于当前会话，不能关联配置动作");
             }
         }
@@ -166,9 +176,15 @@ public final class GatewayConfigActionService {
     }
 
     private static boolean validSampleRate(String value) {
-        if (value == null || value.length() > 32) return false;
-        try { double rate = Double.parseDouble(value); return Double.isFinite(rate) && (rate == 0 || rate == 1); }
-        catch (NumberFormatException invalid) { return false; }
+        if (value == null || value.length() > 32) {
+            return false;
+        }
+        try {
+            double rate = Double.parseDouble(value);
+            return Double.isFinite(rate) && (rate == 0 || rate == 1);
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
     }
 
     public List<GatewayConfigAction> bySession(String sessionId, String actor) {
@@ -209,9 +225,12 @@ public final class GatewayConfigActionService {
                     a -> a.withStatus(ConfigActionStatus.EXPIRED, "配置计划已过期，未提交 Gateway 写入", System.currentTimeMillis()));
             throw conflict("配置计划已过期");
         }
-        if (Objects.equals(current.requestedBy(), actor) || current.approvals().stream().anyMatch(a -> a.approver().equals(actor)))
+        if (Objects.equals(current.requestedBy(), actor)
+                || current.approvals().stream().anyMatch(a -> a.approver().equals(actor))) {
             throw conflict("配置动作要求两名不同于提议人的审批人");
-        ConfigActionApproval approval = new ConfigActionApproval(actor, current.intentHash(), current.policyVersion(), System.currentTimeMillis());
+        }
+        ConfigActionApproval approval = new ConfigActionApproval(
+                actor, current.intentHash(), current.policyVersion(), System.currentTimeMillis());
         return actions.transition(actionId, ConfigActionStatus.PENDING_APPROVAL, a -> {
             GatewayConfigAction with = a.withApproval(approval, ConfigActionStatus.PENDING_APPROVAL, System.currentTimeMillis());
             if (with.approvals().size() >= 2) return with.withStatus(ConfigActionStatus.QUEUED, null, System.currentTimeMillis());
@@ -251,15 +270,24 @@ public final class GatewayConfigActionService {
     private boolean visible(GatewayConfigAction action,String actor) {
         return requireSession(action.sessionId(), actor, true)!=null;
     }
-    private Session requireSession(String id,String actor,boolean teamRead) {
-        Session session=sessions.find(id).orElseThrow(() -> new ActionRequestException(ActionRequestException.Code.NOT_FOUND,"找不到会话"));
-        boolean owner=Objects.equals(session.userId(), actor==null?null:actor.trim());
-        boolean team=access.managed() && access.permissions(actor).contains(Permission.APPROVE);
-        if ((!owner && !(teamRead && team)) || control.resourceScope()!=null && !control.resourceScope().equals(session.scope())
-                || !control.resourceNamespace().equals(session.targetNamespace()))
-            throw new ActionRequestException(ActionRequestException.Code.NOT_FOUND,"找不到会话");
+    private Session requireSession(String id, String actor, boolean teamRead) {
+        Session session = sessions.find(id).orElseThrow(() ->
+                new ActionRequestException(ActionRequestException.Code.NOT_FOUND, "找不到会话"));
+        boolean owner = Objects.equals(session.userId(), actor == null ? null : actor.trim());
+        boolean team = access.managed() && access.permissions(actor).contains(Permission.APPROVE);
+        if ((!owner && !(teamRead && team))
+                || (control.resourceScope() != null && !control.resourceScope().equals(session.scope()))
+                || !control.resourceNamespace().equals(session.targetNamespace())) {
+            throw new ActionRequestException(ActionRequestException.Code.NOT_FOUND, "找不到会话");
+        }
         return session;
     }
-    private static ActionRequestException invalid(String message) { return new ActionRequestException(ActionRequestException.Code.INVALID_REQUEST,message); }
-    private static ActionRequestException conflict(String message) { return new ActionRequestException(ActionRequestException.Code.CONFLICT,message); }
+
+    private static ActionRequestException invalid(String message) {
+        return new ActionRequestException(ActionRequestException.Code.INVALID_REQUEST, message);
+    }
+
+    private static ActionRequestException conflict(String message) {
+        return new ActionRequestException(ActionRequestException.Code.CONFLICT, message);
+    }
 }

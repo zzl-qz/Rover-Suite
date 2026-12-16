@@ -209,7 +209,8 @@ public final class RouteWeightActionExecutor implements ActionExecutor {
 
     private String approvalFailure(AgentAction action, ActionApproval.Stage stage) {
         if (stage == ActionApproval.Stage.APPLY
-                && action.plan() != null && action.plan().riskAssessment().approvalMode() == RemediationPlan.ApprovalMode.PREAUTHORIZED) {
+                && action.plan() != null
+                && action.plan().riskAssessment().approvalMode() == RemediationPlan.ApprovalMode.PREAUTHORIZED) {
             return approvalPolicy.matchesPreauthorization(action, control.resourceNamespace(), System.currentTimeMillis())
                     && access.automatedWriteAllowed() ? null : "预授权已撤销、过期或自动化写入不可用，未提交写请求";
         }
@@ -237,9 +238,11 @@ public final class RouteWeightActionExecutor implements ActionExecutor {
     }
 
     private boolean writeAllowed(AgentAction action, String actor) {
-        return action.plan() != null && action.plan().riskAssessment().approvalMode() == RemediationPlan.ApprovalMode.PREAUTHORIZED
-                && approvalPolicy.matchesPreauthorization(action, control.resourceNamespace(), System.currentTimeMillis())
-                ? access.automatedWriteAllowed() : access.writeAllowed(actor);
+        boolean preauthorized = action.plan() != null
+                && action.plan().riskAssessment().approvalMode() == RemediationPlan.ApprovalMode.PREAUTHORIZED
+                && approvalPolicy.matchesPreauthorization(
+                        action, control.resourceNamespace(), System.currentTimeMillis());
+        return preauthorized ? access.automatedWriteAllowed() : access.writeAllowed(actor);
     }
 
     private AgentAccess.WritePermit acquireWritePermit(AgentAction action, String actor) {
