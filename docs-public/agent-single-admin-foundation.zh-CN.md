@@ -1,5 +1,7 @@
 # Rover Agent 单 Admin 运行基础（S1）
 
+> **演进说明**：本文为历史阶段验收记录，保留原貌；当前版本存储层已演进为默认嵌入式 SQLite（WAL 模式，默认 `./rover-logs/rover.db`），并支持按配置切换 MySQL / PostgreSQL / H2。
+
 本轮在一个 Admin JVM 内补齐资源身份、实时授权、H2 持久 Job、操作审计、任务事件重放和运行管理。仍只支持单个 Agent Admin；Gateway、Nameserver、业务服务各自运行，不属于多 Agent 协作。没有引入 PostgreSQL、消息队列或独立 Worker 服务。
 
 这份交付证明当前范围内的开发与故障测试通过，不等同于整个生产 Agent 已经完成。自主调查提案、更多动作、业务效果验证、策略与审批期限等继续按 S2–S6 开发；PG/多进程/HA 在 S7。

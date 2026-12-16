@@ -10,7 +10,7 @@ architecture choices for this module follow this document.
 > **Documentation convention:** public docs describe only behavior that exists in the released code. Every section below
 > is marked *Implemented* or *Planned*. Planned items are not current capability.
 
-The single Admin foundation now includes resource identity/scope, live roles, dedicated machine ingress, durable H2 jobs and budgets, audit/outbox, SSE replay, write stops and backups. See the [current operating and acceptance guide (Chinese)](agent-single-admin-foundation.zh-CN.md). Shared PostgreSQL, distributed workers and HA remain deferred to S7.
+The single Admin foundation now includes resource identity/scope, live roles, dedicated machine ingress, durable jobs and budgets (default embedded SQLite WAL at `./rover-logs/rover.db`, configurable to MySQL, PostgreSQL, or legacy H2 via `rover.admin.storage.*`), audit/outbox, SSE replay, write stops and embedded backups. See the [current operating and acceptance guide (Chinese)](agent-single-admin-foundation.zh-CN.md). While centralized MySQL/PostgreSQL storage backends are now supported, distributed multi-process workers, leases and HA remain deferred to S7.
 
 ## 1. What it is, and what it is not
 
@@ -226,7 +226,7 @@ rover-agent-core (plain Java: domain objects, read-only ports, neutral snapshots
 | | `com.rover.agent.runtime.graph` | DynamicInvestigationGraph: plan / execute / evaluate / clarify / synthesise nodes, looping conditional edges, conclusion synthesis |
 | | `com.rover.agent.runtime.planning` | LlmInvestigationPlanner: rule-based baseline plus model candidates, out-of-scope steps dropped by PlanValidator |
 | | `com.rover.agent.runtime.task` | Task lifecycle, Session / Incident registry (through the storage interfaces only; capacity limits mean something for the in-memory implementations) |
-| | `com.rover.agent.runtime.repository` | `JdbcAgentStore`: the relational implementation of session / message / incident / task / step / evidence / safe resume points / controlled change records (versioned migrations, durable jobs/budgets, independent audit, transactional event outbox, consistent H2 backups, and operation-ID reconciliation for interrupted writes), assembled by `AgentStore`; plus thread-safe in-memory implementations used when no record store path is configured |
+| | `com.rover.agent.runtime.repository` | `JdbcAgentStore`: the relational implementation of session / message / incident / task / step / evidence / safe resume points / controlled change records across SQLite (default), MySQL, PostgreSQL, and H2 (versioned migrations, durable jobs/budgets, independent audit, transactional event outbox, consistent SQLite/H2 online backups, and operation-ID reconciliation for interrupted writes), assembled by `AgentStore`; plus thread-safe in-memory implementations used only when no persistent storage path/URL is configured (disallowed in production mode) |
 | | `com.rover.agent.runtime.tool` | SnapshotTools: exposes the snapshots collected in this run to the model; OpsTools: 10 read-only tools plus 1 proposal tool (data entry point and the single suggestion entry point of the conversation path) |
 | | `com.rover.agent.runtime.action` | `AgentActionService` (propose / approve / reject / rollback / resolve, state transitions claimed by CAS) plus `RouteWeightActionExecutor` (the only code that writes to the gateway) and `ActionDraft` / `RouteLocator` |
 | | `com.rover.agent.runtime.knowledge` | InMemoryKnowledgeStore + `seedFaq()`: the built-in operations knowledge base, default `KnowledgeReadPort` implementation |
@@ -381,7 +381,7 @@ model configured.
 ```text
 Writers                                     Storage                                Readers
 Admin config writes (change/rollback/err)─┐              ┌→ LogQueryPort ──→ CapabilityExecutor ──→ tool queryLogs
-                                          ├→ RecordStore (local H2, dual-queue async write)
+                                          ├→ RecordStore (default SQLite WAL; configurable MySQL / PostgreSQL / H2; dual-queue async write)
 Telemetry collector (polls manage APIs)───┘              └→ (retention cleaned per category)
 Built-in FAQ (InMemoryKnowledgeStore)─────────────────────── KnowledgeReadPort ──→ tool searchKnowledge
 ```
@@ -390,11 +390,16 @@ Built-in FAQ (InMemoryKnowledgeStore)──────────────�
 
 - Dual-queue async write: diagnostic evidence (critical) is kept as much as possible and waits briefly when the queue is
   full; high-volume telemetry is best-effort and dropped when full, so no business request ever waits on storage.
-- Location comes from `rover.admin.log-store-path` (default `./rover-logs/rover`, real file `rover-logs/rover.mv.db`); the
-  JDBC URL carries `AUTO_SERVER=TRUE`, so another process can open the same URL read-only while the app is running.
+- Storage backend comes from `rover.admin.storage.{type,path,url,username,password,max-pool-size}`: `type` defaults to
+  `sqlite` (WAL mode with `synchronous=FULL` and `foreign_keys=ON`), and can switch to `mysql`, `postgresql` (alias
+  `pg`), or legacy `h2`. For embedded backends (`sqlite` / `h2`), `storage.path` falls back to legacy
+  `rover.admin.log-store-path` (default `./rover-logs/rover`, resolving to `./rover-logs/rover.db` for SQLite or
+  `./rover-logs/rover.mv.db` with `AUTO_SERVER=TRUE` for H2). For centralized `mysql` / `postgresql`, supply `url`,
+  `username`, and `password`.
 - Schema changes run through versioned migrations (`schema_migrations`, forward-only): an existing old database gets
   incremental `ALTER`s instead of being skipped wholesale like `CREATE TABLE IF NOT EXISTS`.
-- The data lives only on local disk: wipe the directory or move hosts and it is gone. It is not a cross-host audit source.
+- In default embedded SQLite/H2 mode, data lives on local disk (wiping the directory or moving hosts loses it); switch
+  `rover.admin.storage.type` to `mysql` or `postgresql` to persist records in an external shared database.
 
 **What gets written (`RecordType`):**
 
@@ -429,6 +434,8 @@ catalogue described in §7.
 **Implemented:**
 
 - Admin Agent Workbench plus the conversational API: `POST/GET /api/agent/sessions`,
+  `PATCH /api/agent/sessions/{sessionId}` (rename session, 1–60 chars),
+  `DELETE /api/agent/sessions/{sessionId}` (guarded delete, rejects `409` while tasks or actions remain active/unverified),
   `POST /api/agent/sessions/{sessionId}/messages`, `GET /api/agent/sessions/{sessionId}/workspace`,
   `GET /api/agent/tasks/{taskId}`, `GET /api/agent/tasks/{taskId}/events` (SSE), `POST /api/agent/tasks/{taskId}/cancel`,
   `POST /api/agent/events/ingest`. The legacy `/api/agent/diagnoses*` entries were removed together with
@@ -552,9 +559,10 @@ catalogue described in §7.
 - When no model is configured or the model is unavailable, diagnosis automatically degrades to pure rule-based
   diagnosis (`aiAnalysis` is null); collection and orchestration are unaffected, and the missing evidence is stated.
 - Cheap calls that can always fall back — target resolution, investigation planning — are capped by
-  `rover.agent.llm.quick-timeout-seconds` (default 10) and retried once on timeout only: a transient network stall
+  `rover.agent.llm.target-timeout-seconds` (default 10, compatible with `quick-timeout-seconds`) and retried once on timeout only: a transient network stall
   either heals itself or falls back to the deterministic path quickly. The AI interpretation is a streaming long call
-  and is unaffected, keeping the timeout from the model config.
+  and is unaffected, keeping the timeout from the model config; overall task execution is bounded by shared budgets
+  including `rover.agent.limits.task-timeout-seconds` (default `300`).
 - The model's explanation draws only on read-only snapshots and never calls management APIs directly: the route and
   instance snapshots — the minimum basis for any explanation — are pre-read by the runtime and written into the prompt,
   while metrics and traces are read on demand through read-only tools executed by the application. The result text of
@@ -607,7 +615,9 @@ catalogue described in §7.
   Inserts return version 1; every update must match the version that was read and returns the incremented version.
   Stale or deleted records reject writes. Approval and rollback check both status and version, and executor saves
   also check the version, so a late resolve cannot overwrite a rollback. Unexpected failures retain persisted operation
-  IDs for reconciliation without resubmission. Single-process durable read jobs are implemented; distributed workers, leases and shared production storage remain deferred.
+  IDs for reconciliation without resubmission. Single-process durable read jobs and selectable relational backends
+  (SQLite default, plus MySQL / PostgreSQL / H2) are implemented; distributed multi-process workers, claiming leases,
+  and HA remain deferred to S7.
 - Strict structured output plus failure classification: `JsonCompletion`'s parsing contract is now supplied by the
   caller (`Function<String, Optional<T>> parser`), and `LlmInvestigationPlanner` / `ModelTargetInterpreter` follow a
   strict contract — invalid JSON, or a value out of range, discards the whole result and falls back to the rule layer,
@@ -634,13 +644,14 @@ catalogue described in §7.
 
 **Planned (not implemented):**
 
-- Shared production storage is deferred to S7: the current supported boundary is one Agent Admin and one local H2 store. PostgreSQL, distributed claiming, worker role splits and HA need separate implementation and certification.
+- Multi-process HA and distributed workers are deferred to S7: relational storage now supports default embedded SQLite WAL as well as external MySQL and PostgreSQL (plus legacy H2), but distributed job claiming, leases, worker role splits, and multi-Admin HA still need separate implementation and certification.
 - Finer graph-node/model-message cursor recovery remains planned. Current durable read jobs preserve budgets and evidence before taking fresh readings; they do not promise to skip every completed read, and never replay an external write as part of read-job recovery.
 - Proactive inspection: periodic self-inspection that raises its own `INSPECTION` incidents. `POST
   /api/agent/events/ingest` already lets an external alert drive an automatic investigation; what is missing is the
   agent going out to look on a schedule.
-- Record store off-box: today it is a local H2 per Admin instance, so replicas each write their own history; a shared
-  time-series / log backend is needed before it counts as cross-host audit.
+- Dedicated external time-series / log store for telemetry: `RecordStore` now supports external MySQL and PostgreSQL via
+  `rover.admin.storage.*` (in addition to default local SQLite WAL and legacy H2), but a specialized time-series / log
+  backend for high-volume multi-host telemetry remains planned.
 - Graph checkpoint recovery and interrupt-based human approval: the controlled change loop already has human approval
   (a REST endpoint plus a state CAS), but it runs "execute after approval" rather than making approval an interrupt inside
   the graph; the graph itself is still not wired to interrupt.
@@ -676,7 +687,7 @@ however, are entirely different.
 
 ## 9. Related documents
 
-- [Hypothesis investigation loop (Chinese)](./agent-hypothesis-loop.zh-CN.md): evidence references, missing evidence, bounded retries, H2 resume, and validation limits
+- [Hypothesis investigation loop (Chinese)](./agent-hypothesis-loop.zh-CN.md): evidence references, missing evidence, bounded retries, durable job resume, and validation limits
 
 - [Admin User Guide](./admin-guide.md): Agent Workbench usage and console model configuration
 - [Admin API](./admin-api.md): session / task / event API contract

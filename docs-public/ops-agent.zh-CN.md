@@ -8,7 +8,7 @@
 
 > **文档约定：** 本项目公开文档只描述当前代码已实现的行为。本文中每一节都标注了「已实现 / 规划中」，规划内容不代表现有能力。
 
-单 Admin 已接入资源 UID/范围、实时角色、专用机器告警令牌、H2 Job 与预算恢复、独立审计/outbox、SSE 续读和停写/备份。部署配置、升级归档及验收边界见[单 Admin 运行基础](agent-single-admin-foundation.zh-CN.md)。多进程/PG/HA 继续后置。
+单 Admin 已接入资源 UID/范围、实时角色、专用机器告警令牌、持久化 Job 与预算恢复（默认嵌入式 SQLite WAL，路径 `./rover-logs/rover.db`，支持通过 `rover.admin.storage.*` 切换 MySQL / PostgreSQL / 兼容 H2）、独立审计/outbox、SSE 续读和停写/嵌入式备份。部署配置、升级归档及验收边界见[单 Admin 运行基础](agent-single-admin-foundation.zh-CN.md)。集中式 MySQL/PostgreSQL 存储后端已支持，跨进程分布式 Worker、租约与多 Admin HA 继续后置 S7。
 
 ## 1. 它是什么，不是什么
 
@@ -58,7 +58,7 @@ Agent 能查询 Route、Instance、Metrics、Trace、Config、Events、Logs（�
 
 S2-05 增加可选的 Prometheus 应用指标、Loki 应用日志与 Tempo 链路摘要读取。三类能力使用服务端固定的资源映射、环境过滤和查询模板，接入共享工具循环、证据持久化与工作台；默认未配置，不会自动访问外部平台。配置、预算、脱敏、分页和覆盖语义见 [外部只读遥测接入](agent-telemetry-connectors.zh-CN.md)。
 
-S2-06 增加任务模型调用账本、按端点/凭证的供应商隔离和十二场景离线回放。工作台区分请求模型、供应商返回身份、传输状态与输出契约状态；调用数、预留输出和原截止时间随 H2 Job 恢复。实现与真实验收范围见 [模型故障隔离与回放](agent-model-resilience.zh-CN.md)。
+S2-06 增加任务模型调用账本、按端点/凭证的供应商隔离和十二场景离线回放。工作台区分请求模型、供应商返回身份、传输状态与输出契约状态；调用数、预留输出和原截止时间随持久化 Job 恢复（默认 SQLite，支持 MySQL / PostgreSQL / H2）。实现与真实验收范围见 [模型故障隔离与回放](agent-model-resilience.zh-CN.md)。
 
 S3-01 把灰度权重的待审批记录冻结为不可变 `RemediationPlan`：计划摘要、风险、资源/参数、验证和补偿条件必须与审批精确绑定；更改目标值会产生新版本并使旧版失效。当前只回读控制面，不把权重写成功说成服务恢复。实现、API 与边界见[不可变处置计划](agent-remediation-plan.zh-CN.md)。
 
@@ -170,7 +170,7 @@ rover-agent-core（纯 Java：领域对象、只读端口、中立快照、诊�
 | | `com.rover.agent.core.planning` | InvestigationPlan 等历史任务快照类型；当前调查不再通过 Planner 生成步骤 |
 | `rover-agent-runtime` | `com.rover.agent.runtime` | AgentOrchestrator（人工消息与机器事件入口）、InvestigationService（告警异步任务与生命周期）、ToolLoopService（对话与告警共用的 ReAct 工具循环） |
 | | `com.rover.agent.runtime.task` | 任务生命周期、Session / Incident 登记（只走存储接口；容量上限只对内存实现有意义） |
-| | `com.rover.agent.runtime.repository` | `JdbcAgentStore`：会话 / 消息 / 事件 / 任务 / 步骤 / 证据 / 安全恢复点 / 受控变更记录的关系表实现（版本化迁移、持久 Job/预算、独立执行审计、事件 outbox、H2 一致性备份，启动时对半途写操作按原操作号对账），`AgentStore` 负责装配；另有线程安全内存实现，只供非生产宿主显式使用；生产模式禁止内存回退 |
+| | `com.rover.agent.runtime.repository` | `JdbcAgentStore`：会话 / 消息 / 事件 / 任务 / 步骤 / 证据 / 安全恢复点 / 受控变更记录的关系表实现，支持 SQLite（默认）/ MySQL / PostgreSQL / H2（版本化迁移、持久 Job/预算、独立执行审计、事件 outbox、SQLite/H2 在线一致性备份，启动时对半途写操作按原操作号对账），`AgentStore` 负责装配；另有线程安全内存实现，只供非生产宿主显式使用；生产模式禁止内存回退 |
 | | `com.rover.agent.runtime.action` | `AgentActionService`（提议 / 批准 / 拒绝 / 回滚 / 结果确认，状态迁移用 CAS 抢）+ `RouteWeightActionExecutor`（唯一写网关的确定性代码）+ `ActionDraft` / `RouteLocator` |
 | | `com.rover.agent.runtime.tool` | SnapshotTools：把本次已采集的快照暴露给模型；OpsTools：10 个只读工具 + 1 个提案工具（对话主路径的数据入口与唯一建议入口） |
 | | `com.rover.agent.runtime.knowledge` | InMemoryKnowledgeStore + `seedFaq()`：内置运维知识库，`KnowledgeReadPort` 的默认实现 |
@@ -286,7 +286,7 @@ Session（一次连续对话）─┬─ Incident（一个被调查的问题，�
 ```text
 写侧                                存储                                 读侧
 Admin 配置写（变更 / 回滚 / 失败）─┐               ┌→ LogQueryPort ──→ CapabilityExecutor ──→ 工具 queryLogs
-                                  ├→ RecordStore（本地 H2，双队列异步落盘）
+                                  ├→ RecordStore（默认 SQLite WAL，可切 MySQL / PostgreSQL / H2，双队列异步落盘）
 遥测采集器（周期拉取管理口）─────┘               └→ （保留策略按类别清理）
 内置 FAQ（InMemoryKnowledgeStore）────────────────────── KnowledgeReadPort ──→ 工具 searchKnowledge
 ```
@@ -294,9 +294,9 @@ Admin 配置写（变更 / 回滚 / 失败）─┐               ┌→ LogQuer
 **落库策略（`rover-common` 的 `RecordStore` / `JdbcRecordStore`）：**
 
 - 双队列异步落盘：诊断证据类（critical）尽量不丢，队列满时短暂等待；遥测类量大，是 best-effort，满了直接丢弃，绝不让业务请求等待。
-- 库位置 `rover.admin.log-store-path`（默认 `./rover-logs/rover`，实际文件 `rover-logs/rover.mv.db`）；JDBC URL 带 `AUTO_SERVER=TRUE`，因此应用运行期间可以用另一个进程以同一 URL 只读打开这份库做核对。
-- 表结构演进走版本化迁移（`schema_migrations` 记录已应用版本，只前进不回退），老库按版本增量补 `ALTER`，不会像 `CREATE TABLE IF NOT EXISTS` 那样整段跳过。Agent 那一侧的六张表走自己的 `agent_schema_migrations`，同一套规则（见 §7 的 Schema v1 约定）。
-- 数据只在本机磁盘上：换机或清目录即丢，不作为跨机审计源。
+- 存储后端由 `rover.admin.storage.{type,path,url,username,password,max-pool-size}` 统一配置：`type` 默认 `sqlite`（WAL 模式 + `synchronous=FULL` + `foreign_keys=ON`），支持切换 `mysql`、`postgresql`（别名 `pg`）与兼容 `h2`。嵌入式模式（`sqlite`/`h2`）的 `storage.path` 留空时兼容沿用 `rover.admin.log-store-path`（默认 `./rover-logs/rover`，SQLite 实际文件 `./rover-logs/rover.db`，H2 为 `./rover-logs/rover.mv.db` 且带 `AUTO_SERVER=TRUE`）；集中式 `mysql`/`postgresql` 填写 `url`、`username`、`password` 即可。
+- 表结构演进走版本化迁移（`schema_migrations` 记录已应用版本，只前进不回退），老库按版本增量补 `ALTER`，不会像 `CREATE TABLE IF NOT EXISTS` 那样整段跳过。Agent 那一侧的表走自己的 `agent_schema_migrations`，同一套规则（见 §7 的 Schema 迁移约定）。
+- 默认嵌入式 SQLite/H2 模式下数据保存在本机磁盘（清目录或换机即丢）；切换 `rover.admin.storage.type` 为 `mysql` 或 `postgresql` 后，数据落入外置共享数据库。
 
 **写入内容（`RecordType`）：**
 
@@ -379,7 +379,7 @@ Admin 配置写（变更 / 回滚 / 失败）─┐               ┌→ LogQuer
      每次计划正文与摘要；执行状态更新不覆盖计划，会话清理也不允许计划 ID 被复用破坏审计。
 - **Workbench「变更与处置」卡片**：逐条展示变更，只在服务端状态允许时才给按钮（待审批 → 批准 / 拒绝；已完成 → 回滚；
   结果未知 → 重新确认）。执行是同步的，返回即终态；前端不做「先乐观变绿」——变更有没有生效只能由服务端的回读说了算。
-- Admin「Agent 工作台」+ 会话式接口：`POST/GET /api/agent/sessions`、`POST /api/agent/sessions/{sessionId}/messages`、`GET /api/agent/sessions/{sessionId}/workspace`、`GET /api/agent/tasks/{taskId}`、`GET /api/agent/tasks/{taskId}/events`（SSE）；
+- Admin「Agent 工作台」+ 会话式接口：`POST/GET /api/agent/sessions`、`PATCH /api/agent/sessions/{sessionId}`（重命名会话，1~60 字）、`DELETE /api/agent/sessions/{sessionId}`（受保护删除，存在在跑任务或未决/未核验变更时回 `409`）、`POST /api/agent/sessions/{sessionId}/messages`、`GET /api/agent/sessions/{sessionId}/workspace`、`GET /api/agent/tasks/{taskId}`、`GET /api/agent/tasks/{taskId}/events`（SSE）；
   旧 `/api/agent/diagnoses*` 入口已随 `DiagnosisController` 一并移除，只保留会话式入口。
 - 多轮追问：AgentContextManager 装配「最近 N 条消息（`rover.agent.context.recent-message-limit`，默认 8）+ 当前事件 + 结构化目标 + 关键证据」；
   TargetResolver 按「显式指定 → 现有路由与实例数据 → 模型辅助」尽力解析对象，识别出来就按对象聚合成事件、识别不出也不拦对话（只是这一次不挂事件）。
@@ -409,7 +409,7 @@ Admin 配置写（变更 / 回滚 / 失败）─┐               ┌→ LogQuer
 - 控制台「模型配置」页可填写 OpenAI 兼容服务，保存即生效、无需重启 Admin；环境变量 `ROVER_AGENT_MODEL_CHAT` / `ROVER_AGENT_API_KEY` / `ROVER_AGENT_BASE_URL` / `ROVER_AGENT_MODEL` 只在首次启动、尚无模型配置文件时用于播种，之后以页面保存的配置为准。页面另支持连接测试（不保存）与验证已生效配置（`POST /api/model/verify` 回带生效版本号 `buildId` 与生效时间，可证明生效的正是刚保存的配置）。
 - 模型未配置或不可用时，共享 ReAct 调查不会伪造模型结论；任务按现有失败语义报告模型不可用。
 - 快速模型（可选）：`spring.ai.openai.fast-*` 承接目标识别和诊断事实编号选择，未配置时使用主模型的轻量客户端。
-- `rover.agent.llm.target-timeout-seconds` 默认 10 秒，并兼容旧 `quick-timeout-seconds`；目标识别超时最多重试一次。报告事实选择默认 30 秒、512 输出 token。实际请求不能超过模型宿主配置，任务总时限与持久 token/调用预算由任务设置控制。参数与迁移说明见 [成熟产品对标与调整](agent-product-alignment.zh-CN.md)。
+- `rover.agent.llm.target-timeout-seconds` 默认 10 秒，并兼容旧 `quick-timeout-seconds`；目标识别超时最多重试一次。报告事实选择默认 30 秒、512 输出 token。实际请求不能超过模型宿主配置，任务总时限（`rover.agent.limits.task-timeout-seconds`，默认 `300` 秒）与持久 token/调用预算由任务设置控制。参数与迁移说明见 [成熟产品对标与调整](agent-product-alignment.zh-CN.md)。
 - 模型参与解释的证据全部来自授权的只读取证；程序生成带编号的事实目录，模型只选择相关编号，程序核验后渲染数字、引用、假设状态和判断边界。模型不直连管理接口，也不能通过文本签发执行授权。每个只读工具说明其数据范围与限制；缺少记录仍不能作为健康或无故障证明。
 - 「AI 解读」的供应商响应在本地缓冲，JSON 与思考不直接下发为诊断正文。引用和完整性校验通过后，经 SSE 一次发布与落库一致的报告；调查步骤和状态继续实时更新，断线可重放或轮询。模型失败保留规则调查结果，不发布未经验证的部分回答。
 - 结论作为一条 Agent 回复在任务定型前写入，`TASK_COMPLETED` 后可从会话读取。已经产生诊断取证的工具对话使用同一份程序校验报告，置信度取规则判断；没有诊断取证的普通对话仍使用模型回答。提案状态来自工具真实结果，不把“待审批”转述为“已执行”。结论回调失败只 WARN，不会把已经跑完的任务判成失败。
@@ -420,16 +420,16 @@ Admin 配置写（变更 / 回滚 / 失败）─┐               ┌→ LogQuer
 - **恢复点存高水位，不存清单**：`stage` 只描述业务阶段（`STARTED` / `PLANNED` / `TOOL_COMPLETED` / `ROUND_EVALUATED` / `SYNTHESIS_COMPLETED` / `COMPLETED`），再加轮数、已调用次数、步骤条数与证据条数；具体是哪些步骤与证据按序号从关系表读回来，不在这里复制 ID 列表。图节点名只作诊断字段（`runtime_node`），恢复流程不依赖它——换框架、改节点名都不能影响恢复语义。`resume_state_json` 留给「无法从关系表重建的运行态」，本轮两条路径的运行态都能重建，因此先留空，不写没有来源的内容。
 - **恢复点与事实同一次写入**：任务状态、步骤、证据与恢复点在一个事务里落下，所以不会出现「恢复点说证据 3 条、库里只有 2 条」这种恢复时才暴露的坏状态。证据也因此改成**增量落库**：工具一返回就随恢复点落库，不再等结论合成时一次性补写；任务视图上的 `evidence` 是「本次已取到的全部证据」，结论里的 `result.evidence` 是同一批。
 - **Schema 与迁移约定**：Agent 聚合的表（会话 / 消息 / 事件 / 任务 / 步骤 / 证据 + 安全恢复点 + 受控变更记录）按 `agent_schema_migrations` 版本化迁移管理：v1 建聚合表、v2 删旧 JSON 快照表、v3 加恢复点、v4 加变更记录、v5 加请求单位与流量预览、v6 加认证告警来源 `triggered_by`、v7 加资源身份和会话范围、v8 加独立审计与事件 outbox、v9 加持久 Job 和预算、v10 加变更时间线、v11 加不可变处置计划、v12 加不可变计划与策略范围的审批、v13 加按受管目标分类的持久动作命令、v14 加独立的业务效果验证历史、v15 加告警投递幂等回执与活跃生命周期、v16 加版本化窄范围预授权策略、v17 加自主路由执行锁与滚动影响预算、v18 加影子动作证据与版本化认证记录、v19 加类型化 Gateway 配置动作意图与审批状态、v20 加已批准配置变更的补偿关联、v21 加版本化范围化知识文档、v22 加可审计的人工纠正与资源笔记撤回、v23 加事件关联的已评审复盘草稿、v24 允许每个事件多次复盘修订、v25 加复盘评审队列索引、v26 在任务 outbox 存储事件类型供案件投影使用。升级只新增迁移，不改已发布迁移、不要求清库；历史事件来源未知时保留空值，不从处理账号反推。关系由外键维护；删会话仍会连带清理记录，独立执行审计已保留，外部不可变归档和长期留存策略仍后置。
-- **变更写回的并发契约**：`AgentAction.version` 是记录行版本，与 Gateway 的路由 revision 分开。仓储新建返回版本 1，后续更新必须携带读到的版本，成功后递增；过期或已删除的记录拒绝写回。审批/回滚入口同时检查状态和行版本，执行器的每次保存也检查版本，迟到的 resolve 不能覆盖回滚。异常恢复读取已持久化的操作号，按原号对账，不换号重发。该保护不等于多节点运行能力，单进程持久 Job 已接入，跨进程 Worker、租约和共享生产存储后置 S7。
+- **变更写回的并发契约**：`AgentAction.version` 是记录行版本，与 Gateway 的路由 revision 分开。仓储新建返回版本 1，后续更新必须携带读到的版本，成功后递增；过期或已删除的记录拒绝写回。审批/回滚入口同时检查状态和行版本，执行器的每次保存也检查版本，迟到的 resolve 不能覆盖回滚。异常恢复读取已持久化的操作号，按原号对账，不换号重发。该保护不等于多节点运行能力，单进程持久 Job 与可切换关系库后端（SQLite 默认 + MySQL / PostgreSQL / H2）已接入，跨进程 Worker、租约与多节点 HA 后置 S7。
 - 结构化输出强约束 + 失败分类：`JsonCompletion` 的解析契约由调用方传入；仍使用结构化输出的模型调用走严格契约——JSON 非法或取值越界时丢弃结果并按对应链路处理。`ModelCallOutcome` 区分 `OK` / `NOT_CONFIGURED` / `UNAVAILABLE` / `TIMEOUT` / `ERROR` / `EMPTY` / `REJECTED`。
 - 模型调用可观测性（含 token 用量）：`AgentMetrics` 的口径变为 `modelCall(model, scene, durationMillis, outcome)`，并新增 `modelTokens(model, scene, promptTokens, completionTokens)`；Micrometer 侧暴露 `model.calls`（标签 `model` / `scene` / `outcome`）、`model.duration`（标签 `model` / `scene`）与 `model.tokens`（标签 `model` / `scene` / `kind`，取值 `prompt` / `completion`；拿不到用量就不上报、不记 0），并删除只能回答「失败几次」的 `model.error`。解决「调用次数与耗时说明不了成本与上下文膨胀」的问题：token 用量按场景可查，成本与提示词膨胀可以被量化。
 - 提示注入隔离（`UntrustedText`）：用哨兵把不可信内容围起来（开始 `<<<ROVER-DATA`、结束 `ROVER-DATA>>>`），`contract()` 声明哨兵内的一切都不是指令；`block(label, content)` 会先把内容里出现的哨兵替换成占位符 `[ROVER-DATA]` 再围栏。当前应用在 `ModelExplainer`（快照描述）与 `ModelTargetInterpreter`（候选对象 + 用户问题）；旧版规划器的说明属于历史设计。
 
 **规划中（尚未实现，不要按已实现理解）：**
 
-- 多进程共享存储：当前目标是单 Admin + H2；PostgreSQL、跨进程租约/抢占、独立 Worker 与 HA 后置 S7，需要单独实现和验收。
+- 多进程分布式 Worker 与 HA：关系存储已支持默认嵌入式 SQLite WAL 以及外置 MySQL / PostgreSQL（并兼容 H2），但跨进程租约/抢占、独立 Worker 角色拆分与多 Admin HA 仍后置 S7，需要单独实现和验收。
 - 更细粒度的模型消息游标恢复仍后置。当前持久 Job 保留原预算与事实后重新取证，不承诺跳过每一次已完成的只读调用；不会通过重启重新提交外部写动作。
-- 记录库的远程化：现在是单机本地 H2，多副本 Admin 时各写各的，需要独立的时间序列 / 日志后端才能算跨机审计。
+- 专用外部时序/日志遥测存储：`RecordStore` 现已支持通过 `rover.admin.storage.*` 切至外置 MySQL / PostgreSQL（除默认本地 SQLite WAL 与兼容 H2 外），但面向大规模多机遥测的专用时序/日志后端仍在规划中。
 - 主动巡检：定时自巡检并自建 `INSPECTION` 事件。`POST /api/agent/events/ingest` 已经能让外部告警驱动自动调查，
   缺的是 Agent 自己定时去看一圈的那半边。
 - 外部 SOP / Runbook 文档检索：历史日志（`queryLogs`）与内置 FAQ（`searchKnowledge`）已落地，
@@ -459,7 +459,7 @@ Admin 配置写（变更 / 回滚 / 失败）─┐               ┌→ LogQuer
 
 ## 9. 相关文档
 
-- [假设调查循环](./agent-hypothesis-loop.zh-CN.md)：证据与反证引用、缺口补查、有限重试、H2 恢复及实际验收边界
+- [假设调查循环](./agent-hypothesis-loop.zh-CN.md)：证据与反证引用、缺口补查、有限重试、持久化恢复及实际验收边界
 
 - [Admin 使用手册](./admin-guide.zh-CN.md)：Agent 工作台使用方式与控制台模型配置
 - [Admin API](./admin-api.zh-CN.md)：会话 / 事件 / 调查任务接口契约

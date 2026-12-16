@@ -1,9 +1,8 @@
 # Rover-Admin API
 
-Admin API 默认与控制台同源，地址为 `http://127.0.0.1:9090`，所有接口前缀为 `/api`。Admin 调用 Gateway 和 Nameserver 管理接口，不保存它们的业务配置；本地记录库保存登录账号、Agent 会话、调查证据和受控变更记录。
+Admin API 默认与控制台同源，地址为 `http://127.0.0.1:9090`，所有接口前缀为 `/api`。Admin 调用 Gateway 和 Nameserver 管理接口，不保存它们的业务配置；记录库保存登录账号、Agent 会话、调查证据和受控变更记录。存储层默认采用嵌入式 SQLite（WAL 模式，默认文件 `./rover-logs/rover.db`，`rover.admin.storage.type=sqlite`），并可通过 `rover.admin.storage.{type,path,url,username,password,max-pool-size}` 无缝切换 `mysql` / `postgresql`（别名 `pg`） / 兼容 `h2`（旧版 `rover.admin.log-store-path` 在 `storage.path` 与 `storage.url` 均为空时仍作为嵌入式路径回退）。
 
-控制台页面与 `/api/*` 必须先登录：未登录时页面跳 `/login.html`，接口回 `401`。账号在记录库的
-`admin_user` 表，默认用户名和口令都是 `admin`，多人共用这一个账号。
+控制台页面与 `/api/*` 必须先登录：未登录时页面跳 `/login.html`，接口回 `401`。账号存储在记录库的 `admin_user` 表；表为空时自动播种默认账号 `admin`，初始口令优先取 `rover.admin.bootstrap-password`（配置时须至少 12 位），未配置时退回初始弱口令 `admin`，登录后可通过 `POST /api/auth/password` 自助改密。
 
 `rover.admin.admin-token` 与登录鉴权是两回事：它只用于 Admin 调用下游组件时发送 `X-Rover-Admin-Token`。
 生产环境建议同时启用登录，并用绑定地址、防火墙、反向代理或 VPN 限制 9090 的访问来源。
@@ -16,21 +15,32 @@ Admin API 默认与控制台同源，地址为 `http://127.0.0.1:9090`，所有�
 | GET | `/api/live?range=60\|300` | 轻量实时快照，供仪表盘轮询 |
 | GET | `/api/metrics` | Gateway 全量快照：全局 P99、路由、上游及累计拒绝/重试；使用网关配置的 `windowSeconds` |
 | GET | `/api/metrics/routes?routeId=..&range=60\|300` | 路由 × 实例窗口观测、声明版本、版本汇总及声明/观测版本对比 |
-| GET | `/api/routes` | Gateway 路由列表 |
+| GET | `/api/routes` | Gateway 路由列表与当前 `revision` |
 | POST | `/api/routes/preview` | 校验并预览候选完整路由表；请求体 `{"routes":[...]}`，不提交变更 |
 | POST | `/api/routes/targets/weight` | 修改单个目标权重；`routeId`、`serviceName`、`group`、`weight`、`revision` 与可选 `operationId` |
 | POST | `/api/routes/rollback` | 应用历史快照为新版本；`toRevision`、当前 `revision` 与可选 `operationId` |
-| POST | `/api/routes` | 新增或更新路由，请求体为路由对象 |
+| POST | `/api/routes` | 新增或更新路由，请求体为路由对象（支持 Radix Tree `hosts`/`methods`/`priority`/`conditions` 与超时字段） |
 | DELETE | `/api/routes?businessPrefix=/api/demo&revision=0` | 按业务前缀删除路由 |
 | GET | `/api/routes/operations/{operationId}` | 路由写操作记录查询：写请求超时后用同一个 `operationId` 确认是否已执行（`APPLIED` / `CONFLICT` / `REJECTED` / `FAILED` / `UNKNOWN`） |
+| GET | `/api/routes/instances/isolations` | 列出 Gateway 持久路由实例隔离状态（到期项显示为待人工核验） |
+| POST | `/api/routes/instances/isolations` | 隔离或人工核验后恢复单个路由实例（需 `MANAGE_SYSTEM` 权限与有效写许可） |
+| GET | `/api/agent/routes/instances/isolations` | Agent 侧路由实例隔离状态视图 |
+| POST | `/api/agent/routes/instances/isolations` | Agent 来源的路由实例隔离/恢复（`source=AGENT`，同需 `MANAGE_SYSTEM` 与写许可） |
+| GET | `/api/plugins` | 已注册 Gateway 路由插件目录、可复用模板及各路由挂载摘要 |
+| PUT / POST | `/api/routes/plugins` | 原子热更新单条路由的 `pluginConfigId` 与 `plugins` 编排（带乐观锁 `revision` 与可选 `operationId`；`POST` 为 `PUT` 兼容别名） |
+| GET | `/api/plugin-configs` | 读取可复用命名插件组合模板（`pluginConfigs`） |
+| PUT | `/api/plugin-configs` | 原子热更新可复用命名插件组合模板（`pluginConfigs`） |
 | GET | `/api/instances` | Nameserver 注册实例列表 |
 | GET | `/api/nameserver/metrics` | Nameserver 指标快照 |
 | GET | `/api/events` | Nameserver 最近事件 |
+| GET | `/api/logs?target=&from=&to=&type=&limit=200` | 按目标、时间区间（毫秒时间戳）与记录类型查询落盘记录库历史（`limit` 默认 200，上限 5000） |
 | GET | `/api/traces?traceId=&path=&slow=` | Gateway 请求链路记录及筛选 |
 | GET | `/api/configs` | Gateway/Nameserver 配置元数据 |
 | POST | `/api/configs` | 更新一个配置项 |
 | GET | `/api/agent/sessions` | 当前用户的会话列表 |
 | POST | `/api/agent/sessions` | 新建会话；请求体 `{"title":"..."}`，标题可选 |
+| PATCH | `/api/agent/sessions/{sessionId}` | 重命名当前用户的会话标题；请求体 `{"title":"..."}`（1~60 字符，需 `INVESTIGATE` 权限） |
+| DELETE | `/api/agent/sessions/{sessionId}` | 删除当前用户的会话及其工作台记录（需 `INVESTIGATE` 权限；存在运行中任务或未决/未核验变更时回 `409`） |
 | GET | `/api/agent/sessions/{sessionId}/workspace` | 工作台聚合视图：会话 + 对话 + 事件 + 最近任务（`limit` 默认 20，上限 100） |
 | POST | `/api/agent/sessions/{sessionId}/messages` | 发一条消息（新问题或对当前事件的追问），`202` 返回任务句柄 |
 | GET | `/api/agent/tasks/{taskId}` | 任务详情：步骤、证据与结论 |
@@ -43,15 +53,16 @@ Admin API 默认与控制台同源，地址为 `http://127.0.0.1:9090`，所有�
 | POST | `/api/agent/actions/{actionId}/reject` | 拒绝待审批变更 |
 | POST | `/api/agent/actions/{actionId}/rollback` | 对成功变更做补偿回滚并回读验证 |
 | POST | `/api/agent/actions/{actionId}/resolve` | 按原 operationId 回查结果未知的变更 |
-| GET | `/api/auth/status` | 登录态与 CSRF 令牌；免登录 |
-| POST | `/login` | 表单登录（`username`、`password`、`_csrf`）；成功 302 到 `redirect` 或 `/`，失败 302 到 `/login.html?error=1` |
+| GET | `/api/auth/status` | 登录态、权限、`writesStopped`、`usingDefaultPassword`、会话超时与 CSRF 令牌；免登录 |
+| POST | `/api/auth/password` | 当前已登录用户自助修改口令：请求体 `{"currentPassword":"...","newPassword":"..."}`（12~256 字符），成功后立即轮换 Session ID |
+| POST | `/login` | 表单登录（`username`、`password`、`_csrf`）；成功 302 到校验后的 `redirect` 或 `/`，失败 302 到 `/login.html?error=1`，触发防爆破锁定 302 到 `/login.html?locked=1` |
 | POST | `/api/logout` | 登出，成功后回 200；只认 POST |
 | GET | `/api/model/config` | 当前模型配置、生效状态与预设列表 |
 | POST | `/api/model/config` | 保存模型配置并立即生效（无需重启 Admin） |
 | POST | `/api/model/test` | 用请求体里的候选值做连接测试，不落盘 |
 | POST | `/api/model/verify` | 对当前已生效的配置做效果验证 |
 
-Agent 任务状态为 `PENDING`、`RUNNING`、`WAITING_INPUT`、`COMPLETED`、`FAILED` 或 `INTERRUPTED`（另有 `CANCELLED`）。
+Agent 任务状态为 `PENDING`、`RUNNING`、`WAITING_INPUT`、`COMPLETED`、`FAILED`、`CANCELLED` 或 `INTERRUPTED`。
 `WAITING_INPUT` 表示目标无法从问题与会话上下文确定，任务停在澄清点等待用户补充，不算执行中，也不占用会话的并发位；
 澄清提问在任务的 `clarification` 字段里，用户补充信息后由会话的下一次任务继续。
 `INTERRUPTED` 表示 Admin 在任务执行途中重启：任务没有线程在跑，但已采集的 `steps` 与 `evidence` 都还在，
@@ -59,7 +70,7 @@ Agent 任务状态为 `PENDING`、`RUNNING`、`WAITING_INPUT`、`COMPLETED`、`F
 结果包含 `summary`、`confidence`、带来源和采集时间的 `evidence`、`limitations`，以及假设验证 `hypotheses`：每条含 `id`、`statement`、
 `status`、`detail`、`sources`，其中 `status` 为 `CONFIRMED`、`REJECTED` 或 `UNKNOWN`，分别表示该假设
 被确认、排除或证据不足无法验证。配置模型后还会包含可选的 `aiAnalysis`。诊断全程只读，不会修改路由或配置；
-会话、消息、事件、任务、步骤与证据都写在记录库里，重启后仍可查询（未配 `rover.admin.log-store-path` 时退回内存，重启即清空）。
+会话、消息、事件、任务、步骤与证据都写在配置的记录库里（`rover.admin.storage.*`，默认嵌入式 SQLite WAL `./rover-logs/rover.db`，支持切换 `mysql` / `postgresql` / `h2`；`rover.admin.log-store-path` 兼容旧版路径配置），重启后仍可查询（仅当未配置任何持久化路径/URL 时才退回内存实现且重启即清空，生产模式禁止内存回退）。
 任务视图上的 `evidence` 是「本次执行已取到的全部证据」，与结论是否已产出无关：工具一返回它就在，
 结论里的 `result.evidence` 是同一批（结论说明自己建立在哪些事实上）。
 
@@ -96,6 +107,8 @@ Agent 任务状态为 `PENDING`、`RUNNING`、`WAITING_INPUT`、`COMPLETED`、`F
 
 - `POST /api/agent/sessions`：新建会话，返回 `Session`（`sessionId`、`userId`、`title`、`activeIncidentId`、`status`、时间戳、`incidentIds`）。标题留空时由第一句提问推导。
 - `GET /api/agent/sessions`：返回**当前用户**的会话列表（按创建顺序）。
+- `PATCH /api/agent/sessions/{sessionId}`：重命名当前用户的会话标题（请求体 `{"title":"..."}`，去空白后长度 1~60 字符，需 `INVESTIGATE` 权限）。标题为空或超长回 `400`（`BAD_REQUEST`），会话不属于当前用户回 `404`，成功回 `200` 与更新后的 `Session` 并记 `SESSION_RENAMED` 审计。
+- `DELETE /api/agent/sessions/{sessionId}`：删除当前用户的会话并级联清理下属工作台记录（消息、事件、任务），同时保留独立执行审计（需 `INVESTIGATE` 权限，记 `SESSION_DELETED`）。会话不属于当前用户回 `404`；触发删除保护时回 `409`（错误码 `SESSION_TASK_RUNNING`、`SESSION_HAS_PENDING_ACTIONS`、`SESSION_HAS_UNVERIFIED_ACTIONS`、`SESSION_HAS_PENDING_CONFIG_ACTIONS` 或 `SESSION_DELETE_CONFLICT`）。
 - `POST /api/agent/sessions/{sessionId}/messages`：请求体只有 `message` 必填：
 
 | 字段 | 说明 |
@@ -243,11 +256,14 @@ POST 不传操作号时 Admin 代为生成。删除接口需要前缀与 revisio
 
 ## 鉴权、会话与 CSRF
 
-- 免登录路径：`/login.html`、`POST /login`、`/api/auth/status`，以及静态资源 `/css/**`、`/js/**`、`/vendor/**`、`/images/**`、`/favicon.svg`、`/error`。
+- 免登录路径：`/login.html`、`POST /login`、`/api/auth/status`，静态资源 `/css/**`、`/js/**`、`/vendor/**`、`/images/**`、`/favicon.svg`、`/favicon.ico`、`/error`，以及 Actuator 探活与指标端点 `/actuator/health`、`/actuator/health/**`、`/actuator/prometheus`（其余 Actuator 端点须登录）。
 - 未登录时的差别：`/api/*` 回 `401` 与 `{"code":401,"message":"请先登录控制台"}`；页面请求 302 到 `/login.html`。
-- 写请求（POST/PUT/DELETE）必须带 CSRF 头 `X-XSRF-TOKEN`，令牌取自 `XSRF-TOKEN` cookie（`GET /api/auth/status` 会顺手把 cookie 铺上，也可直接读该接口的 `csrfToken` 字段）；缺失或不匹配回 `403`。
+- `GET /api/auth/status` 返回 `authEnabled`、`authenticated`、`username`、`permissions`、`writesStopped`、`usingDefaultPassword`、`csrfToken`、`csrfHeaderName`、`csrfParameterName` 与 `sessionTimeoutSeconds`。
+- 写请求（`POST` / `PUT` / `PATCH` / `DELETE`）必须带 CSRF 头 `X-XSRF-TOKEN`，令牌取自 `XSRF-TOKEN` cookie（`GET /api/auth/status` 会顺手把 cookie 铺上，也可直接读该接口的 `csrfToken` 字段）；缺失或不匹配回 `403`。
 - 登录成功后 Spring Security 会**轮换** CSRF 令牌，因此调用方每次写请求都应从 cookie 现读令牌，不要缓存。
-- 登录失败统一 302 到 `/login.html?error=1`，不区分用户不存在还是口令错误。默认账号口令都是 `admin`。
+- 初始口令与自助改密：`admin_user` 为空时，Admin 优先使用 `rover.admin.bootstrap-password`（`ROVER_ADMIN_BOOTSTRAP_PASSWORD`，配置时须至少 12 位）播种 `admin` 账号，未配置时回退默认弱口令 `admin`（此时 `/api/auth/status` 返回 `usingDefaultPassword: true`）。已登录用户可调用 `POST /api/auth/password` 提交 `{"currentPassword":"...","newPassword":"..."}` 自助改密（新口令 12~256 字符，不能为 `admin` 或与当前口令相同），成功后立即轮换 Session ID 并落 `PASSWORD_CHANGED` 审计。
+- 登录防爆破限流（`LoginRateLimiter`）：按「来源 IP + 规范化用户名」在滑动窗口内计数（默认 5 分钟内失败 10 次触发锁定）。普通登录失败统一 302 到 `/login.html?error=1`（不区分账号不存在或口令错误）；达到锁定阈值后 `POST /login` 直接 302 到 `/login.html?locked=1` 直至窗口过期。
+- 响应安全头与开放重定向防护：控制台响应默认附加 `X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `Content-Security-Policy`（含 `default-src 'self'`、`frame-ancestors 'none'`、`base-uri 'self'`、`form-action 'self'`）。登录后的 `redirect` 参数仅接受单斜杠开头的站内相对路径，拒绝 `//`、反斜杠 `\`（防 WHATWG URL `/\evil.com` 绕过）与控制字符。
 - 会话 cookie 名为 `ROVERADMIN_SESSION`（HttpOnly、SameSite=Strict），超时取 `server.servlet.session.timeout`（默认 30 分钟，以 `GET /api/auth/status` 的 `sessionTimeoutSeconds` 为准）；登录成功会更换 session id。
 - 登出只认 `POST /api/logout`：GET 登出无法被 CSRF 保护，恶意页面可以借浏览器把操作者踢下线。
 - SSE 接口 `GET /api/agent/tasks/{taskId}/events` 未登录同样回 `401`。浏览器 `EventSource` 无法附加自定义请求头，
@@ -327,7 +343,7 @@ curl -N -b "$jar" "http://127.0.0.1:9090/api/agent/tasks/<taskId>/events"
 ## 响应与错误
 
 - 成功响应为 JSON。配置更新至少返回 `component`、`key` 和 `message`，部分配置会附带 `payload`。
-- 未登录访问 `/api/*` 回 `401` + `{"code":401,"message":"请先登录控制台"}`；写请求缺 CSRF 头回 `403`；登录失败次数超限时 `POST /login` 回 `429`。
+- 未登录访问 `/api/*` 回 `401` + `{"code":401,"message":"请先登录控制台"}`；写请求缺 CSRF 头回 `403`；触发登录防爆破锁定时 `POST /login` 302 重定向到 `/login.html?locked=1`；Agent 任务容量或队列已满时 `POST /api/agent/sessions/{sessionId}/messages` 回 `429`（`TASK_BUSY`）。
 - 下游组件返回客户端错误时，Admin 原样透传状态码与原始 `message`（例如路由版本冲突仍是 `409`，文案来自下游）；
   只有完全拿不到下游响应（连接失败或超时）才回 `502` + 通用文案，并记一条 WARN 日志。
 - 指标聚合接口在旧版本组件缺少指标端点时，会返回包含 `error` 的结构化 JSON，而不是让整个仪表盘崩溃。

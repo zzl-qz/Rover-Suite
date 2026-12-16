@@ -14,19 +14,37 @@ mvn -pl rover-admin spring-boot:run
 
 Default URL: `http://127.0.0.1:9090/`. In production, copy
 `rover-admin/src/main/resources/application.yml` to a protected external
-configuration and set the Gateway/Nameserver management URLs and a non-empty
-`rover.admin.admin-token`.
+configuration and set the Gateway/Nameserver management URLs, a non-empty
+`rover.admin.admin-token`, `rover.admin.bootstrap-password` (or change the initial
+password immediately after login), and `rover.admin.storage.*` if switching from
+the default embedded SQLite database to MySQL or PostgreSQL.
 
-The Agent Workbench is a three-column layout: the session list on the left, the multi-turn conversation and
-investigation progress in the middle, and the active incident context on the right. The main input is a single natural
-language box (e.g. "why does /api/demo/tt fail?"); the collapsible "advanced context" lets you pin route / service /
-instance and a time range, all optional. Later questions in the same session are treated as follow-ups on the active
-incident ("why are there no instances?", "what about yesterday?"), and a new incident opens only when the target
-changes. Sessions, messages, incidents, tasks, steps, and evidence are written to the record store and **survive a
-restart**: a historical session can be reopened as-is and a follow-up continues on its incident. A task that was still
-running is marked "interrupted" with its latest safe resume point, and the steps and evidence it had already collected
-stay readable. Only with no record store path configured (`rover.admin.log-store-path` blank) does the agent fall back
-to in-memory storage.
+The console uses a framed-sheet control-panel layout with grouped navigation
+(Observability & Diagnostics, Traffic & Governance, AI & System). The Agent
+Workbench is a three-column layout: the session list on the left (grouped by
+Today / Yesterday / Earlier, with **session search**, **inline session rename**,
+and **guarded session delete**), the multi-turn conversation and investigation
+progress in the middle (empty-state **dynamic prompt cards** generated from live
+Gateway routes and registered services), and a **tabbed Inspector** on the right
+(**Inspect** for active incident context, evidence, and change cards; **Operations**
+for real `storageType` (`SQLITE` / `MYSQL` / `POSTGRESQL` / `H2` / `MEMORY`),
+schema version, write-stop / two-admin resume, and reconciliation; **Autonomy**
+for pre-authorized policies and shadow certifications). The main input is a
+single natural language box (e.g. "why does /api/demo/tt fail?"); the
+collapsible "advanced context" lets you pin route / service / instance and a
+time range, all optional. Later questions in the same session are treated as
+follow-ups on the active incident ("why are there no instances?", "what about
+yesterday?"), and a new incident opens only when the target changes. Sessions,
+messages, incidents, tasks, steps, and evidence are written to the configured
+record store (`rover.admin.storage.*`, defaulting to embedded SQLite WAL at
+`./rover-logs/rover.db` and switchable to `mysql` / `postgresql` / `h2`;
+`rover.admin.log-store-path` remains supported as the legacy embedded path
+fallback) and **survive a restart**: a historical session can be reopened as-is
+and a follow-up continues on its incident. A task that was still running is
+marked "interrupted" with its latest safe resume point, and the steps and
+evidence it had already collected stay readable. Only when no persistent storage
+path or URL is configured does the agent fall back to in-memory storage
+(disallowed in production mode).
 
 Human conversations require an available model. Without one, the workbench reports the limitation rather than
 inventing an answer. Alert investigations can still use the rule-based graph and retain their steps, evidence, and
@@ -73,7 +91,7 @@ values in the external Spring configuration; changes take effect after restart:
 | `rover.agent.limits.max-model-calls` | `20` | Maximum model requests per task, including retries |
 | `rover.agent.limits.max-output-tokens` | `4096` | Maximum output per model request; streamed reasoning is included in local accounting |
 | `rover.agent.limits.max-total-tokens` | `100000` | Task budget for cumulative input and output, including repeated conversation history and tool results |
-| `rover.agent.limits.task-timeout-seconds` | `180` | Total time from Worker execution start; incoming stream chunks do not extend it |
+| `rover.agent.limits.task-timeout-seconds` | `300` | Total time from Worker execution start; incoming stream chunks do not extend it |
 | `rover.agent.limits.max-repeated-tool-results` | `3` | Stop when the same tool and JSON arguments return the same result this many times in a row for that argument set |
 
 Input is estimated before each request using the local tokenizer; streamed output
@@ -89,19 +107,38 @@ replace the terminal state. Cancelling a request stops local execution; a provid
 may continue work already accepted, and blocking tools must cooperate with
 interruption or enforce their own IO timeouts.
 
-## First login
+## First login and security hardening
 
-The console stops on the login page. The default username and password are both
-`admin`, and everyone shares that one account. It is stored in the `admin_user`
-table of the same H2 file as the record store, and the default row is written
-only when the table is empty.
+The console stops on the login page. Accounts live in the `admin_user` table of
+the same database used by the record store (default embedded SQLite WAL at
+`./rover-logs/rover.db`, configurable to `mysql`, `postgresql` (alias `pg`), or
+`h2` via `rover.admin.storage.*`). When `admin_user` is empty on first boot,
+Admin seeds the default `admin` account using `rover.admin.bootstrap-password`
+(`ROVER_ADMIN_BOOTSTRAP_PASSWORD`, at least 12 characters if set) or falls back
+to the initial password `admin`. Existing rows are never overwritten on restart.
 
-Other behavior:
+If the default password `admin` is still in use, the dashboard displays a
+high-risk **SRE security posture banner** (`usingDefaultPassword`) with a
+one-click button to open the **self-service password change modal** (also
+available anytime via the "Change password" button in the sidebar footer).
+Submitting the form calls `POST /api/auth/password` (12–256 characters,
+rejecting `admin` or the current password), immediately rotates the Session ID,
+and records an audit entry.
 
-- Login page: `/login.html`; session timeout is 30 minutes.
+Other security behavior:
+
+- Login page: `/login.html`; session cookie is `ROVERADMIN_SESSION` (`HttpOnly`, `SameSite=Strict`), session timeout is 30 minutes.
 - Logout is `POST /api/logout` only (a GET logout cannot be CSRF-protected, so
   it is not supported).
-- After the failure limit is reached from one source, `POST /login` returns `429`.
+- Brute-force login rate limiting (`LoginRateLimiter`): tracks failed attempts per
+  `IP + normalized username` over a 5-minute sliding window (default limit: 10
+  failures). Once locked, `POST /login` redirects `302` to `/login.html?locked=1`
+  until the window expires.
+- Security response headers & open-redirect protection: Admin sends
+  `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, and `Content-Security-Policy`
+  (`frame-ancestors 'none'`, `default-src 'self'`, etc.), and blocks protocol-relative
+  (`//`) and backslash (`\`) bypasses on the post-login `redirect` parameter.
 
 Windows has no POSIX file permissions, so you can harden the model
 configuration file by removing inherited permissions and granting only the
@@ -113,11 +150,13 @@ icacls "<file>" /inheritance:r /grant:r "%USERNAME%:F"
 
 ## Agent HTTP API
 
-All Agent endpoints require sign-in, and POST requests require a CSRF token. The main endpoints are:
+All Agent endpoints require sign-in, and write requests (`POST` / `PATCH` / `DELETE`) require a CSRF token. The main endpoints are:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | POST | `/api/agent/sessions` | Create a conversation |
+| PATCH | `/api/agent/sessions/{sessionId}` | Rename a session owned by the current user (1–60 chars) |
+| DELETE | `/api/agent/sessions/{sessionId}` | Delete a session owned by the current user (guarded when tasks/actions are active) |
 | POST | `/api/agent/sessions/{sessionId}/messages` | Submit a question or follow-up; returns a task handle with 202 |
 | GET | `/api/agent/sessions/{sessionId}/workspace` | Read the conversation, incident, and recent task |
 | GET | `/api/agent/tasks/{taskId}` | Read task steps, evidence, and conclusion |
@@ -201,14 +240,15 @@ effect verification.
 
 | Page | Purpose |
 | --- | --- |
-| Dashboard | QPS, latency, status codes, in-flight requests, JVM and registry overview |
+| Dashboard | Live QPS, latency, status codes, in-flight requests, JVM/registry overview, SRE security posture banner, live pause/resume toggle, and quick navigation strip |
 | Metric diagnostics | Full Gateway snapshot plus route, version and upstream instance observations |
-| Request tracing | Sampled Gateway request timelines |
-| Routes | Create, update and delete routes |
-| Instances | Registered Nameserver instances and health |
-| Recent events | Registration, removal, health and push events |
-| Configuration | Runtime Gateway/Nameserver settings |
-| Agent Workbench | Conversations and evidence-based investigation; version-weight proposals require human approval |
+| Request tracing | Sampled Gateway request timelines with search/filter |
+| Recent events | Registration, removal, health and push events with type/service filters |
+| Routes | Radix Tree route management, gray-release weights, route-plugin drawer, instance isolations, and keyword search |
+| Plugin center (`plugins`) | Registered route-plugin catalog ordered by execution priority, source filter (`BUILTIN`/`SPI`/`CUSTOM`), mounted route jumps, and reusable `pluginConfigs` templates |
+| Instances | Registered Nameserver instances, search & unhealthy-only filter, and multi-language HTTP SDK onboarding guide (`curl` / Python / Node.js / Go) |
+| Agent Workbench | Multi-turn conversations, session search/rename/delete, dynamic empty-state prompts, tabbed Inspector (Inspect / Operations / Autonomy) with real `storageType`, and human-approved changes |
+| Configuration | Runtime Gateway/Nameserver settings with hot-reload indicators |
 | Model configuration | Vendor/key or custom model configuration, applied without restart |
 
 ## Screenshots and quick orientation
@@ -224,7 +264,12 @@ not production traffic. The Agent and model pages show the real state with no ex
 The dashboard separates **instant** values (the previous full second), **near
 window** values (the selected 1m/5m window), and **cumulative/process** values
 (JVM, CPU, threads, GC and uptime). The QPS axis follows the observed peak; it
-is not a Gateway capacity limit.
+is not a Gateway capacity limit. The top bar provides a **live pause / resume**
+toggle (`暂停` / `继续`) to freeze charts while inspecting spikes, and an **SRE
+security posture banner** surfaces actionable checks (default weak password with
+one-click password change modal, production write-stop state, missing
+Gateway/Nameserver `adminToken`, Nameserver Client API without protocol token,
+and unhealthy registered instances).
 
 ![Admin process and environment](images/admin/02-dashboard-process.jpg)
 
@@ -250,11 +295,22 @@ that owns the largest share of total time.
 
 ![Route list](images/admin/05-routes-list.jpg)
 
-The route list shows `businessPrefix`, the versioned targets and their weights,
-static targets and `stripPrefix`. Saving applies the update to Gateway and
-persists it. Check for overlapping prefixes before changing a route.
+The route list supports keyword search (by route ID, prefix, host, HTTP method,
+target service/group, static URL, template ID, or mounted plugin) and displays
+`businessPrefix` with Radix metadata badges (`P<priority>`, HTTP methods, host
+patterns), versioned or static targets, `stripPrefix`, and bound plugin
+templates / mounted plugins. Saving applies the update to Gateway and persists
+it. Check for overlapping prefixes before changing a route.
 
 ![Route editor](images/admin/06-route-editor.jpg)
+
+The route editor drawer exposes Radix Tree multi-dimensional matching fields:
+`businessPrefix` (supporting `:param` and `*wildcard` path patterns), `hosts`
+(comma-separated domains including wildcards such as `*.svc.local`), `methods`
+(HTTP method toggles, blank matches all), and `priority` (explicit integer
+priority; higher wins, default `0`). Existing route-level `conditions`,
+`requestTimeoutMillis`, `streamIdleTimeoutSeconds`, `pluginConfigId`, and
+`plugins` fields are preserved when saving through the editor.
 
 In dynamic discovery, pick registry or static address first. Registry routes use
 a `targets` list of `{serviceName, group, weight}` — here the registry's `group`
@@ -270,6 +326,38 @@ Before saving, the editor previews the per-route diff (`ADDED` / `REMOVED` /
 `MODIFIED`). Every save sends the `revision` it last read; if someone else changed
 the routes first, Gateway returns `409`, the page refreshes to the latest
 revision and asks you to save again instead of silently overwriting.
+
+Click **Orchestrate plugins** (`编排插件`) on any route row to open the dedicated
+**Route Plugins drawer** (`PUT /api/routes/plugins`):
+
+- Bind an optional reusable template (`pluginConfigId`) and preview which
+  template plugins are inherited or overridden inline;
+- Add plugins from the **12 built-in presets** (`mock-response`, `ip-restriction`,
+  `waf`, `cors`, `fault-injection`, `key-auth`, `jwt-auth`, `ext-plugin-pre-req`,
+  `rate-limit`, `header-rewrite`, `response-rewrite`, `traffic-mirror`) or enter
+  a custom SPI plugin name;
+- Toggle `_disabled` to pause a plugin without deleting its configuration,
+  override `_priority`, and format/validate JSON syntax on the client before
+  submitting;
+- On `409` revision conflict, the console automatically refreshes routes and
+  plugin catalogs so you do not overwrite concurrent edits; on network timeout
+  it reconciles via the same `operationId`.
+
+### Plugin center
+
+Open **Plugin center** (`插件中心`) in the sidebar to inspect all registered
+Gateway route plugins (`GET /api/plugins`) and manage reusable plugin templates
+(`GET/PUT /api/plugin-configs`).
+
+- **Registered plugin catalog**: displays a priority execution pipeline strip
+  (smaller priority runs earlier), keyword search, source filter chips (`ALL`,
+  `BUILTIN`, `SPI`, `CUSTOM`), and mounted route counts with one-click jumps to
+  the corresponding route row.
+- **Reusable plugin templates (`pluginConfigs`)**: create, edit, and hot-reload
+  shared plugin bundles (for example, a common `cors` + `rate-limit` + `jwt-auth`
+  policy) using the same 12 presets, `_disabled` / `_priority` controls, and
+  client-side JSON validation. Updating a template immediately takes effect on
+  all routes referencing that `pluginConfigId`. See [Route Plugins Guide (Chinese)](./ROUTE_PLUGINS.zh-CN.md).
 
 ### Metric diagnostics and version metrics
 
@@ -313,8 +401,13 @@ conservative upper bound), not the version's true p95.
 ![Instances](images/admin/07-instances.jpg)
 
 Check service name, instance address, group, health, ephemeral status, weight,
-last heartbeat and idle time. When Gateway cannot find a service, verify this
-page before debugging the route.
+last heartbeat and idle time. Filter instances by keyword (service, instance ID,
+`host:port`, group) or toggle the **unhealthy-only** filter, and click an
+instance address to copy `host:port`. Expand the **multi-language SDK onboarding
+guide** on this page to copy ready-to-run registration, heartbeat, and discovery
+snippets for `curl`, Python, Node.js, and Go pre-filled with the current
+Nameserver manage port and authentication header setup. When Gateway cannot find
+a service, verify this page before debugging the route.
 
 ### Recent events
 
@@ -358,8 +451,15 @@ use milliseconds.
 
 ![Agent Workbench](images/admin/13-agent-workbench.jpg)
 
-The workbench retains conversation and investigation context and reports when no model is available. With a model,
-it can query real management snapshots and file pending version-weight changes. Approval, rejection, rollback, and
+The workbench retains conversation and investigation context across restarts,
+provides session search plus inline rename (`PATCH /api/agent/sessions/{sessionId}`)
+and guarded delete (`DELETE /api/agent/sessions/{sessionId}`), generates dynamic
+empty-state prompt suggestions from live Gateway routes and registered services,
+and organizes the right-hand Inspector into tabs (**Inspect** / **Operations** /
+**Autonomy**) with the Operations tab reporting the live `storageType`
+(`SQLITE` / `MYSQL` / `POSTGRESQL` / `H2` / `MEMORY`). It reports clearly when
+no model is available; with a model, it can query real management snapshots and
+file pending version-weight changes. Approval, rejection, rollback, and
 result-confirmation boundaries are documented in the [Admin API](./admin-api.md).
 
 ![Model configuration](images/admin/14-model-config.jpg)

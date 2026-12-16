@@ -11,29 +11,31 @@ Rover-Admin 是可选的同源静态控制台。它不保存 Gateway 或 Nameser
 mvn -pl rover-admin spring-boot:run
 ```
 
-默认地址：`http://127.0.0.1:9090/`。生产环境请复制 `rover-admin/src/main/resources/application.yml` 到受保护
-的外部配置，并设置 Gateway、Nameserver 管理地址和非空 `rover.admin.admin-token`。
+默认地址：`http://127.0.0.1:9090/`。生产环境请复制 `rover-admin/src/main/resources/application.yml` 到受保护的外部配置，设置 Gateway、Nameserver 管理地址、非空 `rover.admin.admin-token` 与 `rover.admin.bootstrap-password`（或在首次登录后立即改密）；如需从默认嵌入式 SQLite 切换到 MySQL / PostgreSQL，一并配置 `rover.admin.storage.*`。
+
+控制台采用全新 framed-sheet 控制面板布局，侧栏按「观测与诊断」「流量与治理」「智能与系统」三组收口。
 
 ## 页面
 
 | 页面 | 用途 |
 | --- | --- |
-| 仪表盘 | QPS、延迟、状态码、在途请求、JVM 和 Nameserver 概览 |
+| 仪表盘 | 瞬时与近窗 QPS、延迟、状态码、在途请求、JVM/Nameserver 概览、SRE 安全姿态横幅、实时暂停/继续与快捷入口 |
 | 指标诊断 | Gateway 全量快照，以及路由下的版本和上游实例观测 |
-| 请求追踪 | 查看 Gateway 已采样的请求时间线 |
-| 路由管理 | 新增、修改和删除路由 |
-| 实例管理 | 查看 Nameserver 注册实例及健康状态 |
-| 最近事件 | 查看注册、注销、推送和剔除事件 |
+| 请求追踪 | 查看 Gateway 已采样的请求时间线并按条件筛选 |
+| 最近事件 | 按类型与服务筛选注册、注销、推送和剔除事件 |
+| 路由管理 | Radix Tree 多维路由编辑、灰度权重、路由插件编排抽屉、实例隔离与关键字搜索 |
+| 插件中心（`plugins`） | 已注册路由插件目录与执行优先级管线、来源筛选（`BUILTIN`/`SPI`/`CUSTOM`）、挂载路由直达与可复用 `pluginConfigs` 模板热更新 |
+| 实例管理 | 查看 Nameserver 注册实例、搜索与「仅看不健康」筛选，以及 `curl` / Python / Node.js / Go 多语言 SDK 接入引导 |
+| Agent 工作台 | 三栏工作台：左侧会话搜索/行内重命名/受保护删除、中间多轮对话与基于真实路由/服务的动态提示词、右侧标签化 Inspector（调查 / 接管 / 自动策略，展示真实 `storageType`） |
 | 配置管理 | 修改支持热更新的 Gateway/Nameserver 配置 |
 | 模型配置 | 选择厂商、配置密钥或自定义模型，保存后立即生效 |
-| Agent 工作台 | 三栏工作台：左侧会话列表、中间多轮对话与调查进度、右侧当前事件上下文；只读采集路由、实例、指标、追踪、配置与注册事件证据，展示假设验证过程与结论，可选 AI 解读（实时流式显示） |
 
-Agent 工作台主输入框只要求用自然语言描述问题（如「为什么 /api/demo/tt 调用失败？」），
-不再强制先填路径；「高级上下文」折叠区可以手工指定 route / service / instance 与时间范围，全部可选。
+Agent 工作台采用三栏布局：左侧会话栏按「今天 / 昨天 / 更早」分组，支持**会话搜索**、**行内重命名**（`PATCH /api/agent/sessions/{sessionId}`，1~60 字符）和**受保护删除**（`DELETE /api/agent/sessions/{sessionId}`，存在在跑任务或未决/未核验变更时拒绝删除）；中间对话区在空态基于当前 Gateway 真实路由与注册服务生成**动态提示词卡片**，主输入框只需用自然语言描述问题（如「为什么 /api/demo/tt 调用失败？」），「高级上下文」折叠区可手工指定 route / service / instance 与时间范围；右侧采用**标签化 Inspector**（「调查」展示当前事件上下文、证据与变更卡；「接管」展示真实 `storageType`（`SQLITE` / `MYSQL` / `POSTGRESQL` / `H2` / `MEMORY`）、Schema 版本、紧急停写/双人恢复审批与对账队列；「自动策略」管理预授权策略与影子认证）。
+
 同一个会话里的后续提问会作为追问落在当前事件上（「为什么没有实例？」「那昨天呢？」），
-目标发生变化时才另开事件。会话、消息、事件、任务、步骤与证据都写在记录库里，**重启后还在**：历史会话可以直接打开回看，
+目标发生变化时才另开事件。会话、消息、事件、任务、步骤与证据都写在配置的记录库里（`rover.admin.storage.*`，默认嵌入式 SQLite WAL `./rover-logs/rover.db`，支持无缝切换 `mysql` / `postgresql` / `h2`；`rover.admin.log-store-path` 兼容旧版路径配置），**重启后还在**：历史会话可以直接打开回看，
 接着追问会沿用当时的事件。重启时仍在执行的任务会被标成「已中断」并写明最近的安全恢复点，
-已经取到的步骤与证据照旧可查，不会变成一片空白。只有没配记录库路径（`rover.admin.log-store-path` 留空）时才退回内存实现，重启即清空。
+已经取到的步骤与证据照旧可查，不会变成一片空白。仅当未配置任何持久化路径或 URL 时才退回内存实现（生产模式禁止内存回退）。
 
 人工对话需要可用模型；未配置或不可用时会明确提示，不编造诊断。告警调查链仍可使用规则诊断，保留步骤、证据与局限说明。首次启动可用以下环境变量配置模型：
 
@@ -54,16 +56,18 @@ Agent 工作台主输入框只要求用自然语言描述问题（如「为什�
 调查跑完时结论会作为一条 Agent 回复落进会话，气泡优先显示模型解读（任务结果里的 `aiAnalysis`），
 没有解读时退回规则结论；「已开始 / 已继续调查…」这类受理播报只留在过程里，不再占着答案的位置。
 
-## 首次登录
+## 首次登录与安全加固
 
-打开控制台会先停在登录页。默认用户名和口令都是 `admin`，多人共用这一个账号。
-账号在记录库同一份 H2 的 `admin_user` 表里，只有这张表还是空的时候才会写入默认账号。库里已经有账号时，重启不会把口令改回去。
+打开控制台会先停在登录页。账号存储在记录库同一份数据库的 `admin_user` 表里（默认嵌入式 SQLite WAL，路径 `./rover-logs/rover.db`，支持通过 `rover.admin.storage.*` 切换 `mysql` / `postgresql`（别名 `pg`） / `h2`）。只有 `admin_user` 表还是空的时候才会播种默认账号 `admin`：若配置了 `rover.admin.bootstrap-password`（`ROVER_ADMIN_BOOTSTRAP_PASSWORD`，至少 12 位）则以此为初始口令，否则回退为默认口令 `admin`。库里已经有账号时，重启不会把口令改回去。
 
-其他行为：
+当控制台仍在使用默认弱口令 `admin` 时，仪表盘顶部会展示高风险 **SRE 安全姿态横幅**（依据 `/api/auth/status` 的 `usingDefaultPassword` 字段），并提供一键入口打开**自助改密弹窗**（也可随时点击左侧栏底部的「改密」按钮进入）。提交后调用 `POST /api/auth/password`（新口令 12~256 字符，禁止与默认口令或当前口令相同），修改成功后立即轮换 Session ID 并记录审计日志。
 
-- 登录页：`/login.html`；会话超时 30 分钟。
+其他安全行为：
+
+- 登录页：`/login.html`；会话 Cookie 为 `ROVERADMIN_SESSION`（`HttpOnly`、`SameSite=Strict`），会话超时默认 30 分钟。
 - 登出只认 `POST /api/logout`（GET 登出无法被 CSRF 保护，故不支持）。
-- 同一来源连续失败达到上限后，`POST /login` 直接回 `429`。
+- 登录防爆破限流（`LoginRateLimiter`）：按「来源 IP + 规范化用户名」在 5 分钟滑动窗口内累计失败次数（默认 10 次触发锁定），锁定期间 `POST /login` 直接 302 重定向到 `/login.html?locked=1`。
+- 响应安全头与开放重定向防护：响应统一输出 `X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `Content-Security-Policy`（含 `frame-ancestors 'none'`、`default-src 'self'` 等），并拦截登录后 `redirect` 参数中的 `//` 与反斜杠 `\` 绕过。
 
 Windows 上没有 POSIX 文件权限，可用下面命令去掉继承权限并只授予当前用户，加固模型配置文件：
 
@@ -73,12 +77,12 @@ icacls "<file>" /inheritance:r /grant:r "%USERNAME%:F"
 
 ## Agent 接口与执行限制
 
-人工提问使用 `POST /api/agent/sessions/{sessionId}/messages`；任务详情、SSE、取消和告警接入等契约见
+人工提问使用 `POST /api/agent/sessions/{sessionId}/messages`，会话重命名与删除使用 `PATCH/DELETE /api/agent/sessions/{sessionId}`；任务详情、SSE、取消和告警接入等契约见
 [Admin API](./admin-api.zh-CN.md)。待审批变更只支持版本权重调整：先核对改前/改后与影响，再人工批准或拒绝。
 批准后同步预检、提交与回读；成功后可补偿回滚。结果未知时先确认原操作结果，不能盲目重复批准。
 
 每个任务共用模型调用、Token、总时限和重复工具结果预算，默认分别为 20 次模型调用、每次 4096 输出 Token、
-累计 100000 Token、180 秒，以及同一工具参数连续 3 次相同结果。预算耗尽会停止任务并保留已收集证据；
+累计 100000 Token、**300 秒**（`rover.agent.limits.task-timeout-seconds`），以及同一工具参数连续 3 次相同结果。预算耗尽会停止任务并保留已收集证据；
 完整配置项见 [配置项参考](./configuration-reference.zh-CN.md)。
 
 ## 模型配置
@@ -142,7 +146,7 @@ icacls "<file>" /inheritance:r /grant:r "%USERNAME%:F"
 - **近窗**：最近 1 分钟或 5 分钟的 QPS、延迟、状态码、路由 Top 和错误。
 - **累计/进程**：JVM 堆、CPU、线程、GC、运行时长和进程号。
 
-QPS 曲线的纵轴会按实际峰值自动调整，它不是 Gateway 的容量上限。状态码图用于区分正常响应、客户端问题和 Gateway / 上游问题。
+QPS 曲线的纵轴会按实际峰值自动调整，它不是 Gateway 的容量上限。状态码图用于区分正常响应、客户端问题和 Gateway / 上游问题。顶栏支持**实时暂停/继续**（冻结图表便于排查毛刺），仪表盘顶部还内置 **SRE 安全姿态横幅**，自动提示默认弱口令（带一键改密弹窗）、生产停写状态、Gateway/Nameserver 未配 `adminToken`、Nameserver HTTP Client API 未配协议 token 及不健康注册实例（带一键跳转筛选）。
 
 ![Admin 仪表盘进程与环境](images/admin/02-dashboard-process.jpg)
 
@@ -165,13 +169,13 @@ Gateway 的记录和内存开销也越大。
 
 ![路由列表](images/admin/05-routes-list.jpg)
 
-路由列表展示 `businessPrefix`、版本目标及其权重、静态目标和 `stripPrefix`。保存后会请求 Gateway 热更新并落盘；
-修改前应确认前缀不会与其他路由重叠。
+路由列表支持关键字搜索（按路由 ID、前缀、域名、HTTP 方法、目标服务/分组、静态地址、模板 ID 或已挂载插件筛选），展示 `businessPrefix` 及 Radix 元信息标签（`P<priority>`、HTTP 方法、Host 规则）、版本目标及其权重、静态目标、`stripPrefix` 与插件编排摘要。保存后会请求 Gateway 热更新并落盘；修改前应确认前缀不会与其他路由重叠。
 
 ![路由编辑抽屉](images/admin/06-route-editor.jpg)
 
-编辑时最重要的是：
+编辑抽屉支持 Radix Tree 多维路由字段与上游目标配置：
 
+- **Radix Tree 多维匹配字段**：`businessPrefix`（支持 `:param` 参数段与 `*wildcard` 通配符）、`hosts`（域名匹配，逗号分隔，支持 `*.svc.local` 通配域名）、`methods`（HTTP 方法多选，留空匹配全部）和 `priority`（显式优先级整数，数值越大越优先，留空默认 `0`）。路由上已有的 `conditions`、`requestTimeoutMillis`、`streamIdleTimeoutSeconds`、`pluginConfigId` 与 `plugins` 字段在抽屉保存时会自动保留，不会被覆盖清空。
 - 动态发现时先选「注册中心」或「静态地址」。选注册中心填 `targets`，每项是 `{serviceName, group, weight}`：
   这里复用注册中心的 `group`（通用业务分组）作为灰度维度，`weight: 0` 表示暂停该版本而不删掉它；
   同一条路由的所有 target 必须同一个 `serviceName`。
@@ -183,6 +187,20 @@ Gateway 的记录和内存开销也越大。
 
 保存前编辑器会先预览逐条差异（`ADDED` / `REMOVED` / `MODIFIED`）。每次保存都带上它读到的 `revision`；
 如果别人先改了路由，Gateway 返回 `409`，页面会刷新到最新 `revision` 并要求重新保存，而不是静默覆盖。
+
+点击路由行的「编排插件」按钮可打开独立的**路由插件抽屉**（调用 `PUT /api/routes/plugins`）：
+
+- 可绑定可复用插件模板（`pluginConfigId`），并实时预览模板内继承/被行内覆盖的插件清单；
+- 支持从 **12 个内置插件预设**（`mock-response`、`ip-restriction`、`waf`、`cors`、`fault-injection`、`key-auth`、`jwt-auth`、`ext-plugin-pre-req`、`rate-limit`、`header-rewrite`、`response-rewrite`、`traffic-mirror`）一键添加，也可输入自定义 SPI 插件名；
+- 支持单个插件的 `_disabled` 临时停用开关、`_priority` 优先级覆盖，以及提交前的前端 JSON 语法校验与格式化；
+- 遇到 `409` 版本冲突时自动刷新路由表与插件目录，防止覆盖并发修改；超时后按同一 `operationId` 自动回查对账。
+
+### 3.0.1 插件中心（`plugins`）
+
+从侧栏进入「插件中心」可查看 Gateway 已注册的全部路由插件（`GET /api/plugins`）并管理可复用插件组合模板（`GET/PUT /api/plugin-configs`）：
+
+- **已注册插件目录**：顶部展示按默认优先级从小到大排列的执行管线，支持关键字搜索与来源筛选（`全部来源` / `BUILTIN` / `SPI` / `CUSTOM`），并列出每款插件已挂载的路由数量与一键跳转按钮。
+- **可复用插件模板（`pluginConfigs`）**：支持新增、编辑与热更新公共插件组合（如 `CORS + 限流 + JWT 鉴权`），复用 12 款插件预设、`_disabled`/`_priority` 与前端 JSON 校验；保存后立即对所有引用该模板的路由生效。详见 [路由插件手册](./ROUTE_PLUGINS.zh-CN.md)。
 
 ### 3.1 指标诊断与版本指标
 
@@ -213,8 +231,7 @@ Gateway 的记录和内存开销也越大。
 
 ![实例管理](images/admin/07-instances.jpg)
 
-实例页展示服务名、实例 ID、地址、分组、健康状态、临时实例、权重、最近心跳和空闲时间。Gateway 找不到服务时，先在这里
-确认实例是否存在且健康，再检查路由和服务名是否一致。
+实例页展示服务名、实例 ID、地址、分组、健康状态、临时实例、权重、最近心跳和空闲时间，支持关键字搜索（服务名、实例 ID、`host:port`、分组）、「仅看不健康」筛选与一键复制实例地址。页面还内置**多语言 HTTP SDK 接入引导**，按当前 Nameserver 管理端口、鉴权配置和样例服务动态生成 `curl`、Python、Node.js、Go 的注册/心跳/发现代码片段供一键复制。Gateway 找不到服务时，先在这里确认实例是否存在且健康，再检查路由和服务名是否一致。
 
 ### 5. 最近事件：看 Nameserver 发生过什么
 
@@ -250,8 +267,7 @@ Nameserver 完成。
 
 ![Agent 工作台](images/admin/13-agent-workbench.jpg)
 
-工作台保留会话、任务和调查上下文；未配置模型时会明确提示。配置可用模型后，对话可查询真实管理快照，
-也可登记待审批的版本权重变更。批准、拒绝、回滚和结果确认的边界见 [Admin API](./admin-api.zh-CN.md)。
+工作台持久保留会话、任务和调查上下文，支持会话搜索、行内重命名（`PATCH /api/agent/sessions/{sessionId}`）与受保护删除（`DELETE /api/agent/sessions/{sessionId}`），空态按当前真实路由与服务生成动态提示词，右侧以标签化 Inspector（「调查」「接管」「自动策略」）收口并展示真实 `storageType`（`SQLITE` / `MYSQL` / `POSTGRESQL` / `H2` / `MEMORY`）。未配置模型时会明确提示；配置可用模型后，对话可查询真实管理快照，也可登记待审批的版本权重变更。批准、拒绝、回滚和结果确认的边界见 [Admin API](./admin-api.zh-CN.md)。
 
 ![模型配置](images/admin/14-model-config.jpg)
 

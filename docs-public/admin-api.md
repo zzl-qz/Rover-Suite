@@ -1,12 +1,16 @@
 # Rover-Admin API
 
 Admin API is same-origin with the console at `http://127.0.0.1:9090` and all paths use the `/api`
-prefix. Admin calls the Gateway and Nameserver manage APIs without owning their business configuration. Its local
-record store persists sign-in accounts, Agent conversations, investigation evidence, and controlled change records.
+prefix. Admin calls the Gateway and Nameserver manage APIs without owning their business configuration. Its record
+store persists sign-in accounts, Agent conversations, investigation evidence, and controlled change records. By default
+it uses embedded SQLite in WAL mode (`./rover-logs/rover.db`, `rover.admin.storage.type=sqlite`), and can switch to
+`mysql`, `postgresql` (alias `pg`), or legacy `h2` via `rover.admin.storage.{type,path,url,username,password,max-pool-size}`
+(`rover.admin.log-store-path` remains supported as the embedded path fallback when `storage.path` and `storage.url` are blank).
 
 Console pages and `/api/*` require sign-in: pages redirect to `/login.html` and API calls return
-`401`. The account is the `admin_user` row in the record store. The default username and password are
-both `admin`, and everyone shares that one account.
+`401`. Accounts live in the `admin_user` table of the record store. When the table is empty, Admin seeds the
+default `admin` account using `rover.admin.bootstrap-password` (at least 12 characters if configured) or the initial
+fallback password `admin`, which operators can change immediately via `POST /api/auth/password`.
 
 `rover.admin.admin-token` is unrelated to console sign-in: it is only sent as `X-Rover-Admin-Token`
 when Admin calls Gateway and Nameserver. In production, enable sign-in as well and keep port 9090
@@ -20,21 +24,32 @@ restricted by bind address, firewall, reverse proxy, or VPN.
 | GET | `/api/live?range=60\|300` | Lightweight live snapshot polled by the dashboard |
 | GET | `/api/metrics` | Full Gateway snapshot, including global P99, routes, upstreams and cumulative rejects/retries; uses the Gateway-configured `windowSeconds` |
 | GET | `/api/metrics/routes?routeId=..&range=60\|300` | Route × instance observations, declared targets, per-version rollup and declared/observed version comparison |
-| GET | `/api/routes` | Gateway route list |
+| GET | `/api/routes` | Gateway route list and current `revision` |
 | POST | `/api/routes/preview` | Validate and preview a full candidate table, body `{"routes":[...]}`, without applying it |
 | POST | `/api/routes/targets/weight` | Change one target weight: `routeId`, `serviceName`, `group`, `weight`, `revision`, optional `operationId` |
 | POST | `/api/routes/rollback` | Apply a retained snapshot as a new revision: `toRevision`, current `revision`, optional `operationId` |
-| POST | `/api/routes` | Create or update a route; body is the route object |
+| POST | `/api/routes` | Create or update a route; body is the route object (supports Radix Tree `hosts`/`methods`/`priority`/`conditions` and timeout fields) |
 | DELETE | `/api/routes?businessPrefix=/api/demo&revision=0` | Delete a route by business prefix |
 | GET | `/api/routes/operations/{operationId}` | Route write-operation record: after a write times out, reuse the same `operationId` to confirm whether it was applied (`APPLIED` / `CONFLICT` / `REJECTED` / `FAILED` / `UNKNOWN`) |
+| GET | `/api/routes/instances/isolations` | List persistent Gateway route-instance isolations (expired items appear as pending manual review) |
+| POST | `/api/routes/instances/isolations` | Isolate or manually restore a route instance (`MANAGE_SYSTEM` + write permit required) |
+| GET | `/api/agent/routes/instances/isolations` | Agent-scoped view of persistent Gateway route-instance isolations |
+| POST | `/api/agent/routes/instances/isolations` | Agent-source route-instance isolation/restore (`source=AGENT`; `MANAGE_SYSTEM` + write permit required) |
+| GET | `/api/plugins` | Registered Gateway route-plugin catalog, reusable templates, and per-route mount summary |
+| PUT / POST | `/api/routes/plugins` | Atomically hot-update a route's `pluginConfigId` and `plugins` orchestration (`revision` + optional `operationId`; `POST` is a compatible alias of `PUT`) |
+| GET | `/api/plugin-configs` | Read reusable named plugin templates (`pluginConfigs`) |
+| PUT | `/api/plugin-configs` | Atomically hot-update reusable named plugin templates (`pluginConfigs`) |
 | GET | `/api/instances` | Nameserver registered instances |
 | GET | `/api/nameserver/metrics` | Nameserver metric snapshot |
 | GET | `/api/events` | Recent Nameserver events |
+| GET | `/api/logs?target=&from=&to=&type=&limit=200` | Query persisted record-store history by target, time range (epoch millis), and record types (`limit` default 200, max 5000) |
 | GET | `/api/traces?traceId=&path=&slow=` | Gateway request traces and filters |
 | GET | `/api/configs` | Gateway/Nameserver configuration metadata |
 | POST | `/api/configs` | Update one configuration entry |
 | GET | `/api/agent/sessions` | Sessions owned by the current user |
 | POST | `/api/agent/sessions` | Create a session; body `{"title":"..."}`, title optional |
+| PATCH | `/api/agent/sessions/{sessionId}` | Rename a session owned by the current user; body `{"title":"..."}` (1–60 chars; requires `INVESTIGATE` permission) |
+| DELETE | `/api/agent/sessions/{sessionId}` | Delete a session owned by the current user and its workspace records (requires `INVESTIGATE` permission; `409` if tasks or actions are still active/unverified) |
 | GET | `/api/agent/sessions/{sessionId}/workspace` | Workbench aggregate: session + conversation + incidents + recent tasks (`limit` default 20, max 100) |
 | POST | `/api/agent/sessions/{sessionId}/messages` | Send a message (a new question or a follow-up on the active incident); `202` returns a task handle |
 | GET | `/api/agent/tasks/{taskId}` | Task detail: steps, evidence, conclusion |
@@ -47,16 +62,17 @@ restricted by bind address, firewall, reverse proxy, or VPN.
 | POST | `/api/agent/actions/{actionId}/reject` | Reject a pending change |
 | POST | `/api/agent/actions/{actionId}/rollback` | Compensate a successful change and verify the result |
 | POST | `/api/agent/actions/{actionId}/resolve` | Resolve an uncertain result using the original operationId |
-| GET | `/api/auth/status` | Sign-in state and CSRF token; public |
-| POST | `/login` | Form sign-in (`username`, `password`, `_csrf`); on success 302 to `redirect` or `/`, on failure 302 to `/login.html?error=1` |
+| GET | `/api/auth/status` | Sign-in state, permissions, `writesStopped`, `usingDefaultPassword`, session timeout, and CSRF token; public |
+| POST | `/api/auth/password` | Self-service password change for the signed-in user: body `{"currentPassword":"...","newPassword":"..."}` (12–256 chars); immediately rotates Session ID |
+| POST | `/login` | Form sign-in (`username`, `password`, `_csrf`); on success 302 to validated `redirect` or `/`, on failure 302 to `/login.html?error=1`, on brute-force lockout 302 to `/login.html?locked=1` |
 | POST | `/api/logout` | Sign out; returns 200. POST only |
 | GET | `/api/model/config` | Current model configuration, live state, and presets |
 | POST | `/api/model/config` | Save model configuration and apply it immediately (no Admin restart) |
 | POST | `/api/model/test` | Connectivity test with the submitted candidate values; nothing is persisted |
 | POST | `/api/model/verify` | Effect verification against the currently applied configuration |
 
-Agent tasks are `PENDING`, `RUNNING`, `WAITING_INPUT`, `COMPLETED`, `FAILED`, or `INTERRUPTED`
-(`CANCELLED` is reserved by the protocol but has no entry point yet). `WAITING_INPUT` means the target could not be
+Agent tasks are `PENDING`, `RUNNING`, `WAITING_INPUT`, `COMPLETED`, `FAILED`, `CANCELLED`, or `INTERRUPTED`.
+`WAITING_INPUT` means the target could not be
 determined from the question and session context: the task stops at the clarification point, which does not
 count as running and does not hold the session's concurrency slot; the question to answer is in the task's
 `clarification` field, and the session's next task continues once the user replies. `INTERRUPTED` means Admin
@@ -67,8 +83,10 @@ Results contain `summary`,
 `hypotheses` (each with `id`, `statement`, `status`, `detail`, `sources`, where `status` is
 `CONFIRMED`, `REJECTED`, or `UNKNOWN`), plus an optional `aiAnalysis` once a model is configured.
 Diagnosis is read-only: it never changes routes or configuration. Sessions, messages, incidents, tasks,
-steps, and evidence are written to the record store and remain queryable after a restart (with
-`rover.admin.log-store-path` blank, storage falls back to memory and is lost on restart).
+steps, and evidence are written to the configured record store (`rover.admin.storage.*`, default embedded SQLite WAL at
+`./rover-logs/rover.db`, or `mysql` / `postgresql` / `h2`; `rover.admin.log-store-path` is kept as the legacy embedded
+path fallback) and remain queryable after a restart (in-memory fallback is only used when no persistent path/URL is
+configured and is disallowed in production mode).
 A task's `evidence` is everything this run has collected, whether or not a conclusion exists yet; the tool
 returning it is what makes it a fact, and `result.evidence` is the same batch once a conclusion lands.
 
@@ -117,6 +135,8 @@ snapshot, so nothing is lost. An unknown, no-longer-observable, or not-owned tas
 - `POST /api/agent/sessions`: creates a session and returns a `Session` (`sessionId`, `userId`, `title`,
   `activeIncidentId`, `status`, timestamps, `incidentIds`). An empty title is derived from the first question.
 - `GET /api/agent/sessions`: returns the **current user's** sessions in creation order.
+- `PATCH /api/agent/sessions/{sessionId}`: renames a session owned by the current user (`{"title":"..."}`, trimmed length 1–60 characters; requires `INVESTIGATE` permission). Returns `400` (`BAD_REQUEST`) on empty/overlong title, `404` when not owned, and `200` with the updated `Session` (recording a `SESSION_RENAMED` audit entry).
+- `DELETE /api/agent/sessions/{sessionId}`: deletes a session owned by the current user and cascades its workspace records (messages, incidents, tasks), while preserving independent execution audit records (requires `INVESTIGATE` permission, records `SESSION_DELETED`). Returns `404` when not owned, or `409` if deletion guards trigger (`SESSION_TASK_RUNNING`, `SESSION_HAS_PENDING_ACTIONS`, `SESSION_HAS_UNVERIFIED_ACTIONS`, `SESSION_HAS_PENDING_CONFIG_ACTIONS`, or `SESSION_DELETE_CONFLICT`).
 - `POST /api/agent/sessions/{sessionId}/messages`: only `message` is required:
 
 | Field | Description |
@@ -285,17 +305,35 @@ Route bodies must match the Gateway route model. For configuration updates `comp
 
 ## Authentication, session, and CSRF
 
-- Public paths: `/login.html`, `POST /login`, `/api/auth/status`, and static assets `/css/**`,
-  `/js/**`, `/vendor/**`, `/images/**`, `/favicon.svg`, `/error`.
+- Public paths: `/login.html`, `POST /login`, `/api/auth/status`, static assets `/css/**`,
+  `/js/**`, `/vendor/**`, `/images/**`, `/favicon.svg`, `/favicon.ico`, `/error`, and Actuator
+  liveness/metrics endpoints `/actuator/health`, `/actuator/health/**`, `/actuator/prometheus`
+  (other Actuator endpoints require sign-in).
 - When not signed in: `/api/*` returns `401` with `{"code":401,"message":"请先登录控制台"}`, while page
   requests are redirected to `/login.html`.
-- Write requests (POST/PUT/DELETE) must send the CSRF header `X-XSRF-TOKEN`, whose value comes from the
+- `GET /api/auth/status` returns `authEnabled`, `authenticated`, `username`, `permissions`,
+  `writesStopped`, `usingDefaultPassword`, `csrfToken`, `csrfHeaderName`, `csrfParameterName`,
+  and `sessionTimeoutSeconds`.
+- Write requests (`POST` / `PUT` / `PATCH` / `DELETE`) must send the CSRF header `X-XSRF-TOKEN`, whose value comes from the
   `XSRF-TOKEN` cookie (`GET /api/auth/status` seeds that cookie and also returns a `csrfToken` field).
   A missing or mismatched token returns `403`.
 - Spring Security **rotates** the CSRF token after a successful sign-in, so callers should read the token
   from the cookie for every write request instead of caching it.
-- A failed sign-in always redirects to `/login.html?error=1`. The default username and password are
-  both `admin`.
+- Initial credentials and self-service password change: when `admin_user` is empty, Admin seeds `admin` with
+  `rover.admin.bootstrap-password` (`ROVER_ADMIN_BOOTSTRAP_PASSWORD`, at least 12 characters if set) or falls
+  back to `admin` (in which case `/api/auth/status` reports `usingDefaultPassword: true`). Any signed-in user
+  can change their own password via `POST /api/auth/password` with `{"currentPassword":"...","newPassword":"..."}`
+  (12–256 characters, cannot be `admin` or identical to the current password); on success Admin immediately rotates
+  the Session ID and writes a `PASSWORD_CHANGED` audit entry.
+- Brute-force login rate limiting (`LoginRateLimiter`): tracks failed sign-ins per `IP + normalized username`
+  within a sliding window (default: 10 failures within 5 minutes). Normal failed sign-ins redirect `302` to
+  `/login.html?error=1`; once locked, `POST /login` redirects `302` to `/login.html?locked=1` until the window
+  expires.
+- Security response headers and open-redirect hardening: responses include `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy`
+  (`default-src 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`). Post-login
+  `redirect` accepts only single-slash same-origin paths and rejects `//`, backslashes (`\`, blocking WHATWG
+  URL `/\evil.com` bypasses), and control characters.
 - The session cookie is `ROVERADMIN_SESSION` (HttpOnly, SameSite=Strict) and its timeout comes from
   `server.servlet.session.timeout` (30 minutes by default; use `sessionTimeoutSeconds` from
   `GET /api/auth/status` as the authoritative value). A successful sign-in changes the session id.
@@ -390,7 +428,9 @@ proving that what is applied is exactly what was saved.
 - Successful responses are JSON. A configuration update returns at least `component`, `key`, and
   `message`, and some entries include `payload`.
 - Unauthenticated `/api/*` calls return `401` with `{"code":401,"message":"请先登录控制台"}`; a write
-  request without the CSRF header returns `403`; `POST /login` returns `429` once the failure limit is hit.
+  request without the CSRF header returns `403`; `POST /login` redirects `302` to `/login.html?locked=1`
+  once the brute-force failure limit is hit; `POST /api/agent/sessions/{sessionId}/messages` returns `429`
+  (`TASK_BUSY`) when task capacity is full.
 - When a downstream component answers with a client error, Admin passes the status code and the original
   message through unchanged (for example a route revision conflict stays `409` with its own text). Only
   when no downstream response is obtained at all (connection failure or timeout) does Admin return

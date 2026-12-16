@@ -1,5 +1,7 @@
 # Gateway 持久操作回执（S1-05）
 
+> **演进说明**：本文为历史阶段验收记录，保留原貌；当前版本存储层已演进为默认嵌入式 SQLite（单文件 `config/routes.overlay.json.state.db`），并支持按配置切换 MySQL / PostgreSQL / H2。
+
 Gateway 的路由写入现已将确认配置和操作回执放在同一本机 H2 事务中。它解决请求超时后的对账问题，不代表 Agent 已有自主提案、多节点执行或业务恢复验证。
 
 ## 提交与查询
