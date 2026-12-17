@@ -1,7 +1,9 @@
 package com.rover.gateway.core.plugin.builtin;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,10 +12,20 @@ import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.common.spi.plugin.RoutePluginFactory;
 import com.rover.gateway.core.filter.GatewayRequestContext;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpRequestEncoder;
+import io.netty.handler.codec.http.HttpResponseEncoder;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.util.AsciiString;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -133,6 +145,125 @@ class RewriteSpiAndBenchmarkTest {
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("remove", List.of("transfer-encoding"))));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("remove", List.of("   "))));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("set", Map.of("X-Bad", "v\r\nInject: 1"))));
+    }
+
+    @Test
+    void asciiStringHeaderPrecompilationMatchesStringEncodingByteForByte() {
+        // 1. header-rewrite：纯 ASCII 静态头名/头值均以 AsciiString 写入 Netty HttpHeaders，且线缆编码字节完全等价
+        HeaderRewritePluginFactory reqFactory = new HeaderRewritePluginFactory();
+        RoutePlugin reqPlugin = reqFactory.create(Map.of(
+                "set", Map.of("X-Env", "prod", "X-Gateway", "rover-v2"),
+                "add", Map.of("X-Trace-Tag", "canary"),
+                "uriPrefix", List.of("/api/v1", "/v2")));
+
+        DefaultFullHttpRequest asciiReq = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.GET, "/api/v1/items?a=1");
+        DefaultFullHttpRequest plainReq = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.GET, "/api/v1/items?a=1");
+        GatewayRequestContext gwCtx1 = new GatewayRequestContext(null, asciiReq, "/api/v1/items");
+        GatewayRequestContext gwCtx2 = new GatewayRequestContext(null,
+                new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, new String("/api/v1/items?a=1")),
+                "/api/v1/items");
+        try {
+            reqPlugin.execute(gwCtx1, c -> CompletableFuture.completedFuture(null)).join();
+            reqPlugin.execute(gwCtx2, c -> CompletableFuture.completedFuture(null)).join();
+            assertSame(gwCtx1.rewrittenRequestUri(), gwCtx2.rewrittenRequestUri(),
+                    "重复热路径 URI 重写应命中缓存复用字符串");
+
+            Iterator<Map.Entry<CharSequence, CharSequence>> it = asciiReq.headers().iteratorCharSequence();
+            int count = 0;
+            while (it.hasNext()) {
+                Map.Entry<CharSequence, CharSequence> entry = it.next();
+                assertInstanceOf(AsciiString.class, entry.getKey());
+                assertInstanceOf(AsciiString.class, entry.getValue());
+                plainReq.headers().add(entry.getKey().toString(), entry.getValue().toString());
+                count++;
+            }
+            assertEquals(3, count);
+            assertEquals(encodeHttpRequest(plainReq), encodeHttpRequest(asciiReq));
+        } finally {
+            asciiReq.release();
+            plainReq.release();
+            gwCtx2.getRequest().headers().clear();
+            ((DefaultFullHttpRequest) gwCtx2.getRequest()).release();
+        }
+
+        // 2. response-rewrite：编译期预编译 AsciiString，执行期零分配复用同一 ResponseHeaderOp，编码完全等价
+        ResponseRewritePluginFactory respFactory = new ResponseRewritePluginFactory();
+        Map<String, String> setHeaders = new LinkedHashMap<>();
+        setHeaders.put("X-Gateway", "Rover");
+        setHeaders.put("Cache-Control", "no-store");
+        RoutePlugin respPlugin = respFactory.create(Map.of(
+                "set", setHeaders,
+                "add", Map.of("Vary", "Accept-Encoding"),
+                "remove", List.of("Server")));
+
+        StubRequestContext ctxA = new StubRequestContext();
+        StubRequestContext ctxB = new StubRequestContext();
+        respPlugin.execute(ctxA, ctxA.trackingChain()).join();
+        respPlugin.execute(ctxB, ctxB.trackingChain()).join();
+        assertEquals(ctxA.responseHeaderOps().size(), ctxB.responseHeaderOps().size());
+        for (int i = 0; i < ctxA.responseHeaderOps().size(); i++) {
+            assertSame(ctxA.responseHeaderOps().get(i), ctxB.responseHeaderOps().get(i),
+                    "response-rewrite 必须复用预编译不可变 ResponseHeaderOp");
+        }
+
+        ResponseRewritePluginFactory.MultiOpResponseRewritePlugin multi =
+                assertInstanceOf(ResponseRewritePluginFactory.MultiOpResponseRewritePlugin.class, respPlugin);
+        DefaultFullHttpResponse asciiResp = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.EMPTY_BUFFER);
+        DefaultFullHttpResponse plainResp = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.EMPTY_BUFFER);
+        try {
+            asciiResp.headers().set("Server", "upstream");
+            plainResp.headers().set("Server", "upstream");
+            for (ResponseRewritePluginFactory.CompiledResponseOp compiled : multi.compiledOps()) {
+                assertInstanceOf(AsciiString.class, compiled.asciiName());
+                if (compiled.op().action() != ResponseHeaderOp.Action.REMOVE) {
+                    assertInstanceOf(AsciiString.class, compiled.compiledValue());
+                }
+                compiled.applyTo(asciiResp.headers());
+                switch (compiled.op().action()) {
+                    case SET -> plainResp.headers().set(compiled.op().name(), compiled.op().value());
+                    case ADD -> plainResp.headers().add(compiled.op().name(), compiled.op().value());
+                    case REMOVE -> plainResp.headers().remove(compiled.op().name());
+                }
+            }
+            assertEquals(encodeHttpResponse(plainResp), encodeHttpResponse(asciiResp));
+        } finally {
+            asciiResp.release();
+            plainResp.release();
+        }
+    }
+
+    private static String encodeHttpRequest(DefaultFullHttpRequest request) {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestEncoder());
+        try {
+            channel.writeOutbound(request.retainedDuplicate());
+            ByteBuf encoded = channel.readOutbound();
+            try {
+                return encoded.toString(StandardCharsets.ISO_8859_1);
+            } finally {
+                encoded.release();
+            }
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    private static String encodeHttpResponse(DefaultFullHttpResponse response) {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpResponseEncoder());
+        try {
+            channel.writeOutbound(response.retainedDuplicate());
+            ByteBuf encoded = channel.readOutbound();
+            try {
+                return encoded.toString(StandardCharsets.ISO_8859_1);
+            } finally {
+                encoded.release();
+            }
+        } finally {
+            channel.finishAndReleaseAll();
+        }
     }
 
     @Test

@@ -37,13 +37,16 @@ public class UpstreamSelector {
     /** 仅在过滤器链装配阶段临时传递运行时健康追踪器，构造后固化为 final 字段，热路径零 ThreadLocal 访问。 */
     private static final ThreadLocal<InstanceHealthTracker> SCOPED_HEALTH_TRACKER = new ThreadLocal<>();
 
-    private static final int HOST_PORT_CACHE_SIZE = 128;
+    private static final int HOST_PORT_CACHE_SIZE = 256;
     private static final int HOST_PORT_CACHE_MASK = HOST_PORT_CACHE_SIZE - 1;
     private static final int STATIC_ROUTE_CACHE_SIZE = 64;
     private static final int STATIC_ROUTE_CACHE_MASK = STATIC_ROUTE_CACHE_SIZE - 1;
     private static final String METADATA_BASE_URL = "baseUrl";
+    private static final String METADATA_SCHEME = "scheme";
+    private static final String METADATA_PROTOCOL = "protocol";
+    private static final ChosenUpstream[] EMPTY_CHOSEN = new ChosenUpstream[0];
 
-    /** 实例到 host:port 与默认 HTTP 基址的直接映射缓存，避免每请求重复拼接字符串。 */
+    /** 实例到 host:port 与协议基址（含静态/动态 metadata.scheme|protocol）的有界直接映射缓存，避免每请求重复拼接。 */
     private static final HostPortEntry[] HOST_PORT_CACHE = new HostPortEntry[HOST_PORT_CACHE_SIZE];
 
     private final DiscoveryType discoveryType;
@@ -161,9 +164,11 @@ public class UpstreamSelector {
         if (chosen == null) {
             return null;
         }
-        if (staticEntry != null && staticEntry.singleChosen != null
-                && staticEntry.singleChosen.instance() == chosen && target == null) {
-            return staticEntry.singleChosen;
+        if (staticEntry != null && target == null) {
+            ChosenUpstream cachedChosen = staticEntry.chosenFor(chosen);
+            if (cachedChosen != null) {
+                return cachedChosen;
+            }
         }
         return ChosenUpstream.of(cachedBaseUrlOf(chosen), chosen, target);
     }
@@ -334,26 +339,27 @@ public class UpstreamSelector {
         if (route == null) {
             return StaticRouteEntry.EMPTY;
         }
-        int slot = System.identityHashCode(route) & STATIC_ROUTE_CACHE_MASK;
+        int slot = mixHash(System.identityHashCode(route)) & STATIC_ROUTE_CACHE_MASK;
         StaticRouteEntry cached = staticRouteCache[slot];
         if (cached != null && cached.matches(route)) {
             return cached;
         }
         String clusterKey = StaticUpstreamCluster.clusterKey(route);
         List<ServiceInstance> instances = StaticUpstreamCluster.instancesOf(route);
-        ChosenUpstream singleChosen = null;
-        if (instances != null && instances.size() == 1) {
-            ServiceInstance only = instances.get(0);
-            if (only != null) {
-                singleChosen = ChosenUpstream.of(cachedBaseUrlOf(only), only, null);
+        ChosenUpstream[] chosenInstances = EMPTY_CHOSEN;
+        if (instances != null && !instances.isEmpty()) {
+            chosenInstances = new ChosenUpstream[instances.size()];
+            for (int i = 0; i < instances.size(); i++) {
+                ServiceInstance inst = instances.get(i);
+                chosenInstances[i] = inst == null ? null : ChosenUpstream.of(cachedBaseUrlOf(inst), inst, null);
             }
         }
-        StaticRouteEntry entry = StaticRouteEntry.of(route, clusterKey, instances, singleChosen);
+        StaticRouteEntry entry = StaticRouteEntry.of(route, clusterKey, instances, chosenInstances);
         staticRouteCache[slot] = entry;
         return entry;
     }
 
-    private static String cachedBaseUrlOf(ServiceInstance instance) {
+    static String cachedBaseUrlOf(ServiceInstance instance) {
         if (instance == null) {
             return null;
         }
@@ -365,11 +371,17 @@ public class UpstreamSelector {
         if (base != null && !base.isBlank()) {
             return base;
         }
-        return StaticUpstreamCluster.baseUrlOf(instance);
+        String metaScheme = metadata.get(METADATA_SCHEME);
+        String metaProtocol = metadata.get(METADATA_PROTOCOL);
+        if ((metaScheme == null || metaScheme.isBlank())
+                && (metaProtocol == null || metaProtocol.isBlank())) {
+            return hostPortEntryOf(instance).httpBaseUrl;
+        }
+        return hostPortEntryWithScheme(instance, metaScheme, metaProtocol).metadataBaseUrl;
     }
 
     private static HostPortEntry hostPortEntryOf(ServiceInstance instance) {
-        int slot = System.identityHashCode(instance) & HOST_PORT_CACHE_MASK;
+        int slot = mixHash(System.identityHashCode(instance)) & HOST_PORT_CACHE_MASK;
         HostPortEntry cached = HOST_PORT_CACHE[slot];
         String host = instance.getHost();
         int port = instance.getPort();
@@ -378,11 +390,51 @@ public class UpstreamSelector {
             return cached;
         }
         String hostPort = host + ":" + port;
-        String formattedHost = host == null ? "" : (host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host);
+        String formattedHost = formatHost(host);
         String httpBaseUrl = "http://" + formattedHost + ":" + port;
-        HostPortEntry entry = new HostPortEntry(instance, host, port, hostPort, httpBaseUrl);
+        HostPortEntry entry = new HostPortEntry(instance, host, port, hostPort, httpBaseUrl, null, null, httpBaseUrl);
         HOST_PORT_CACHE[slot] = entry;
         return entry;
+    }
+
+    private static HostPortEntry hostPortEntryWithScheme(
+            ServiceInstance instance, String metaScheme, String metaProtocol) {
+        int slot = mixHash(System.identityHashCode(instance)) & HOST_PORT_CACHE_MASK;
+        HostPortEntry cached = HOST_PORT_CACHE[slot];
+        String host = instance.getHost();
+        int port = instance.getPort();
+        if (cached != null
+                && cached.instance == instance
+                && cached.port == port
+                && Objects.equals(cached.host, host)
+                && Objects.equals(cached.metaScheme, metaScheme)
+                && Objects.equals(cached.metaProtocol, metaProtocol)) {
+            return cached;
+        }
+        String hostPort = (cached != null && cached.instance == instance
+                && cached.port == port && Objects.equals(cached.host, host))
+                ? cached.hostPort
+                : host + ":" + port;
+        String httpBaseUrl = (cached != null && cached.instance == instance
+                && cached.port == port && Objects.equals(cached.host, host))
+                ? cached.httpBaseUrl
+                : "http://" + formatHost(host) + ":" + port;
+        String resolvedBaseUrl = StaticUpstreamCluster.baseUrlOf(instance);
+        HostPortEntry entry = new HostPortEntry(
+                instance, host, port, hostPort, httpBaseUrl, metaScheme, metaProtocol, resolvedBaseUrl);
+        HOST_PORT_CACHE[slot] = entry;
+        return entry;
+    }
+
+    private static String formatHost(String host) {
+        if (host == null) {
+            return "";
+        }
+        return host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host;
+    }
+
+    private static int mixHash(int h) {
+        return h ^ (h >>> 16);
     }
 
     private static final class HostPortEntry {
@@ -391,19 +443,33 @@ public class UpstreamSelector {
         final int port;
         final String hostPort;
         final String httpBaseUrl;
+        final String metaScheme;
+        final String metaProtocol;
+        final String metadataBaseUrl;
 
-        HostPortEntry(ServiceInstance instance, String host, int port, String hostPort, String httpBaseUrl) {
+        HostPortEntry(
+                ServiceInstance instance,
+                String host,
+                int port,
+                String hostPort,
+                String httpBaseUrl,
+                String metaScheme,
+                String metaProtocol,
+                String metadataBaseUrl) {
             this.instance = instance;
             this.host = host;
             this.port = port;
             this.hostPort = hostPort;
             this.httpBaseUrl = httpBaseUrl;
+            this.metaScheme = metaScheme;
+            this.metaProtocol = metaProtocol;
+            this.metadataBaseUrl = metadataBaseUrl;
         }
     }
 
     private static final class StaticRouteEntry {
         static final StaticRouteEntry EMPTY = new StaticRouteEntry(
-                null, null, null, null, List.of(), "static:unknown", List.of(), null);
+                null, null, null, null, List.of(), "static:unknown", List.of(), EMPTY_CHOSEN);
 
         final RouteConfig route;
         final String id;
@@ -412,7 +478,7 @@ public class UpstreamSelector {
         final List<String> targetUrlsSnapshot;
         final String clusterKey;
         final List<ServiceInstance> instances;
-        final ChosenUpstream singleChosen;
+        final ChosenUpstream[] chosenInstances;
 
         private StaticRouteEntry(
                 RouteConfig route,
@@ -422,7 +488,7 @@ public class UpstreamSelector {
                 List<String> targetUrlsSnapshot,
                 String clusterKey,
                 List<ServiceInstance> instances,
-                ChosenUpstream singleChosen) {
+                ChosenUpstream[] chosenInstances) {
             this.route = route;
             this.id = id;
             this.businessPrefix = businessPrefix;
@@ -430,14 +496,14 @@ public class UpstreamSelector {
             this.targetUrlsSnapshot = targetUrlsSnapshot;
             this.clusterKey = clusterKey;
             this.instances = instances;
-            this.singleChosen = singleChosen;
+            this.chosenInstances = chosenInstances;
         }
 
         static StaticRouteEntry of(
                 RouteConfig route,
                 String clusterKey,
                 List<ServiceInstance> instances,
-                ChosenUpstream singleChosen) {
+                ChosenUpstream[] chosenInstances) {
             List<String> rawUrls = route.getTargetUrls();
             List<String> snapshot = rawUrls == null || rawUrls.isEmpty() ? List.of() : List.copyOf(rawUrls);
             return new StaticRouteEntry(
@@ -448,7 +514,21 @@ public class UpstreamSelector {
                     snapshot,
                     clusterKey,
                     instances == null ? List.of() : instances,
-                    singleChosen);
+                    chosenInstances == null ? EMPTY_CHOSEN : chosenInstances);
+        }
+
+        ChosenUpstream chosenFor(ServiceInstance candidate) {
+            if (chosenInstances.length == 1) {
+                ChosenUpstream single = chosenInstances[0];
+                return single != null && single.instance() == candidate ? single : null;
+            }
+            for (int i = 0; i < chosenInstances.length; i++) {
+                ChosenUpstream entry = chosenInstances[i];
+                if (entry != null && entry.instance() == candidate) {
+                    return entry;
+                }
+            }
+            return null;
         }
 
         boolean matches(RouteConfig candidate) {

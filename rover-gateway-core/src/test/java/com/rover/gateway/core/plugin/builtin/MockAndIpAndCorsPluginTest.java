@@ -2,13 +2,24 @@ package com.rover.gateway.core.plugin.builtin;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.rover.common.constants.HttpConstants;
 import com.rover.common.spi.plugin.ResponseHeaderOp;
 import com.rover.common.spi.plugin.RoutePlugin;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.HttpResponseEncoder;
+import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpVersion;
+import io.netty.util.AsciiString;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -192,6 +203,80 @@ class MockAndIpAndCorsPluginTest {
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("allowOrigins", List.of())));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("allowOrigins", "   ")));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("allowMethods", " ")));
+    }
+
+    @Test
+    void corsPrecompilesAsciiHeadersCachesDynamicOriginOpsAndEncodesIdentically() {
+        CorsPluginFactory factory = new CorsPluginFactory();
+
+        // 1. 静态通配符配置：所有预检与常规静态 CORS 头均预编译为 AsciiString，编码字节与 String 完全等价
+        RoutePlugin wildcard = factory.create(Map.of(
+                "allowOrigins", "*",
+                "allowMethods", List.of("GET", "POST"),
+                "allowHeaders", List.of("Authorization", "Content-Type"),
+                "exposeHeaders", List.of("X-Request-Id"),
+                "maxAgeSeconds", 1800));
+        CorsPluginFactory.CorsPlugin wildcardImpl =
+                assertInstanceOf(CorsPluginFactory.CorsPlugin.class, wildcard);
+        assertEquals(5, wildcardImpl.staticPreflightAsciiHeaders().length);
+        assertEquals(2, wildcardImpl.staticNormalAsciiHeaders().length);
+
+        DefaultFullHttpResponse asciiResp = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, HttpResponseStatus.NO_CONTENT, Unpooled.EMPTY_BUFFER);
+        DefaultFullHttpResponse plainResp = new DefaultFullHttpResponse(
+                HttpVersion.HTTP_1_1, HttpResponseStatus.NO_CONTENT, Unpooled.EMPTY_BUFFER);
+        try {
+            for (CorsPluginFactory.AsciiHeaderPair pair : wildcardImpl.staticPreflightAsciiHeaders()) {
+                assertInstanceOf(AsciiString.class, pair.name());
+                assertInstanceOf(AsciiString.class, pair.value());
+                pair.applySetTo(asciiResp.headers());
+                plainResp.headers().set(pair.name().toString(), pair.value().toString());
+            }
+            assertEquals(encodeResponse(plainResp), encodeResponse(asciiResp));
+        } finally {
+            asciiResp.release();
+            plainResp.release();
+        }
+
+        // 2. allowCredentials=true + allowOrigins=*：动态回显 Origin 命中缓存复用同一 ResponseHeaderOp
+        RoutePlugin credWildcard = factory.create(Map.of(
+                "allowOrigins", "*",
+                "allowCredentials", true,
+                "exposeHeaders", "X-Trace-Id"));
+        CorsPluginFactory.CorsPlugin credImpl =
+                assertInstanceOf(CorsPluginFactory.CorsPlugin.class, credWildcard);
+        for (CorsPluginFactory.AsciiHeaderPair pair : credImpl.dynamicNormalExtraAsciiHeaders()) {
+            assertInstanceOf(AsciiString.class, pair.name());
+            assertInstanceOf(AsciiString.class, pair.value());
+        }
+
+        StubRequestContext req1 = new StubRequestContext().method("GET").header("Origin", "https://web.example.com");
+        StubRequestContext req2 = new StubRequestContext()
+                .method("GET")
+                .header("Origin", new String("https://web.example.com"));
+        credWildcard.execute(req1, req1.trackingChain()).join();
+        credWildcard.execute(req2, req2.trackingChain()).join();
+        assertEquals(4, req1.responseHeaderOps().size());
+        assertSame(req1.responseHeaderOps().get(0), req2.responseHeaderOps().get(0),
+                "动态回显 Origin 应命中缓存复用不可变 ResponseHeaderOp");
+        assertSame(req1.responseHeaderOps().get(1), req2.responseHeaderOps().get(1));
+        assertSame(req1.responseHeaderOps().get(2), req2.responseHeaderOps().get(2));
+        assertSame(req1.responseHeaderOps().get(3), req2.responseHeaderOps().get(3));
+    }
+
+    private static String encodeResponse(DefaultFullHttpResponse response) {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpResponseEncoder());
+        try {
+            channel.writeOutbound(response.retainedDuplicate());
+            ByteBuf encoded = channel.readOutbound();
+            try {
+                return encoded.toString(StandardCharsets.ISO_8859_1);
+            } finally {
+                encoded.release();
+            }
+        } finally {
+            channel.finishAndReleaseAll();
+        }
     }
 
     private static void assertAllowed(RoutePlugin plugin, String clientIp) {

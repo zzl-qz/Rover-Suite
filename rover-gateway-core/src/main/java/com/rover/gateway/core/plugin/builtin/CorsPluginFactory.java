@@ -37,9 +37,13 @@ public final class CorsPluginFactory implements RoutePluginFactory {
     public static final int DEFAULT_PRIORITY = 150;
 
     private static final String WILDCARD = "*";
+    private static final String TRUE_VALUE = "true";
     private static final String DEFAULT_METHODS = "GET,POST,PUT,PATCH,DELETE,OPTIONS";
     private static final long DEFAULT_MAX_AGE = 3600L;
     private static final int PREFLIGHT_STATUS = 204;
+    private static final int DYNAMIC_ORIGIN_CACHE_SIZE = 64;
+    private static final int DYNAMIC_ORIGIN_CACHE_MASK = DYNAMIC_ORIGIN_CACHE_SIZE - 1;
+    private static final int MAX_CACHED_ORIGIN_LENGTH = 256;
 
     private static final String HDR_ORIGIN = "Origin";
     private static final String HDR_REQ_METHOD = "Access-Control-Request-Method";
@@ -52,10 +56,24 @@ public final class CorsPluginFactory implements RoutePluginFactory {
     private static final String HDR_MAX_AGE = "Access-Control-Max-Age";
     private static final String HDR_VARY = "Vary";
 
-    private static final AsciiString ASCII_ORIGIN = AsciiString.cached(HDR_ORIGIN);
-    private static final AsciiString ASCII_REQ_METHOD = AsciiString.cached(HDR_REQ_METHOD);
-    private static final AsciiString ASCII_REQ_HEADERS = AsciiString.cached(HDR_REQ_HEADERS);
+    static final AsciiString ASCII_ORIGIN = AsciiString.cached(HDR_ORIGIN);
+    static final AsciiString ASCII_REQ_METHOD = AsciiString.cached(HDR_REQ_METHOD);
+    static final AsciiString ASCII_REQ_HEADERS = AsciiString.cached(HDR_REQ_HEADERS);
+    static final AsciiString ASCII_ALLOW_ORIGIN = AsciiString.cached(HDR_ALLOW_ORIGIN);
+    static final AsciiString ASCII_ALLOW_METHODS = AsciiString.cached(HDR_ALLOW_METHODS);
+    static final AsciiString ASCII_ALLOW_HEADERS = AsciiString.cached(HDR_ALLOW_HEADERS);
+    static final AsciiString ASCII_EXPOSE_HEADERS = AsciiString.cached(HDR_EXPOSE_HEADERS);
+    static final AsciiString ASCII_ALLOW_CREDENTIALS = AsciiString.cached(HDR_ALLOW_CREDENTIALS);
+    static final AsciiString ASCII_MAX_AGE = AsciiString.cached(HDR_MAX_AGE);
+    static final AsciiString ASCII_VARY = AsciiString.cached(HDR_VARY);
+    static final AsciiString ASCII_WILDCARD = AsciiString.cached(WILDCARD);
+    static final AsciiString ASCII_TRUE = AsciiString.cached(TRUE_VALUE);
+    static final AsciiString ASCII_ORIGIN_VALUE = AsciiString.cached(HDR_ORIGIN);
 
+    private static final ResponseHeaderOp OP_ALLOW_ORIGIN_WILDCARD = ResponseHeaderOp.set(HDR_ALLOW_ORIGIN, WILDCARD);
+    private static final ResponseHeaderOp OP_ADD_VARY_ORIGIN = ResponseHeaderOp.add(HDR_VARY, HDR_ORIGIN);
+    private static final ResponseHeaderOp OP_ALLOW_CREDENTIALS_TRUE =
+            ResponseHeaderOp.set(HDR_ALLOW_CREDENTIALS, TRUE_VALUE);
     private static final Map<String, String> REJECTED_PREFLIGHT_HEADERS = Map.of(HDR_VARY, HDR_ORIGIN);
 
     private static final PluginMetadata METADATA = PluginMetadata.of(
@@ -126,7 +144,15 @@ public final class CorsPluginFactory implements RoutePluginFactory {
         return BuiltinPluginSupport.validateHeaderValue(String.join(",", items), "exposeHeaders");
     }
 
-    private static final class CorsPlugin implements RoutePlugin {
+    /** 预编译 ASCII 响应头名与头值对（纯 ASCII 为 {@link AsciiString}，非 ASCII 保留原 {@link String}）。 */
+    record AsciiHeaderPair(AsciiString name, CharSequence value) {
+
+        void applySetTo(HttpHeaders headers) {
+            headers.set(name, value);
+        }
+    }
+
+    static final class CorsPlugin implements RoutePlugin {
 
         private final boolean allowAllOrigins;
         private final String singleAllowedOrigin;
@@ -136,14 +162,22 @@ public final class CorsPluginFactory implements RoutePluginFactory {
         private final String allowMethods;
         private final String allowHeaders;
         private final String exposeHeaders;
+        private final CharSequence allowMethodsCompiled;
+        private final CharSequence allowHeadersCompiled;
+        private final CharSequence exposeHeadersCompiled;
+        private final AsciiString maxAgeCompiled;
         private final boolean allowCredentials;
         private final boolean echoRequestedHeaders;
         private final String maxAgeValue;
         private final boolean wildcardStatic;
         private final Map<String, String> staticPreflightHeaders;
+        private final AsciiHeaderPair[] staticPreflightAsciiHeaders;
         private final ResponseHeaderOp singleStaticNormalOp;
         private final ResponseHeaderOp[] staticNormalOps;
+        private final AsciiHeaderPair[] staticNormalAsciiHeaders;
         private final ResponseHeaderOp[] dynamicNormalExtraOps;
+        private final AsciiHeaderPair[] dynamicNormalExtraAsciiHeaders;
+        private final DynamicOriginEntry[] dynamicOriginCache;
 
         private CorsPlugin(
                 boolean allowAllOrigins,
@@ -157,14 +191,32 @@ public final class CorsPluginFactory implements RoutePluginFactory {
             this.allowMethods = allowMethods;
             this.allowHeaders = allowHeaders;
             this.exposeHeaders = exposeHeaders;
+            this.allowMethodsCompiled = HeaderRewritePluginFactory.compileHeaderValue(allowMethods);
+            this.allowHeadersCompiled = HeaderRewritePluginFactory.compileHeaderValue(allowHeaders);
+            this.exposeHeadersCompiled = exposeHeaders == null
+                    ? null
+                    : HeaderRewritePluginFactory.compileHeaderValue(exposeHeaders);
+            this.maxAgeCompiled = AsciiString.cached(maxAgeValue);
             this.allowCredentials = allowCredentials;
             this.echoRequestedHeaders = allowCredentials && WILDCARD.equals(allowHeaders);
             this.maxAgeValue = maxAgeValue;
             this.wildcardStatic = allowAllOrigins && !allowCredentials;
             this.staticPreflightHeaders = wildcardStatic ? buildStaticPreflightHeaders() : Map.of();
+            this.staticPreflightAsciiHeaders = wildcardStatic
+                    ? buildStaticPreflightAsciiHeaders()
+                    : new AsciiHeaderPair[0];
             this.staticNormalOps = wildcardStatic ? buildStaticNormalOps() : new ResponseHeaderOp[0];
+            this.staticNormalAsciiHeaders = wildcardStatic
+                    ? buildStaticNormalAsciiHeaders()
+                    : new AsciiHeaderPair[0];
             this.singleStaticNormalOp = staticNormalOps.length == 1 ? staticNormalOps[0] : null;
             this.dynamicNormalExtraOps = wildcardStatic ? new ResponseHeaderOp[0] : buildDynamicNormalExtraOps();
+            this.dynamicNormalExtraAsciiHeaders = wildcardStatic
+                    ? new AsciiHeaderPair[0]
+                    : buildDynamicNormalExtraAsciiHeaders();
+            this.dynamicOriginCache = (allowAllOrigins && allowCredentials)
+                    ? new DynamicOriginEntry[DYNAMIC_ORIGIN_CACHE_SIZE]
+                    : null;
 
             if (!allowAllOrigins && allowedOrigins.size() == 1) {
                 String sole = allowedOrigins.iterator().next();
@@ -222,9 +274,11 @@ public final class CorsPluginFactory implements RoutePluginFactory {
                     matchedOriginOp = precompiledOriginOps.get(origin);
                     originAllowed = matchedOriginOp != null;
                 }
+            } else if (dynamicOriginCache != null) {
+                matchedOriginOp = lookupCachedDynamicOriginOp(origin);
             }
 
-            // 命中编译期已校验的显式白名单时可跳过 CRLF 扫描；其余路径严格检查 Origin 安全边界。
+            // 命中编译期已校验的显式白名单或已校验动态 Origin 缓存时可跳过 CRLF 扫描；其余路径严格检查安全边界。
             if (matchedOriginOp == null && BuiltinPluginSupport.containsLineBreakOrNull(origin)) {
                 return chain.doFilter(context);
             }
@@ -272,13 +326,47 @@ public final class CorsPluginFactory implements RoutePluginFactory {
                     }
                 }
             } else {
-                context.addResponseHeaderOp(
-                        matchedOriginOp != null ? matchedOriginOp : ResponseHeaderOp.set(HDR_ALLOW_ORIGIN, origin));
+                ResponseHeaderOp originOp = matchedOriginOp != null
+                        ? matchedOriginOp
+                        : resolveDynamicOriginOp(origin);
+                context.addResponseHeaderOp(originOp);
                 for (int i = 0; i < dynamicNormalExtraOps.length; i++) {
                     context.addResponseHeaderOp(dynamicNormalExtraOps[i]);
                 }
             }
             return chain.doFilter(context);
+        }
+
+        AsciiHeaderPair[] staticPreflightAsciiHeaders() {
+            return staticPreflightAsciiHeaders;
+        }
+
+        AsciiHeaderPair[] staticNormalAsciiHeaders() {
+            return staticNormalAsciiHeaders;
+        }
+
+        AsciiHeaderPair[] dynamicNormalExtraAsciiHeaders() {
+            return dynamicNormalExtraAsciiHeaders;
+        }
+
+        private ResponseHeaderOp lookupCachedDynamicOriginOp(String origin) {
+            int hash = origin.hashCode();
+            int slot = (hash ^ (hash >>> 16)) & DYNAMIC_ORIGIN_CACHE_MASK;
+            DynamicOriginEntry cached = dynamicOriginCache[slot];
+            if (cached != null && (cached.origin == origin || cached.origin.equals(origin))) {
+                return cached.op;
+            }
+            return null;
+        }
+
+        private ResponseHeaderOp resolveDynamicOriginOp(String origin) {
+            ResponseHeaderOp op = ResponseHeaderOp.set(HDR_ALLOW_ORIGIN, origin);
+            if (dynamicOriginCache != null && origin.length() <= MAX_CACHED_ORIGIN_LENGTH) {
+                int hash = origin.hashCode();
+                int slot = (hash ^ (hash >>> 16)) & DYNAMIC_ORIGIN_CACHE_MASK;
+                dynamicOriginCache[slot] = new DynamicOriginEntry(origin, op);
+            }
+            return op;
         }
 
         private Map<String, String> buildStaticPreflightHeaders() {
@@ -291,6 +379,18 @@ public final class CorsPluginFactory implements RoutePluginFactory {
                 headers.put(HDR_EXPOSE_HEADERS, exposeHeaders);
             }
             return Collections.unmodifiableMap(headers);
+        }
+
+        private AsciiHeaderPair[] buildStaticPreflightAsciiHeaders() {
+            List<AsciiHeaderPair> pairs = new ArrayList<>(5);
+            pairs.add(new AsciiHeaderPair(ASCII_ALLOW_ORIGIN, ASCII_WILDCARD));
+            pairs.add(new AsciiHeaderPair(ASCII_ALLOW_METHODS, allowMethodsCompiled));
+            pairs.add(new AsciiHeaderPair(ASCII_ALLOW_HEADERS, allowHeadersCompiled));
+            pairs.add(new AsciiHeaderPair(ASCII_MAX_AGE, maxAgeCompiled));
+            if (exposeHeadersCompiled != null) {
+                pairs.add(new AsciiHeaderPair(ASCII_EXPOSE_HEADERS, exposeHeadersCompiled));
+            }
+            return pairs.toArray(new AsciiHeaderPair[0]);
         }
 
         private Map<String, String> buildDynamicPreflightHeaders(String origin, String requestedHeaders) {
@@ -308,7 +408,7 @@ public final class CorsPluginFactory implements RoutePluginFactory {
             headers.put(HDR_ALLOW_HEADERS, effectiveAllowHeaders);
             headers.put(HDR_MAX_AGE, maxAgeValue);
             if (allowCredentials) {
-                headers.put(HDR_ALLOW_CREDENTIALS, "true");
+                headers.put(HDR_ALLOW_CREDENTIALS, TRUE_VALUE);
             }
             if (exposeHeaders != null) {
                 headers.put(HDR_EXPOSE_HEADERS, exposeHeaders);
@@ -318,23 +418,47 @@ public final class CorsPluginFactory implements RoutePluginFactory {
 
         private ResponseHeaderOp[] buildStaticNormalOps() {
             List<ResponseHeaderOp> ops = new ArrayList<>(2);
-            ops.add(ResponseHeaderOp.set(HDR_ALLOW_ORIGIN, WILDCARD));
+            ops.add(OP_ALLOW_ORIGIN_WILDCARD);
             if (exposeHeaders != null) {
                 ops.add(ResponseHeaderOp.set(HDR_EXPOSE_HEADERS, exposeHeaders));
             }
             return ops.toArray(new ResponseHeaderOp[0]);
         }
 
+        private AsciiHeaderPair[] buildStaticNormalAsciiHeaders() {
+            List<AsciiHeaderPair> pairs = new ArrayList<>(2);
+            pairs.add(new AsciiHeaderPair(ASCII_ALLOW_ORIGIN, ASCII_WILDCARD));
+            if (exposeHeadersCompiled != null) {
+                pairs.add(new AsciiHeaderPair(ASCII_EXPOSE_HEADERS, exposeHeadersCompiled));
+            }
+            return pairs.toArray(new AsciiHeaderPair[0]);
+        }
+
         private ResponseHeaderOp[] buildDynamicNormalExtraOps() {
             List<ResponseHeaderOp> ops = new ArrayList<>(3);
-            ops.add(ResponseHeaderOp.add(HDR_VARY, HDR_ORIGIN));
+            ops.add(OP_ADD_VARY_ORIGIN);
             if (allowCredentials) {
-                ops.add(ResponseHeaderOp.set(HDR_ALLOW_CREDENTIALS, "true"));
+                ops.add(OP_ALLOW_CREDENTIALS_TRUE);
             }
             if (exposeHeaders != null) {
                 ops.add(ResponseHeaderOp.set(HDR_EXPOSE_HEADERS, exposeHeaders));
             }
             return ops.toArray(new ResponseHeaderOp[0]);
         }
+
+        private AsciiHeaderPair[] buildDynamicNormalExtraAsciiHeaders() {
+            List<AsciiHeaderPair> pairs = new ArrayList<>(3);
+            pairs.add(new AsciiHeaderPair(ASCII_VARY, ASCII_ORIGIN_VALUE));
+            if (allowCredentials) {
+                pairs.add(new AsciiHeaderPair(ASCII_ALLOW_CREDENTIALS, ASCII_TRUE));
+            }
+            if (exposeHeadersCompiled != null) {
+                pairs.add(new AsciiHeaderPair(ASCII_EXPOSE_HEADERS, exposeHeadersCompiled));
+            }
+            return pairs.toArray(new AsciiHeaderPair[0]);
+        }
+    }
+
+    private record DynamicOriginEntry(String origin, ResponseHeaderOp op) {
     }
 }

@@ -8,13 +8,15 @@ import com.rover.common.spi.plugin.ResponseHeaderOp;
 import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.common.spi.plugin.RoutePluginFactory;
+import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.util.AsciiString;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 /**
  * 内置响应头改写插件（{@code response-rewrite}）：编译期严格禁止改写 HTTP 帧头并预打包为
- * 不可变 {@link ResponseHeaderOp} 数组，热路径零分配依次登记后放行。
+ * 不可变 {@link ResponseHeaderOp} 与预编译 {@link AsciiString} 头名/头值数组，热路径零分配依次登记后放行。
  */
 public final class ResponseRewritePluginFactory implements RoutePluginFactory {
 
@@ -52,21 +54,21 @@ public final class ResponseRewritePluginFactory implements RoutePluginFactory {
         if (total == 0) {
             return (context, chain) -> chain.doFilter(context);
         }
-        ResponseHeaderOp[] compiled = new ResponseHeaderOp[total];
+        CompiledResponseOp[] compiled = new CompiledResponseOp[total];
         int idx = 0;
         for (Map.Entry<String, String> entry : setMap.entrySet()) {
             String name = validateResponseHeaderName(entry.getKey(), "set");
             String value = BuiltinPluginSupport.validateHeaderValue(entry.getValue(), "set");
-            compiled[idx++] = ResponseHeaderOp.set(name, value);
+            compiled[idx++] = CompiledResponseOp.set(name, value);
         }
         for (Map.Entry<String, String> entry : addMap.entrySet()) {
             String name = validateResponseHeaderName(entry.getKey(), "add");
             String value = BuiltinPluginSupport.validateHeaderValue(entry.getValue(), "add");
-            compiled[idx++] = ResponseHeaderOp.add(name, value);
+            compiled[idx++] = CompiledResponseOp.add(name, value);
         }
         for (String rawName : removeList) {
             String name = validateResponseHeaderName(rawName, "remove");
-            compiled[idx++] = ResponseHeaderOp.remove(name);
+            compiled[idx++] = CompiledResponseOp.remove(name);
         }
         if (compiled.length == 1) {
             return new SingleOpResponseRewritePlugin(compiled[0]);
@@ -80,12 +82,47 @@ public final class ResponseRewritePluginFactory implements RoutePluginFactory {
         return name;
     }
 
-    private static final class SingleOpResponseRewritePlugin implements RoutePlugin {
+    /** 预编译响应头操作：保存不可变 SPI 操作实例与预编译 Netty {@link AsciiString} 头名/头值。 */
+    record CompiledResponseOp(ResponseHeaderOp op, AsciiString asciiName, CharSequence compiledValue) {
 
+        static CompiledResponseOp set(String name, String value) {
+            return new CompiledResponseOp(
+                    ResponseHeaderOp.set(name, value),
+                    AsciiString.cached(name),
+                    HeaderRewritePluginFactory.compileHeaderValue(value));
+        }
+
+        static CompiledResponseOp add(String name, String value) {
+            return new CompiledResponseOp(
+                    ResponseHeaderOp.add(name, value),
+                    AsciiString.cached(name),
+                    HeaderRewritePluginFactory.compileHeaderValue(value));
+        }
+
+        static CompiledResponseOp remove(String name) {
+            return new CompiledResponseOp(
+                    ResponseHeaderOp.remove(name),
+                    AsciiString.cached(name),
+                    null);
+        }
+
+        void applyTo(HttpHeaders headers) {
+            switch (op.action()) {
+                case SET -> headers.set(asciiName, compiledValue);
+                case ADD -> headers.add(asciiName, compiledValue);
+                case REMOVE -> headers.remove(asciiName);
+            }
+        }
+    }
+
+    static final class SingleOpResponseRewritePlugin implements RoutePlugin {
+
+        private final CompiledResponseOp compiledOp;
         private final ResponseHeaderOp op;
 
-        private SingleOpResponseRewritePlugin(ResponseHeaderOp op) {
-            this.op = op;
+        private SingleOpResponseRewritePlugin(CompiledResponseOp compiledOp) {
+            this.compiledOp = compiledOp;
+            this.op = compiledOp.op();
         }
 
         @Override
@@ -93,14 +130,23 @@ public final class ResponseRewritePluginFactory implements RoutePluginFactory {
             context.addResponseHeaderOp(op);
             return chain.doFilter(context);
         }
+
+        CompiledResponseOp[] compiledOps() {
+            return new CompiledResponseOp[] { compiledOp };
+        }
     }
 
-    private static final class MultiOpResponseRewritePlugin implements RoutePlugin {
+    static final class MultiOpResponseRewritePlugin implements RoutePlugin {
 
+        private final CompiledResponseOp[] compiledOps;
         private final ResponseHeaderOp[] ops;
 
-        private MultiOpResponseRewritePlugin(ResponseHeaderOp[] ops) {
-            this.ops = ops;
+        private MultiOpResponseRewritePlugin(CompiledResponseOp[] compiledOps) {
+            this.compiledOps = compiledOps;
+            this.ops = new ResponseHeaderOp[compiledOps.length];
+            for (int i = 0; i < compiledOps.length; i++) {
+                this.ops[i] = compiledOps[i].op();
+            }
         }
 
         @Override
@@ -109,6 +155,10 @@ public final class ResponseRewritePluginFactory implements RoutePluginFactory {
                 context.addResponseHeaderOp(ops[i]);
             }
             return chain.doFilter(context);
+        }
+
+        CompiledResponseOp[] compiledOps() {
+            return compiledOps;
         }
     }
 }

@@ -3,7 +3,9 @@ package com.rover.gateway.core.proxy;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -76,6 +78,93 @@ class OutboundFastPathTest {
             assertThrows(IllegalArgumentException.class, () -> ParsedTarget.parse(url), url);
         }
         assertThrows(NullPointerException.class, () -> ParsedTarget.parse(null));
+    }
+
+    @Test
+    void parsedTargetFullCacheHitAndDynamicAuthorityCacheReuse() {
+        ParsedTarget.clearCachesForTest();
+
+        // 1. 静态热路径完整 URL 命中缓存：即使传入不同 String 实例仍 O(1) 零分配返回同一 ParsedTarget
+        String staticUrl = "http://127.0.0.1:8081/api/orders?page=1";
+        ParsedTarget first = ParsedTarget.parse(staticUrl);
+        ParsedTarget second = ParsedTarget.parse(new String(staticUrl));
+        assertSame(first, second, "完整目标 URL 命中应返回同一不可变 ParsedTarget");
+
+        // IPv6 完整 URL 同样支持热缓存复用
+        String ipv6Url = "http://[::1]:8080/ipv6?k=v";
+        ParsedTarget ipv6First = ParsedTarget.parse(ipv6Url);
+        ParsedTarget ipv6Second = ParsedTarget.parse(new String(ipv6Url));
+        assertSame(ipv6First, ipv6Second);
+        assertEquals("[::1]", ipv6First.host());
+        assertEquals(8080, ipv6First.port());
+        assertEquals("/ipv6?k=v", ipv6First.requestUri());
+
+        // 2. 动态路径共享权威段缓存（scheme://host:port）：仅切片一次 requestUri，host/hostHeader 零重新分配
+        ParsedTarget dyn1 = ParsedTarget.parse("http://127.0.0.1:8081/api/users/1001");
+        ParsedTarget dyn2 = ParsedTarget.parse("http://127.0.0.1:8081/api/users/1002?detail=true");
+        ParsedTarget rootSlash = ParsedTarget.parse("http://127.0.0.1:8081/");
+        ParsedTarget rootEmpty = ParsedTarget.parse("http://127.0.0.1:8081");
+        ParsedTarget rootQuery = ParsedTarget.parse("http://127.0.0.1:8081?q=1");
+        assertNotSame(dyn1, dyn2);
+        assertSame(dyn1.host(), dyn2.host(), "同权威段动态路径应复用已缓存 host");
+        assertSame(dyn1.hostHeader(), dyn2.hostHeader(), "同权威段动态路径应复用已缓存 hostHeader");
+        assertSame(dyn1.host(), rootSlash.host());
+        assertSame(dyn1.host(), rootEmpty.host());
+        assertSame(dyn1.host(), rootQuery.host());
+        assertEquals("/api/users/1001", dyn1.requestUri());
+        assertEquals("/api/users/1002?detail=true", dyn2.requestUri());
+        assertEquals("/", rootSlash.requestUri());
+        assertEquals("/", rootEmpty.requestUri());
+        assertEquals("/?q=1", rootQuery.requestUri());
+
+        // 3. 无端口 / 默认端口 / 交叉端口与权威段命中后恶意后缀边界（userinfo / 空格 / 非法 scheme）
+        ParsedTarget httpNoPort = ParsedTarget.parse("http://api.example.com/v1");
+        ParsedTarget httpDefaultPort = ParsedTarget.parse("http://api.example.com:80/v2");
+        assertEquals(80, httpNoPort.port());
+        assertEquals("api.example.com", httpNoPort.hostHeader());
+        assertEquals(80, httpDefaultPort.port());
+        assertEquals("api.example.com", httpDefaultPort.hostHeader());
+
+        ParsedTarget httpsNoPort = ParsedTarget.parse("https://api.example.com/v1");
+        ParsedTarget httpsDefaultPort = ParsedTarget.parse("https://api.example.com:443/v2");
+        ParsedTarget httpsPort80 = ParsedTarget.parse("https://api.example.com:80/v3");
+        assertEquals(443, httpsNoPort.port());
+        assertEquals("api.example.com:443", httpsNoPort.hostHeader());
+        assertEquals(443, httpsDefaultPort.port());
+        assertEquals("api.example.com:443", httpsDefaultPort.hostHeader());
+        assertEquals(80, httpsPort80.port());
+        assertEquals("api.example.com", httpsPort80.hostHeader());
+
+        // 权威段已缓存时，非法路径与带 userInfo 的 URL 仍严格回退 URI 校验
+        assertThrows(IllegalArgumentException.class,
+                () -> ParsedTarget.parse("http://127.0.0.1:8081/has space"));
+        ParsedTarget withUserInfo = ParsedTarget.parse("http://127.0.0.1:8081@backend.example.com:9000/safe");
+        assertEquals("backend.example.com", withUserInfo.host());
+        assertEquals(9000, withUserInfo.port());
+        assertEquals("/safe", withUserInfo.requestUri());
+        assertThrows(IllegalArgumentException.class,
+                () -> ParsedTarget.parse("h2c://127.0.0.1:8081/raw-h2c"));
+    }
+
+    @Test
+    void parsedTargetCachesStayStrictlyBoundedUnderRandomPathFlood() {
+        ParsedTarget.clearCachesForTest();
+        for (int i = 0; i < 6_000; i++) {
+            ParsedTarget p = ParsedTarget.parse("http://10.0.0.1:8080/items/" + i + "?seq=" + i);
+            assertEquals("10.0.0.1", p.host());
+            assertEquals("/items/" + i + "?seq=" + i, p.requestUri());
+        }
+        for (int i = 0; i < 1_200; i++) {
+            String host = "svc-" + i + ".internal";
+            ParsedTarget p = ParsedTarget.parse("http://" + host + ":8080/health");
+            assertEquals(host, p.host());
+        }
+        // 超长 URL 不入静态完整 URL 缓存，但仍精确解析并复用权威段缓存
+        String longQuery = "a".repeat(600);
+        ParsedTarget huge = ParsedTarget.parse("http://10.0.0.1:8080/search?q=" + longQuery);
+        assertEquals("/search?q=" + longQuery, huge.requestUri());
+        assertTrue(ParsedTarget.cachedUrlCountForTest() <= ParsedTarget.URL_CACHE_SIZE);
+        assertTrue(ParsedTarget.cachedAuthorityCountForTest() <= ParsedTarget.AUTHORITY_CACHE_SIZE);
     }
 
     @Test

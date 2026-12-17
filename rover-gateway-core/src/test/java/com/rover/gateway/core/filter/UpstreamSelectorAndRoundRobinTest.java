@@ -277,6 +277,78 @@ class UpstreamSelectorAndRoundRobinTest {
         }
     }
 
+    @Test
+    void proxyForwardJoinUrlCachesHotTargetsAndPreservesEdgeSemantics() {
+        // 1. 热路径拼接结果缓存复用（含普通路径、带 query 与带 stripPrefix）
+        String base = "http://127.0.0.1:8081";
+        String first = ProxyForwardFilter.joinUrl(base, "/api/orders", "/api/orders", null);
+        String second = ProxyForwardFilter.joinUrl(base, new String("/api/orders"), new String("/api/orders"), null);
+        assertEquals("http://127.0.0.1:8081/api/orders", first);
+        assertSame(first, second, "重复热路径 joinUrl 应返回同一缓存字符串");
+
+        String rewritten1 = ProxyForwardFilter.joinRewrittenUrl(base, "/v2/orders?page=1");
+        String rewritten2 = ProxyForwardFilter.joinRewrittenUrl(base, new String("/v2/orders?page=1"));
+        assertEquals("http://127.0.0.1:8081/v2/orders?page=1", rewritten1);
+        assertSame(rewritten1, rewritten2, "重复热路径 joinRewrittenUrl 应返回同一缓存字符串");
+
+        // 2. 边界语义 100% 精确：尾斜杠、缺前导斜杠、空路径、stripPrefix 精确剥离/非完整段不剥离、多协议
+        assertEquals("http://127.0.0.1:8081/users/1?a=1",
+                ProxyForwardFilter.joinUrl("http://127.0.0.1:8081/", "/api/users/1?a=1", "/api/users/1", "/api"));
+        assertEquals("http://127.0.0.1:8081/?debug=1",
+                ProxyForwardFilter.joinUrl("http://127.0.0.1:8081", "/api?debug=1", "/api", " /api/ "));
+        assertEquals("http://127.0.0.1:8081/api2/items",
+                ProxyForwardFilter.joinUrl("http://127.0.0.1:8081", "/api2/items", "/api2/items", "/api"));
+        assertEquals("http://127.0.0.1:8081/",
+                ProxyForwardFilter.joinUrl("http://127.0.0.1:8081/", "", "", null));
+        assertEquals("http://127.0.0.1:8081/no-slash",
+                ProxyForwardFilter.joinUrl("http://127.0.0.1:8081/", "no-slash", "no-slash", null));
+        assertEquals("http://127.0.0.1:8081/rewritten",
+                ProxyForwardFilter.joinRewrittenUrl("http://127.0.0.1:8081/", "rewritten"));
+        assertEquals("h2c://127.0.0.1:9090/grpc.Echo/Say",
+                ProxyForwardFilter.joinUrl("h2c://127.0.0.1:9090", "/grpc.Echo/Say", "/grpc.Echo/Say", null));
+        assertEquals("grpcs://backend.local:9443/pkg.Svc/Call?x=1",
+                ProxyForwardFilter.joinUrl("grpcs://backend.local:9443", "/pkg.Svc/Call?x=1", "/pkg.Svc/Call", null));
+    }
+
+    @Test
+    void upstreamSelectorCachesStaticMultiInstanceAndDynamicSchemeBaseUrls() {
+        // 1. 静态多实例路由复用预构建 ChosenUpstream，消除每请求对象分配
+        RouteConfig route = new RouteConfig();
+        route.setId("multi-cache-svc");
+        route.setBusinessPrefix("/api/mc");
+        route.setTargetUrls(List.of("http://127.0.0.1:18101", "http://127.0.0.1:18102"));
+        StaticUpstreamCluster.rebuild(List.of(route));
+
+        UpstreamSelector selector = new UpstreamSelector(
+                DiscoveryType.STATIC, null, new RoundRobinLoadBalancer(), null, null);
+        GatewayRequestContext ctx = createContext("/api/mc", false);
+        ChosenUpstream r1 = selector.select(route, null, ctx, Set.of());
+        ChosenUpstream r2 = selector.select(route, null, ctx, Set.of());
+        ChosenUpstream r3 = selector.select(route, null, ctx, Set.of());
+        ChosenUpstream r4 = selector.select(route, null, ctx, Set.of());
+        assertNotSame(r1, r2);
+        assertSame(r1, r3, "静态多实例轮询回绕到同实例时应复用预构建 ChosenUpstream");
+        assertSame(r2, r4);
+
+        // 2. 动态发现实例带 metadata（scheme/protocol/普通标签）缓存 baseUrl 且随变更自动失效
+        ServiceInstance h2cInst = instance("10.1.0.2", 9090);
+        h2cInst.getMetadata().put("scheme", "h2c");
+        String h2cBase1 = UpstreamSelector.cachedBaseUrlOf(h2cInst);
+        String h2cBase2 = UpstreamSelector.cachedBaseUrlOf(h2cInst);
+        assertEquals("h2c://10.1.0.2:9090", h2cBase1);
+        assertSame(h2cBase1, h2cBase2, "动态发现 scheme=h2c 实例应缓存 baseUrl 零重复拼接");
+
+        h2cInst.getMetadata().put("scheme", "grpcs");
+        assertEquals("grpcs://10.1.0.2:9090", UpstreamSelector.cachedBaseUrlOf(h2cInst));
+
+        ServiceInstance taggedHttp = instance("10.1.0.3", 8080);
+        taggedHttp.getMetadata().put("version", "v1");
+        String taggedBase1 = UpstreamSelector.cachedBaseUrlOf(taggedHttp);
+        String taggedBase2 = UpstreamSelector.cachedBaseUrlOf(taggedHttp);
+        assertEquals("http://10.1.0.3:8080", taggedBase1);
+        assertSame(taggedBase1, taggedBase2, "含普通 metadata 标签的 HTTP 实例应复用 httpBaseUrl");
+    }
+
     private static RouteConfig staticRoute(String id, String prefix, String targetUrl) {
         RouteConfig route = new RouteConfig();
         route.setId(id);

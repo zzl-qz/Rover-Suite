@@ -32,8 +32,18 @@ import lombok.extern.slf4j.Slf4j;
 public class ProxyForwardFilter implements Filter {
 
     public static final int ORDER = Integer.MAX_VALUE;
+    static final int JOINED_URL_CACHE_SIZE = 1024;
+    static final int REWRITTEN_URL_CACHE_SIZE = 512;
+
     private static final int STREAM_OWNER_CACHE_SIZE = 64;
     private static final int STREAM_OWNER_CACHE_MASK = STREAM_OWNER_CACHE_SIZE - 1;
+    private static final int JOINED_URL_CACHE_MASK = JOINED_URL_CACHE_SIZE - 1;
+    private static final int REWRITTEN_URL_CACHE_MASK = REWRITTEN_URL_CACHE_SIZE - 1;
+    private static final int MAX_CACHED_URI_LENGTH = 256;
+
+    /** 热路径目标 URL 拼接有界直接映射缓存，消除重复字符串切片/拼接，并让 ParsedTarget 按引用 O(1) 命中。 */
+    private static final JoinedUrlEntry[] JOINED_URL_CACHE = new JoinedUrlEntry[JOINED_URL_CACHE_SIZE];
+    private static final RewrittenUrlEntry[] REWRITTEN_URL_CACHE = new RewrittenUrlEntry[REWRITTEN_URL_CACHE_SIZE];
 
     private final HttpProxyClient proxyClient;
     private final UpstreamSelector upstreamSelector;
@@ -335,7 +345,8 @@ public class ProxyForwardFilter implements Filter {
     /** 缓存不可变 StreamOwner（含 isolationKey），避免普通短连接请求每笔重复分配长连接登记元数据。 */
     private ProxyOptions.StreamOwner resolveStreamOwner(
             RouteConfig route, RouteTarget target, ServiceInstance instance) {
-        int slot = (System.identityHashCode(route) * 31 + System.identityHashCode(instance)) & STREAM_OWNER_CACHE_MASK;
+        int slot = mixHash(System.identityHashCode(route) * 31 + System.identityHashCode(instance))
+                & STREAM_OWNER_CACHE_MASK;
         CachedStreamOwner cached = streamOwnerCache[slot];
         if (cached != null && cached.matches(route, target, instance)) {
             return cached.owner;
@@ -399,38 +410,123 @@ public class ProxyForwardFilter implements Filter {
     }
 
     static String joinRewrittenUrl(String baseUrl, String rewrittenUri) {
-        boolean trailingSlash = baseUrl.endsWith("/");
-        boolean leadingSlash = rewrittenUri.startsWith("/");
-        if (!trailingSlash && leadingSlash) {
-            return baseUrl.concat(rewrittenUri);
+        int slot = mixHash(baseUrl.hashCode() * 31 + rewrittenUri.hashCode()) & REWRITTEN_URL_CACHE_MASK;
+        RewrittenUrlEntry cached = REWRITTEN_URL_CACHE[slot];
+        if (cached != null && cached.matches(baseUrl, rewrittenUri)) {
+            return cached.targetUrl;
         }
-        String trimmedBase = trailingSlash ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
-        String normalizedUri = leadingSlash ? rewrittenUri : "/" + rewrittenUri;
-        return trimmedBase + normalizedUri;
+        String joined = computeRewrittenUrl(baseUrl, rewrittenUri);
+        if (rewrittenUri.length() <= MAX_CACHED_URI_LENGTH) {
+            REWRITTEN_URL_CACHE[slot] = new RewrittenUrlEntry(baseUrl, rewrittenUri, joined);
+        }
+        return joined;
     }
 
     static String joinUrl(String baseUrl, String requestUri, String requestPath, String stripPrefix) {
+        int slot = mixHash(joinedUrlHash(baseUrl, requestUri, requestPath, stripPrefix)) & JOINED_URL_CACHE_MASK;
+        JoinedUrlEntry cached = JOINED_URL_CACHE[slot];
+        if (cached != null && cached.matches(baseUrl, requestUri, requestPath, stripPrefix)) {
+            return cached.targetUrl;
+        }
+        String joined = computeJoinedUrl(baseUrl, requestUri, requestPath, stripPrefix);
+        if (requestUri.length() <= MAX_CACHED_URI_LENGTH && requestPath.length() <= MAX_CACHED_URI_LENGTH) {
+            JOINED_URL_CACHE[slot] = new JoinedUrlEntry(baseUrl, requestUri, requestPath, stripPrefix, joined);
+        }
+        return joined;
+    }
+
+    private static String computeRewrittenUrl(String baseUrl, String rewrittenUri) {
+        int baseLen = baseUrl.length();
+        boolean trailingSlash = baseLen > 0 && baseUrl.charAt(baseLen - 1) == '/';
+        int uriLen = rewrittenUri.length();
+        boolean leadingSlash = uriLen > 0 && rewrittenUri.charAt(0) == '/';
+        if (!trailingSlash && leadingSlash) {
+            return baseUrl.concat(rewrittenUri);
+        }
+        int trimmedBaseLen = trailingSlash ? baseLen - 1 : baseLen;
+        int totalLen = trimmedBaseLen + (leadingSlash ? 0 : 1) + uriLen;
+        StringBuilder sb = new StringBuilder(totalLen);
+        sb.append(baseUrl, 0, trimmedBaseLen);
+        if (!leadingSlash) {
+            sb.append('/');
+        }
+        sb.append(rewrittenUri);
+        return sb.toString();
+    }
+
+    private static String computeJoinedUrl(
+            String baseUrl, String requestUri, String requestPath, String stripPrefix) {
         int queryIndex = requestUri.indexOf('?');
-        String forwardPath = requestPath;
+        String pathSource = requestPath;
+        int pathStart = 0;
+        int pathLen = requestPath.length();
         if (stripPrefix != null && !stripPrefix.isEmpty()) {
-            String normalizedStripPrefix = RouteConfig.normalizePrefix(stripPrefix);
+            String normalizedStripPrefix = normalizeStripPrefixFast(stripPrefix);
             if (shouldStripPrefix(normalizedStripPrefix, requestPath)) {
-                forwardPath = requestPath.substring(normalizedStripPrefix.length());
-                if (forwardPath.isBlank()) {
-                    forwardPath = "/";
+                pathStart = normalizedStripPrefix.length();
+                if (isBlankRange(requestPath, pathStart, pathLen)) {
+                    pathSource = "/";
+                    pathStart = 0;
+                    pathLen = 1;
                 }
             }
         }
-        boolean trailingSlash = baseUrl.endsWith("/");
-        boolean leadingSlash = forwardPath.startsWith("/");
-        if (queryIndex < 0 && !trailingSlash && leadingSlash) {
-            return baseUrl.concat(forwardPath);
+        int baseLen = baseUrl.length();
+        boolean trailingSlash = baseLen > 0 && baseUrl.charAt(baseLen - 1) == '/';
+        int remainingPathLen = pathLen - pathStart;
+        boolean leadingSlash = remainingPathLen > 0 && pathSource.charAt(pathStart) == '/';
+        if (queryIndex < 0 && !trailingSlash && pathStart == 0 && leadingSlash) {
+            return baseUrl.concat(pathSource);
         }
-        String trimmedBase = trailingSlash ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
-        String normalizedPath = leadingSlash ? forwardPath : "/" + forwardPath;
-        return queryIndex < 0
-                ? trimmedBase + normalizedPath
-                : trimmedBase + normalizedPath + requestUri.substring(queryIndex);
+        int trimmedBaseLen = trailingSlash ? baseLen - 1 : baseLen;
+        int queryLen = queryIndex >= 0 ? requestUri.length() - queryIndex : 0;
+        int totalLen = trimmedBaseLen + (leadingSlash ? 0 : 1) + remainingPathLen + queryLen;
+        StringBuilder sb = new StringBuilder(totalLen);
+        sb.append(baseUrl, 0, trimmedBaseLen);
+        if (!leadingSlash) {
+            sb.append('/');
+        }
+        sb.append(pathSource, pathStart, pathLen);
+        if (queryIndex >= 0) {
+            sb.append(requestUri, queryIndex, requestUri.length());
+        }
+        return sb.toString();
+    }
+
+    /** 常见已归一化前缀（如 {@code /api}、{@code /}）零分配直返，其余委托 {@link RouteConfig#normalizePrefix}。 */
+    private static String normalizeStripPrefixFast(String stripPrefix) {
+        int len = stripPrefix.length();
+        char first = stripPrefix.charAt(0);
+        char last = stripPrefix.charAt(len - 1);
+        if (first > ' ' && last > ' ' && first != '=' && (len == 1 || last != '/')) {
+            return stripPrefix;
+        }
+        return RouteConfig.normalizePrefix(stripPrefix);
+    }
+
+    private static boolean isBlankRange(String value, int start, int end) {
+        for (int i = start; i < end; i++) {
+            if (!Character.isWhitespace(value.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int joinedUrlHash(
+            String baseUrl, String requestUri, String requestPath, String stripPrefix) {
+        int h = baseUrl.hashCode();
+        int uriHash = requestUri.hashCode();
+        h = 31 * h + uriHash;
+        h = 31 * h + (requestPath == requestUri ? uriHash : requestPath.hashCode());
+        if (stripPrefix != null) {
+            h = 31 * h + stripPrefix.hashCode();
+        }
+        return h;
+    }
+
+    private static int mixHash(int h) {
+        return h ^ (h >>> 16);
     }
 
     private static boolean shouldStripPrefix(String stripPrefix, String requestPath) {
@@ -444,6 +540,51 @@ public class ProxyForwardFilter implements Filter {
     }
 
     private record Attempt(HttpProxyClient.ProxyResult result, ServiceInstance instance) {
+    }
+
+    private static final class JoinedUrlEntry {
+        final String baseUrl;
+        final String requestUri;
+        final String requestPath;
+        final String stripPrefix;
+        final String targetUrl;
+
+        JoinedUrlEntry(
+                String baseUrl,
+                String requestUri,
+                String requestPath,
+                String stripPrefix,
+                String targetUrl) {
+            this.baseUrl = baseUrl;
+            this.requestUri = requestUri;
+            this.requestPath = requestPath;
+            this.stripPrefix = stripPrefix;
+            this.targetUrl = targetUrl;
+        }
+
+        boolean matches(String candidateBase, String candidateUri, String candidatePath, String candidateStrip) {
+            return (baseUrl == candidateBase || baseUrl.equals(candidateBase))
+                    && (requestUri == candidateUri || requestUri.equals(candidateUri))
+                    && (requestPath == candidatePath || requestPath.equals(candidatePath))
+                    && (stripPrefix == candidateStrip || Objects.equals(stripPrefix, candidateStrip));
+        }
+    }
+
+    private static final class RewrittenUrlEntry {
+        final String baseUrl;
+        final String rewrittenUri;
+        final String targetUrl;
+
+        RewrittenUrlEntry(String baseUrl, String rewrittenUri, String targetUrl) {
+            this.baseUrl = baseUrl;
+            this.rewrittenUri = rewrittenUri;
+            this.targetUrl = targetUrl;
+        }
+
+        boolean matches(String candidateBase, String candidateUri) {
+            return (baseUrl == candidateBase || baseUrl.equals(candidateBase))
+                    && (rewrittenUri == candidateUri || rewrittenUri.equals(candidateUri));
+        }
     }
 
     private static final class CachedStreamOwner {
