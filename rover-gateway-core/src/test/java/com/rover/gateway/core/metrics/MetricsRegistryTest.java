@@ -10,6 +10,10 @@ import com.rover.common.json.JsonCodec;
 import com.rover.gateway.core.route.RouteTarget;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /** 「路由 × 上游实例」窗口观测与自洽自检的单元测试。 */
@@ -201,6 +205,100 @@ class MetricsRegistryTest {
         assertEquals(1L, number(v3.get("noUpstreamRejects")));
         assertEquals(Boolean.TRUE, v3.get("capacityProblem"));
         assertEquals(1L, registry.rejectNoUpstream.sum());
+    }
+
+    @Test
+    void recordEarlyRejectionDoesNotIncrementRouteUnmatched() {
+        MetricsRegistry registry = enabledRegistry();
+        registry.recordEarlyRejection(429, HttpConstants.REJECT_CONNECTION_BUSY);
+        registry.recordEarlyRejection(503, HttpConstants.REJECT_INFLIGHT_LIMIT);
+        registry.record(null, 500, 1);
+
+        assertEquals(0L, registry.errRouteUnmatched.sum(), "429/503 早期拒绝及非 404 不应计入 routeUnmatched");
+        assertEquals(3L, registry.totalRequests.sum());
+        assertEquals(1L, registry.status4xx.sum());
+        assertEquals(2L, registry.status5xx.sum());
+
+        // 仅真实未命中路由 404 自增 routeUnmatched
+        registry.record(null, 404, 1);
+        assertEquals(1L, registry.errRouteUnmatched.sum());
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> selfcheck = JsonCodec.fromJson(registry.selfcheckJson(), Map.class);
+        assertEquals(Boolean.TRUE, selfcheck.get("ok"), "早期拒绝与未匹配路由记账后自检必须通过");
+    }
+
+    @Test
+    void recordInstanceFastPathPreservesStableAndMixedGroupUnderConcurrency() throws Exception {
+        MetricsRegistry registry = enabledRegistry();
+        int threads = 8;
+        int loops = 1_000;
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (int t = 0; t < threads; t++) {
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < loops; i++) {
+                            registry.record(ROUTE, 200, 2, "10.0.0.1:8080", 1, false, false, "v1");
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            start.countDown();
+        } finally {
+            pool.shutdown();
+        }
+        assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        MetricsRegistry.RouteMetrics route = registry.routes.get(ROUTE);
+        assertEquals("v1", route.instanceGroups.get("10.0.0.1:8080"));
+        assertEquals((long) threads * loops, route.instanceCounts.get("10.0.0.1:8080").sum());
+
+        // 实例切换版本后转为 __mixed__
+        registry.record(ROUTE, 200, 2, "10.0.0.1:8080", 1, false, false, "v2");
+        assertEquals("__mixed__", route.instanceGroups.get("10.0.0.1:8080"));
+        registry.record(ROUTE, 200, 2, "10.0.0.1:8080", 1, false, false, "v1");
+        assertEquals("__mixed__", route.instanceGroups.get("10.0.0.1:8080"));
+    }
+
+    @Test
+    void metricsTimeRingStrideReservoirPreservesDistributionUnderConcurrency() throws Exception {
+        MetricsTimeRing ring = new MetricsTimeRing(MetricsRegistry.RING_SECONDS);
+        long second = System.currentTimeMillis() / 1000L;
+        int threads = 16;
+        int perThread = 2_000;
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (int t = 0; t < threads; t++) {
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < perThread; i++) {
+                            // 80% 10ms, 20% 200ms -> P50 应为 10ms，P95/P99 应为 200ms
+                            long cost = (i % 5 == 0) ? 200L : 10L;
+                            ring.record(second, cost, false, 200);
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            start.countDown();
+        } finally {
+            pool.shutdown();
+        }
+        assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+
+        MetricsTimeRing.WindowView view = ring.view(second, 60);
+        assertEquals((long) threads * perThread, view.requestCount);
+        assertEquals(MetricsTimeRing.RESERVOIR_SIZE, view.samples.length);
+        assertEquals(200L, view.maxMillis);
+        assertEquals(10L, MetricsRegistry.percentile(view.samples, 0.50));
+        assertEquals(200L, MetricsRegistry.percentile(view.samples, 0.99));
     }
 
     private static final String ROUTE = "order-route";

@@ -4,6 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -135,5 +140,64 @@ class RateLimiterKeyTableTest {
         assertEquals(1, second[0], "同一键应复用已有状态");
         assertEquals(first, second);
         assertEquals(1, table.size());
+    }
+
+    @Test
+    @DisplayName("无锁 GCRA 令牌桶高并发突发上限精确且单键快路径生效")
+    void tokenBucketGcraExactBurstUnderConcurrency() throws Exception {
+        int burst = 64;
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(0, burst);
+        assertEquals(burst, runConcurrentAcquires(limiter, "__global__", 16, 200));
+        assertEquals(burst, runConcurrentAcquires(limiter, "/api/orders", 16, 200));
+        assertEquals(2, limiter.trackedKeys());
+    }
+
+    @Test
+    @DisplayName("无锁 GCRA 令牌桶按速率平滑补充令牌")
+    void tokenBucketGcraRefillsSmoothly() throws Exception {
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(50, 2);
+        assertTrue(limiter.tryAcquire("__global__"));
+        assertTrue(limiter.tryAcquire("__global__"));
+        assertFalse(limiter.tryAcquire("__global__"));
+        Thread.sleep(60L);
+        assertTrue(limiter.tryAcquire("__global__"), "等待 60ms 后应至少补充 1 个令牌");
+    }
+
+    @Test
+    @DisplayName("无锁双槽 CAS 滑动窗口高并发上限精确")
+    void slidingWindowExactLimitUnderConcurrency() throws Exception {
+        int limit = 80;
+        SlidingWindowRateLimiter limiter = new SlidingWindowRateLimiter(limit, 60);
+        assertEquals(limit, runConcurrentAcquires(limiter, "__global__", 16, 200));
+        assertEquals(limit, runConcurrentAcquires(limiter, "/api/items", 16, 200));
+        assertEquals(2, limiter.trackedKeys());
+    }
+
+    private static int runConcurrentAcquires(RateLimiter limiter, String key, int threads, int attemptsPerThread)
+            throws Exception {
+        CountDownLatch startGate = new CountDownLatch(1);
+        AtomicInteger allowed = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (int t = 0; t < threads; t++) {
+                pool.submit(() -> {
+                    try {
+                        startGate.await();
+                        for (int i = 0; i < attemptsPerThread; i++) {
+                            if (limiter.tryAcquire(key)) {
+                                allowed.incrementAndGet();
+                            }
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            startGate.countDown();
+        } finally {
+            pool.shutdown();
+        }
+        assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        return allowed.get();
     }
 }

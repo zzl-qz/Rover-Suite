@@ -45,8 +45,8 @@ import com.rover.gateway.core.trace.TraceSettings;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import lombok.Getter;
@@ -104,93 +104,51 @@ public class GatewayRuntime {
     private final AtomicReference<LoadBalancer> loadBalancer = new AtomicReference<>();
     private final AtomicReference<String> loadBalanceStrategy = new AtomicReference<>(LoadBalancer.ROUND_ROBIN);
 
-    /** 在途请求准入闸门（有界并发）：超过上限时快速返回 503。 */
+    /** 在途请求准入闸门（有界并发）：缓存行隔离的分片许可桶，消除全局 AQS state CAS 乒乓且保证精确上限。 */
     private final int processingPermits;
-    private final Semaphore processingGate;
+    private final StripedPermitGate processingGate;
 
-    public GatewayRuntime(
-            int port,
-            List<RouteConfig> routes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            ServiceDiscovery serviceDiscovery,
-            GatewayRuntimeConfigManager configManager,
-            String adminToken) {
+    public GatewayRuntime(int port, List<RouteConfig> routes, int connectTimeoutMillis, int requestTimeoutMillis,
+            FilterSettings filterSettings, DiscoverySettings discoverySettings, ServiceDiscovery serviceDiscovery,
+            GatewayRuntimeConfigManager configManager, String adminToken) {
         this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
                 serviceDiscovery, configManager, adminToken, new RouteOverlayStore(),
                 GatewayOptions.fromSystemProperties());
     }
 
-    public GatewayRuntime(
-            int port,
-            List<RouteConfig> routes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            ServiceDiscovery serviceDiscovery,
-            GatewayRuntimeConfigManager configManager,
-            String adminToken,
-            RouteOverlayStore routeOverlayStore) {
+    public GatewayRuntime(int port, List<RouteConfig> routes, int connectTimeoutMillis, int requestTimeoutMillis,
+            FilterSettings filterSettings, DiscoverySettings discoverySettings, ServiceDiscovery serviceDiscovery,
+            GatewayRuntimeConfigManager configManager, String adminToken, RouteOverlayStore routeOverlayStore) {
         this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
                 serviceDiscovery, configManager, adminToken, routeOverlayStore,
                 GatewayOptions.fromSystemProperties());
     }
 
-    public GatewayRuntime(
-            int port,
-            List<RouteConfig> routes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            ServiceDiscovery serviceDiscovery,
-            GatewayRuntimeConfigManager configManager,
-            String adminToken,
-            RouteOverlayStore routeOverlayStore,
+    public GatewayRuntime(int port, List<RouteConfig> routes, int connectTimeoutMillis, int requestTimeoutMillis,
+            FilterSettings filterSettings, DiscoverySettings discoverySettings, ServiceDiscovery serviceDiscovery,
+            GatewayRuntimeConfigManager configManager, String adminToken, RouteOverlayStore routeOverlayStore,
             GatewayOptions options) {
         this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
                 serviceDiscovery, configManager, adminToken, routeOverlayStore, options,
                 HealthCheckSettings.defaults());
     }
 
-    public GatewayRuntime(
-            int port,
-            List<RouteConfig> routes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            ServiceDiscovery serviceDiscovery,
-            GatewayRuntimeConfigManager configManager,
-            String adminToken,
-            RouteOverlayStore routeOverlayStore,
-            GatewayOptions options,
-            HealthCheckSettings healthCheckSettings) {
+    public GatewayRuntime(int port, List<RouteConfig> routes, int connectTimeoutMillis, int requestTimeoutMillis,
+            FilterSettings filterSettings, DiscoverySettings discoverySettings, ServiceDiscovery serviceDiscovery,
+            GatewayRuntimeConfigManager configManager, String adminToken, RouteOverlayStore routeOverlayStore,
+            GatewayOptions options, HealthCheckSettings healthCheckSettings) {
         this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
                 serviceDiscovery, configManager, adminToken, routeOverlayStore, options,
                 healthCheckSettings, OtlpSettings.defaults());
     }
 
-    public GatewayRuntime(
-            int port,
-            List<RouteConfig> routes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            ServiceDiscovery serviceDiscovery,
-            GatewayRuntimeConfigManager configManager,
-            String adminToken,
-            RouteOverlayStore routeOverlayStore,
-            GatewayOptions options,
-            HealthCheckSettings healthCheckSettings,
-            OtlpSettings otlpSettings) {
+    public GatewayRuntime(int port, List<RouteConfig> routes, int connectTimeoutMillis, int requestTimeoutMillis,
+            FilterSettings filterSettings, DiscoverySettings discoverySettings, ServiceDiscovery serviceDiscovery,
+            GatewayRuntimeConfigManager configManager, String adminToken, RouteOverlayStore routeOverlayStore,
+            GatewayOptions options, HealthCheckSettings healthCheckSettings, OtlpSettings otlpSettings) {
         this.options = options == null ? GatewayOptions.fromSystemProperties() : options;
         this.processingPermits = this.options.maxInflight();
-        this.processingGate = new Semaphore(this.processingPermits);
+        this.processingGate = new StripedPermitGate(this.processingPermits);
         this.port = port;
         this.adminToken = adminToken;
         this.connectTimeoutMillis = connectTimeoutMillis;
@@ -307,7 +265,7 @@ public class GatewayRuntime {
     }
 
     public int inflightUsed() {
-        return Math.max(0, processingPermits - processingGate.availablePermits());
+        return processingGate.used();
     }
 
     public List<Filter> currentFilters() {
@@ -584,34 +542,24 @@ public class GatewayRuntime {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        if (activeHealthChecker != null) {
-            activeHealthChecker.close();
-        }
-        if (otlpExporter != null) {
-            otlpExporter.close();
-        }
-        streamCoordinator.stop();
-        RoutePluginSnapshot activePlugins = pluginSnapshotRef.getAndSet(RoutePluginSnapshot.empty());
-        if (activePlugins != null) {
-            activePlugins.closeAll();
-        }
-        pluginRegistry.close();
-        assembler.close();
-        LoadBalancerFactory.shutdown();
-        proxyClient.close();
-        routeOverlayStore.operations().close();
-        instanceIsolationStore.close();
-        configActionStore.close();
+        closeResources(true);
     }
 
     private void closeResourcesQuietly() {
         beginDrain();
         closed.set(true);
+        closeResources(false);
+    }
+
+    private void closeResources(boolean stopRuntimeServices) {
         if (activeHealthChecker != null) {
             activeHealthChecker.close();
         }
         if (otlpExporter != null) {
             otlpExporter.close();
+        }
+        if (stopRuntimeServices) {
+            streamCoordinator.stop();
         }
         RoutePluginSnapshot activePlugins = pluginSnapshotRef.getAndSet(RoutePluginSnapshot.empty());
         if (activePlugins != null) {
@@ -619,6 +567,9 @@ public class GatewayRuntime {
         }
         pluginRegistry.close();
         assembler.close();
+        if (stopRuntimeServices) {
+            LoadBalancerFactory.shutdown();
+        }
         proxyClient.close();
         routeOverlayStore.operations().close();
         instanceIsolationStore.close();
@@ -718,6 +669,73 @@ public class GatewayRuntime {
             for (RouteTarget target : route.getTargets()) {
                 serviceDiscovery.ensureWatch(target.serviceName(), target.group());
             }
+        }
+    }
+
+    /** 缓存行隔离（128B 步长）的分片并发闸门：本地分片优先 CAS，耗尽跨分片窃取，总和恒等于 maxPermits - inflight。 */
+    static final class StripedPermitGate {
+        private static final int CACHE_LINE_LONGS = 16;
+        private static final int MAX_SHARDS = 8;
+        private static final int MIN_PERMITS_PER_SHARD = 4;
+
+        private final int maxPermits;
+        private final int shardCount;
+        private final int shardMask;
+        private final int shardCap;
+        private final AtomicLongArray shards;
+
+        StripedPermitGate(int maxPermits) {
+            this.maxPermits = Math.max(0, maxPermits);
+            int targetShards = Math.min(MAX_SHARDS, Math.max(1, Runtime.getRuntime().availableProcessors() * 2));
+            int bounded = this.maxPermits < MIN_PERMITS_PER_SHARD * 2
+                    ? 1 : Integer.highestOneBit(Math.min(targetShards, this.maxPermits / MIN_PERMITS_PER_SHARD));
+            this.shardCount = Math.max(1, bounded);
+            this.shardMask = this.shardCount - 1;
+            this.shardCap = Math.max(2, (this.maxPermits / this.shardCount) * 2);
+            this.shards = new AtomicLongArray(this.shardCount * CACHE_LINE_LONGS);
+            int base = this.maxPermits / this.shardCount;
+            int rem = this.maxPermits % this.shardCount;
+            for (int i = 0; i < this.shardCount; i++) {
+                this.shards.set(i * CACHE_LINE_LONGS, base + (i < rem ? 1 : 0));
+            }
+        }
+
+        boolean tryAcquire() {
+            int home = (int) (Thread.currentThread().getId() & shardMask);
+            for (int i = 0; i < shardCount; i++) {
+                int slot = ((home + i) & shardMask) * CACHE_LINE_LONGS;
+                for (long avail = shards.get(slot); avail > 0L; avail = shards.get(slot)) {
+                    if (shards.compareAndSet(slot, avail, avail - 1L)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        void release() {
+            int home = (int) (Thread.currentThread().getId() & shardMask);
+            int homeSlot = home * CACHE_LINE_LONGS;
+            if (shardCount == 1 || shards.get(homeSlot) < shardCap) {
+                shards.getAndIncrement(homeSlot);
+                return;
+            }
+            for (int i = 1; i < shardCount; i++) {
+                int slot = ((home + i) & shardMask) * CACHE_LINE_LONGS;
+                if (shards.get(slot) < shardCap) {
+                    shards.getAndIncrement(slot);
+                    return;
+                }
+            }
+            shards.getAndIncrement(homeSlot);
+        }
+
+        int used() {
+            long available = 0L;
+            for (int i = 0; i < shardCount; i++) {
+                available += shards.get(i * CACHE_LINE_LONGS);
+            }
+            return (int) Math.max(0L, maxPermits - available);
         }
     }
 }

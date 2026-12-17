@@ -14,6 +14,11 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
@@ -277,6 +282,46 @@ class AuthAndRateLimitPluginTest {
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("burst", -1)));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("limit", 0)));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of("windowSeconds", 0)));
+    }
+
+    @Test
+    void routeRateLimiterLockFreeGcraAndSlidingWindowEnforceExactLimitUnderConcurrency() throws Exception {
+        int quota = 64;
+        RouteRateLimiter.TokenBucket gcra = new RouteRateLimiter.TokenBucket(0.01d, quota);
+        assertEquals(quota, concurrentTryAcquire(gcra, RouteRateLimiter.ROUTE_KEY, 16, 200));
+        assertEquals(quota, concurrentTryAcquire(gcra, "10.0.0.1", 16, 200));
+
+        RouteRateLimiter.SlidingWindow sliding = new RouteRateLimiter.SlidingWindow(quota, 60);
+        assertEquals(quota, concurrentTryAcquire(sliding, RouteRateLimiter.ROUTE_KEY, 16, 200));
+        assertEquals(quota, concurrentTryAcquire(sliding, "10.0.0.2", 16, 200));
+    }
+
+    private static int concurrentTryAcquire(RouteRateLimiter limiter, String key, int threads, int attempts)
+            throws Exception {
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger allowed = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (int t = 0; t < threads; t++) {
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < attempts; i++) {
+                            if (limiter.tryAcquire(key)) {
+                                allowed.incrementAndGet();
+                            }
+                        }
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            start.countDown();
+        } finally {
+            pool.shutdown();
+        }
+        assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        return allowed.get();
     }
 
     private static void assertJwtRejected(RoutePlugin plugin, String token) {

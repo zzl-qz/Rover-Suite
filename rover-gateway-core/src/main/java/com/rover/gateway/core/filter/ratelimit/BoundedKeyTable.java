@@ -2,6 +2,7 @@ package com.rover.gateway.core.filter.ratelimit;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -17,16 +18,26 @@ import java.util.function.Supplier;
 final class BoundedKeyTable<V> {
 
     private static final int DEFAULT_EVICTION_SAMPLE = 64;
+    /** 仅在距上次记录超过 1ms 时更新最近访问时间，消除高频热键的跨核写扩散。 */
+    private static final long TOUCH_INTERVAL_NANOS = 1_000_000L;
 
     private final int maxKeys;
+    private final int halfCapacity;
     private final Map<String, Entry<V>> entries = new ConcurrentHashMap<>();
+    private final AtomicInteger approxSize = new AtomicInteger();
+    private volatile boolean aboveHalf;
 
     BoundedKeyTable(int maxKeys) {
         this.maxKeys = Math.max(1, maxKeys);
+        this.halfCapacity = Math.max(1, this.maxKeys >>> 1);
     }
 
     int size() {
         return entries.size();
+    }
+
+    boolean isAboveHalf() {
+        return aboveHalf;
     }
 
     /** 取已有状态；不存在返回 null，不建键。 */
@@ -35,36 +46,48 @@ final class BoundedKeyTable<V> {
         if (entry == null) {
             return null;
         }
-        entry.touch();
+        if (aboveHalf) {
+            entry.touch();
+        }
         return entry.value;
     }
 
     /**
      * 取状态，缺失时用工厂建一个。
      *
-     * <p>腾出位置永远成功：先尝试淘汰最久未访问的一批键，实在腾不出（例如并发放置）
-     * 就保留新键并让表短暂超限，下一次放置时继续收敛。宁可短时多占几十个键，
-     * 也不能因为「表满」反过来拒绝正常请求。
+     * <p>表未过半时跳过热路径 {@code nanoTime()} 与 {@code lastAccessNanos} 写操作；
+     * 过半后按节流间隔更新，兼顾近似 LRU 淘汰与多核缓存友好性。
      */
     V computeIfAbsent(String key, Supplier<V> factory) {
+        Entry<V> entry = resolveEntry(key, factory);
+        if (aboveHalf) {
+            entry.touch();
+        }
+        return entry.value;
+    }
+
+    /** 解析或创建条目而不触发时钟读取，供调用方在读取一次 {@code nanoTime()} 后复用时间戳更新访问时间。 */
+    Entry<V> resolveEntry(String key, Supplier<V> factory) {
         Entry<V> existing = entries.get(key);
         if (existing != null) {
-            existing.touch();
-            return existing.value;
+            return existing;
         }
         evictIfNeeded();
         Entry<V> created = new Entry<>(factory.get());
         Entry<V> raced = entries.putIfAbsent(key, created);
         if (raced != null) {
-            raced.touch();
-            return raced.value;
+            return raced;
         }
-        return created.value;
+        int currentSize = approxSize.incrementAndGet();
+        if (!aboveHalf && currentSize >= halfCapacity) {
+            aboveHalf = true;
+        }
+        return created;
     }
 
     /** 只读快照式清理：移除空闲最久的一批键，直到表掉到上限以下。 */
     private void evictIfNeeded() {
-        if (entries.size() < maxKeys) {
+        if (approxSize.get() < maxKeys && entries.size() < maxKeys) {
             return;
         }
         int target = Math.max(1, maxKeys - Math.max(1, maxKeys / 16));
@@ -93,12 +116,16 @@ final class BoundedKeyTable<V> {
             for (String candidate : oldest) {
                 if (candidate != null && entries.remove(candidate) != null) {
                     removedAny = true;
+                    approxSize.decrementAndGet();
                 }
             }
             if (!removedAny) {
-                return;
+                break;
             }
         }
+        int exactSize = entries.size();
+        approxSize.set(exactSize);
+        aboveHalf = exactSize >= halfCapacity;
     }
 
     /** 一个键的状态连同它的最近访问时刻。 */
@@ -112,8 +139,18 @@ final class BoundedKeyTable<V> {
             this.lastAccessNanos = System.nanoTime();
         }
 
+        V value() {
+            return value;
+        }
+
         void touch() {
-            lastAccessNanos = System.nanoTime();
+            touch(System.nanoTime());
+        }
+
+        void touch(long nowNanos) {
+            if (nowNanos - lastAccessNanos >= TOUCH_INTERVAL_NANOS) {
+                lastAccessNanos = nowNanos;
+            }
         }
     }
 }

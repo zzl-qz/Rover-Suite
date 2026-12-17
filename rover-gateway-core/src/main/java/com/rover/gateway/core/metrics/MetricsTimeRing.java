@@ -13,8 +13,10 @@ import java.util.concurrent.atomic.LongAdder;
  */
 final class MetricsTimeRing {
 
-    /** 每秒耗时样本蓄水池容量，够算 P99 且内存极小。 */
+    /** 每秒耗时样本蓄水池容量（2 的幂次，够算 P99 且内存极小）。 */
     static final int RESERVOIR_SIZE = 64;
+    private static final int RESERVOIR_SHIFT = 6;
+    private static final int RESERVOIR_MASK = RESERVOIR_SIZE - 1;
 
     private final Slot[] slots;
 
@@ -81,7 +83,7 @@ final class MetricsTimeRing {
             }
             currentMax = slot.maxMillis.get();
         }
-        reservoirAdd(slot, costMillis);
+        reservoirAdd(slot, epochSecond, costMillis);
     }
 
     /** 某一秒的请求数（过期秒返回 0）。 */
@@ -143,17 +145,49 @@ final class MetricsTimeRing {
         }
     }
 
-    /** 蓄水池采样（Algorithm R），固定内存保留代表性耗时样本。 */
-    private static void reservoirAdd(Slot slot, long costMillis) {
-        long seen = slot.sampleCount.incrementAndGet();
-        if (seen <= RESERVOIR_SIZE) {
-            slot.samples[(int) (seen - 1)] = costMillis;
-            slot.sampleSize.incrementAndGet();
-        } else {
+    /**
+     * 无偏步长蓄水池采样（Algorithm R 的 O(log N) 原子操作等价实现）：
+     * 前 64 个样本精确填满蓄水池；满池后按 2 的幂次步长 {@code stride <= approx / 64}
+     * 先做纯线程本地随机过滤，仅以 {@code 1 / stride} 概率推进 {@code sampleCount}
+     * 并以条件概率 {@code (64 * stride) / seen} 均匀替换，使任意样本留存概率仍严格为 {@code 64 / seen}，
+     * 同时把每秒 100k+ 次全局 CAS 压低至 O(log N)（约 700 次）。
+     */
+    private static void reservoirAdd(Slot slot, long epochSecond, long costMillis) {
+        if (slot.sampleSize.get() < RESERVOIR_SIZE) {
+            long seen = slot.sampleCount.incrementAndGet();
+            if (seen <= RESERVOIR_SIZE) {
+                slot.samples[(int) (seen - 1)] = costMillis;
+                slot.sampleSize.incrementAndGet();
+                return;
+            }
             long replaceIndex = ThreadLocalRandom.current().nextLong(seen);
             if (replaceIndex < RESERVOIR_SIZE) {
                 slot.samples[(int) replaceIndex] = costMillis;
             }
+            return;
+        }
+        long approx = slot.sampleCount.get();
+        long stride = Long.highestOneBit(approx >>> RESERVOIR_SHIFT);
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        if (stride <= 1L) {
+            long seen = slot.sampleCount.incrementAndGet();
+            long replaceIndex = rng.nextLong(seen);
+            if (replaceIndex < RESERVOIR_SIZE) {
+                slot.samples[(int) replaceIndex] = costMillis;
+            }
+            return;
+        }
+        if ((rng.nextLong() & (stride - 1L)) != 0L) {
+            return;
+        }
+        if (slot.stamp != epochSecond) {
+            return;
+        }
+        long seen = slot.sampleCount.addAndGet(stride);
+        long threshold = stride << RESERVOIR_SHIFT;
+        long pick = rng.nextLong(seen);
+        if (pick < threshold) {
+            slot.samples[(int) (pick & RESERVOIR_MASK)] = costMillis;
         }
     }
 

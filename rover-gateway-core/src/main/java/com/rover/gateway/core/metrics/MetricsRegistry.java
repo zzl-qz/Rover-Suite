@@ -37,6 +37,11 @@ public class MetricsRegistry {
     /** 路由维度中"未匹配任何路由"的归类键。 */
     public static final String UNMATCHED_ROUTE = "__unmatched__";
 
+    /** 实例在同路由下同时出现多版本归属时的聚合标记。 */
+    private static final String MIXED_GROUP = "__mixed__";
+    private static final int HTTP_NOT_FOUND = 404;
+    private static final long MILLIS_PER_SECOND = 1000L;
+
     /**
      * 版本级汇总判定「样本是否足够」的下限，与 rover-agent-core 的
      * {@code InvestigationRules.MIN_INSTANCE_SAMPLE} 保持一致（=5）：
@@ -184,6 +189,7 @@ public class MetricsRegistry {
         if (!settings.isEnabled() || !context.markMetricsRecorded()) {
             return;
         }
+        long nowMillis = System.currentTimeMillis();
         // SSE 的延迟记到首包，流本身的时长单独统计。
         long cost = context.metricsLatencyMillis();
         long upstreamCost = context.isStreaming()
@@ -192,26 +198,29 @@ public class MetricsRegistry {
         ResponseObservation observation = context.responseObservation();
         int status = context.getStatusCode() == null ? 500 : context.getStatusCode();
         String routeId = UNMATCHED_ROUTE.equals(observation.routeId()) ? null : observation.routeId();
-        record(routeId, status, cost, context.getUpstreamHostPort(),
+        recordInternal(routeId, status, cost, context.getUpstreamHostPort(),
                 upstreamCost, context.isUpstreamConnectFail(), context.isUpstreamTimeout(),
-                observation.group());
+                observation.group(), nowMillis, true);
         if (context.isStreaming()) {
             long durationMillis = Math.max(0, (System.nanoTime() - context.getStartNanos()) / 1_000_000);
             streamsEnded.increment();
             streamDurationMillisSum.add(durationMillis);
         }
-        finalResponses().record(System.currentTimeMillis(), status, cost, observation);
+        finalResponses().record(nowMillis, status, cost, observation);
     }
 
     public void recordEarlyRejection(int status, String reason) {
         if (!settings.isEnabled()) {
             return;
         }
-        record(null, status, 0);
+        long nowMillis = System.currentTimeMillis();
+        // 入口早期拒绝（如 429 CONNECTION_BUSY / 503 INFLIGHT_LIMIT）发生在路由匹配之前，
+        // 绝不能计入 errRouteUnmatched，仅真实 404 未命中路由才自增 routeUnmatched。
+        recordInternal(null, status, 0, null, 0, false, false, null, nowMillis, false);
         ResponseObservation observation = new ResponseObservation(
                 UNMATCHED_ROUTE, null, 0, null, null, null,
                 "GATEWAY", "RECEIVE", reason, true, List.of());
-        finalResponses().record(System.currentTimeMillis(), status, 0, observation);
+        finalResponses().record(nowMillis, status, 0, observation);
     }
 
     /** 记录一次请求（无上游信息，用于路由未匹配/无可用上游等场景）。 */
@@ -244,34 +253,60 @@ public class MetricsRegistry {
         if (!settings.isEnabled()) {
             return;
         }
+        recordInternal(routeId, statusCode, costMillis, upstreamHostPort, upstreamCostMillis,
+                connectFail, timeout, group, System.currentTimeMillis(), true);
+    }
+
+    private void recordInternal(
+            String routeId,
+            int statusCode,
+            long costMillis,
+            String upstreamHostPort,
+            long upstreamCostMillis,
+            boolean connectFail,
+            boolean timeout,
+            String group,
+            long nowMillis,
+            boolean countRouteUnmatched) {
         long cost = Math.max(0, costMillis);
-        long epochSecond = System.currentTimeMillis() / 1000;
+        long epochSecond = nowMillis / MILLIS_PER_SECOND;
 
         totalRequests.increment();
         addStatus(statusCode);
 
-        String routeKey = routeId == null || routeId.isBlank() ? UNMATCHED_ROUTE : routeId;
+        boolean unmatched = routeId == null || routeId.isBlank();
+        String routeKey = unmatched ? UNMATCHED_ROUTE : routeId;
         if (timeout) {
             errProxyTimeout.increment();
         } else if (connectFail) {
             errUpstreamConnect.increment();
         }
-        if (routeId == null || routeId.isBlank()) {
+        if (countRouteUnmatched && unmatched && statusCode == HTTP_NOT_FOUND) {
             errRouteUnmatched.increment();
         }
 
         globalRing.record(epochSecond, cost, statusCode >= 500 && statusCode < 600, statusCode);
-        RouteMetrics routeMetrics = routes.computeIfAbsent(routeKey, key -> new RouteMetrics());
+        RouteMetrics routeMetrics = routes.get(routeKey);
+        if (routeMetrics == null) {
+            routeMetrics = routes.computeIfAbsent(routeKey, key -> new RouteMetrics());
+        }
         routeMetrics.record(statusCode, epochSecond, cost);
 
         // 上游维度 + 路由实例分布：只有真实转发到上游才统计
         if (upstreamHostPort != null && !upstreamHostPort.isBlank()) {
-            upstreams.computeIfAbsent(upstreamHostPort, key -> new UpstreamMetrics())
-                    .record(epochSecond, upstreamCostMillis, connectFail, timeout);
+            UpstreamMetrics upstream = upstreams.get(upstreamHostPort);
+            if (upstream == null) {
+                upstream = upstreams.computeIfAbsent(upstreamHostPort, key -> new UpstreamMetrics());
+            }
+            upstream.record(epochSecond, upstreamCostMillis, connectFail, timeout);
             routeMetrics.recordInstance(upstreamHostPort, normalizeGroup(group));
             // 路由 × 实例维度：按真实 statusCode 归类，才能指出是哪台实例返回了 5xx
-            routeMetrics.upstreamMetrics.computeIfAbsent(upstreamHostPort, key -> new UpstreamMetrics())
-                    .record(epochSecond, upstreamCostMillis, statusCode, connectFail, timeout);
+            UpstreamMetrics routeUpstream = routeMetrics.upstreamMetrics.get(upstreamHostPort);
+            if (routeUpstream == null) {
+                routeUpstream = routeMetrics.upstreamMetrics.computeIfAbsent(
+                        upstreamHostPort, key -> new UpstreamMetrics());
+            }
+            routeUpstream.record(epochSecond, upstreamCostMillis, statusCode, connectFail, timeout);
         }
     }
 
@@ -459,9 +494,18 @@ public class MetricsRegistry {
         }
 
         void recordInstance(String hostPort, String group) {
-            instanceCounts.computeIfAbsent(hostPort, key -> new LongAdder()).increment();
+            LongAdder counter = instanceCounts.get(hostPort);
+            if (counter == null) {
+                counter = instanceCounts.computeIfAbsent(hostPort, key -> new LongAdder());
+            }
+            counter.increment();
+            // 无锁快路径：同实例稳定归属同一版本或已标记多版本混跑时直接返回，避免每请求 CHM 桶锁。
+            String prev = instanceGroups.get(hostPort);
+            if (group.equals(prev) || MIXED_GROUP.equals(prev)) {
+                return;
+            }
             instanceGroups.compute(hostPort, (ignored, previous) -> previous == null || previous.equals(group)
-                    ? group : "__mixed__");
+                    ? group : MIXED_GROUP);
         }
 
         boolean statusSumEqualsTotal() {

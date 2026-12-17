@@ -53,7 +53,7 @@ public final class FinalResponseWindow {
         if (bucket == null) {
             return;
         }
-        BucketCounts counts = bucket.resolveOrDrop(Key.of(observation));
+        BucketCounts counts = bucket.resolveOrDrop(observation);
         if (counts == null) {
             return;
         }
@@ -269,18 +269,32 @@ public final class FinalResponseWindow {
         }
     }
 
-    /** 单秒维度容器：已存在维度与超限拒收路径均完全无锁，仅首次新增维度（每秒至多 256 次）串行准入。 */
+    /** 单秒维度容器：前 4 个热维度命中无锁数组缓存（零 Key 分配与 CHM 查找），其余维度无锁查 CHM。 */
     private static final class SecondBucket {
+        private static final int FAST_CACHE_SIZE = 4;
+
         final long second;
         final ConcurrentHashMap<Key, BucketCounts> rows = new ConcurrentHashMap<>();
         final LongAdder droppedDimensions = new LongAdder();
         final AtomicInteger dimensionCount = new AtomicInteger();
+        private final HotEntry[] fastCache = new HotEntry[FAST_CACHE_SIZE];
 
         SecondBucket(long second) {
             this.second = second;
         }
 
-        BucketCounts resolveOrDrop(Key key) {
+        BucketCounts resolveOrDrop(ResponseObservation observation) {
+            int fastCount = Math.min(dimensionCount.get(), FAST_CACHE_SIZE);
+            for (int i = 0; i < fastCount; i++) {
+                HotEntry entry = fastCache[i];
+                if (entry != null && entry.matches(observation)) {
+                    return entry.counts;
+                }
+            }
+            return resolveSlow(Key.of(observation));
+        }
+
+        private BucketCounts resolveSlow(Key key) {
             BucketCounts existing = rows.get(key);
             if (existing != null) {
                 return existing;
@@ -299,19 +313,34 @@ public final class FinalResponseWindow {
                 if (existing != null) {
                     return existing;
                 }
-                if (dimensionCount.get() >= MAX_DIMENSIONS_PER_SECOND) {
+                int currentCount = dimensionCount.get();
+                if (currentCount >= MAX_DIMENSIONS_PER_SECOND) {
                     droppedDimensions.increment();
                     return null;
                 }
                 BucketCounts created = new BucketCounts();
                 rows.put(key, created);
+                if (currentCount < FAST_CACHE_SIZE) {
+                    fastCache[currentCount] = new HotEntry(key, created);
+                }
                 dimensionCount.incrementAndGet();
                 return created;
             }
         }
     }
 
-    /** 并发无锁写入桶：全部指标与 18 个延迟直方图桶使用 LongAdder，消除高并发 CAS/锁争用。 */
+    private record HotEntry(Key key, BucketCounts counts) {
+        boolean matches(ResponseObservation obs) {
+            return key.generation == obs.generation()
+                    && Objects.equals(key.hostPort, obs.hostPort())
+                    && Objects.equals(key.routeId, obs.routeId())
+                    && Objects.equals(key.group, obs.group())
+                    && Objects.equals(key.resourceUid, obs.resourceUid())
+                    && Objects.equals(key.serviceName, obs.serviceName());
+        }
+    }
+
+    /** 并发无锁写入桶：高频固定枚举标签（UPSTREAM/GATEWAY/NONE）直连 LongAdder 字段，冷标签按需建表。 */
     private static final class BucketCounts {
         final LongAdder final5xx = new LongAdder();
         final LongAdder upstream5xx = new LongAdder();
@@ -319,10 +348,12 @@ public final class FinalResponseWindow {
         final LongAdder incomplete = new LongAdder();
         final LongAdder attempts = new LongAdder();
         final LongAdder sumMillis = new LongAdder();
-        final ConcurrentHashMap<String, LongAdder> reasons = new ConcurrentHashMap<>();
-        final ConcurrentHashMap<String, LongAdder> phases = new ConcurrentHashMap<>();
-        final ConcurrentHashMap<String, LongAdder> origins = new ConcurrentHashMap<>();
-        final ConcurrentHashMap<String, LongAdder> attemptPhases = new ConcurrentHashMap<>();
+        final LongAdder originUpstream = new LongAdder();
+        final LongAdder originGateway = new LongAdder();
+        volatile ConcurrentHashMap<String, LongAdder> reasons;
+        volatile ConcurrentHashMap<String, LongAdder> phases;
+        volatile ConcurrentHashMap<String, LongAdder> otherOrigins;
+        volatile ConcurrentHashMap<String, LongAdder> attemptPhases;
         final LongAdder[] histogram = new LongAdder[BOUNDS.length];
 
         BucketCounts() {
@@ -333,26 +364,44 @@ public final class FinalResponseWindow {
             // 先写直方图桶（即请求总数来源），再写派生计数；与 snapshot() 倒序读取配合，保证并发读下总数与直方图严格一致。
             histogram[histogramIndex(cost)].increment();
             sumMillis.add(Math.max(0L, cost));
+            String origin = observation.responseOrigin();
+            boolean isUpstreamOrigin = ORIGIN_UPSTREAM.equals(origin);
+            boolean isGatewayOrigin = !isUpstreamOrigin && ORIGIN_GATEWAY.equals(origin);
             if (status >= HTTP_5XX_MIN && status < HTTP_5XX_MAX_EXCLUSIVE) {
                 final5xx.increment();
-                if (ORIGIN_UPSTREAM.equals(observation.responseOrigin())) {
+                if (isUpstreamOrigin) {
                     upstream5xx.increment();
-                } else if (ORIGIN_GATEWAY.equals(observation.responseOrigin())) {
+                } else if (isGatewayOrigin) {
                     gateway5xx.increment();
                 }
             }
             if (!observation.responseComplete()) {
                 incomplete.increment();
             }
-            incrementTag(origins, observation.responseOrigin());
-            incrementTag(phases, observation.failurePhase());
-            incrementTag(reasons, observation.rejectReason());
+            if (isUpstreamOrigin) {
+                originUpstream.increment();
+            } else if (isGatewayOrigin) {
+                originGateway.increment();
+            } else if (isRecordedTag(origin)) {
+                incrementTag(otherOriginsMap(), origin);
+            }
+            String failurePhase = observation.failurePhase();
+            if (isRecordedTag(failurePhase)) {
+                incrementTag(phasesMap(), failurePhase);
+            }
+            String rejectReason = observation.rejectReason();
+            if (isRecordedTag(rejectReason)) {
+                incrementTag(reasonsMap(), rejectReason);
+            }
             List<ResponseObservation.Attempt> attemptList = observation.attempts();
             int attemptSize = attemptList.size();
             if (attemptSize > 0) {
                 attempts.add(attemptSize);
                 for (int i = 0; i < attemptSize; i++) {
-                    incrementTag(attemptPhases, attemptList.get(i).failurePhase());
+                    String attemptPhase = attemptList.get(i).failurePhase();
+                    if (isRecordedTag(attemptPhase)) {
+                        incrementTag(attemptPhasesMap(), attemptPhase);
+                    }
                 }
             }
         }
@@ -363,7 +412,9 @@ public final class FinalResponseWindow {
             copyTags(copy.attemptPhases, attemptPhases);
             copyTags(copy.reasons, reasons);
             copyTags(copy.phases, phases);
-            copyTags(copy.origins, origins);
+            copyTags(copy.origins, otherOrigins);
+            addFixedOrigin(copy.origins, ORIGIN_UPSTREAM, originUpstream.sum());
+            addFixedOrigin(copy.origins, ORIGIN_GATEWAY, originGateway.sum());
             copy.attempts = attempts.sum();
             copy.incomplete = incomplete.sum();
             copy.upstream5xx = upstream5xx.sum();
@@ -380,10 +431,69 @@ public final class FinalResponseWindow {
             return copy;
         }
 
-        private static void incrementTag(ConcurrentHashMap<String, LongAdder> map, String key) {
-            if (key == null || key.isBlank() || TAG_NONE.equals(key)) {
-                return;
+        private ConcurrentHashMap<String, LongAdder> reasonsMap() {
+            ConcurrentHashMap<String, LongAdder> map = reasons;
+            if (map != null) {
+                return map;
             }
+            synchronized (this) {
+                if (reasons == null) {
+                    reasons = new ConcurrentHashMap<>();
+                }
+                return reasons;
+            }
+        }
+
+        private ConcurrentHashMap<String, LongAdder> phasesMap() {
+            ConcurrentHashMap<String, LongAdder> map = phases;
+            if (map != null) {
+                return map;
+            }
+            synchronized (this) {
+                if (phases == null) {
+                    phases = new ConcurrentHashMap<>();
+                }
+                return phases;
+            }
+        }
+
+        private ConcurrentHashMap<String, LongAdder> otherOriginsMap() {
+            ConcurrentHashMap<String, LongAdder> map = otherOrigins;
+            if (map != null) {
+                return map;
+            }
+            synchronized (this) {
+                if (otherOrigins == null) {
+                    otherOrigins = new ConcurrentHashMap<>();
+                }
+                return otherOrigins;
+            }
+        }
+
+        private ConcurrentHashMap<String, LongAdder> attemptPhasesMap() {
+            ConcurrentHashMap<String, LongAdder> map = attemptPhases;
+            if (map != null) {
+                return map;
+            }
+            synchronized (this) {
+                if (attemptPhases == null) {
+                    attemptPhases = new ConcurrentHashMap<>();
+                }
+                return attemptPhases;
+            }
+        }
+
+        private static boolean isRecordedTag(String key) {
+            return key != null && !TAG_NONE.equals(key) && !key.isBlank();
+        }
+
+        private static void addFixedOrigin(Map<String, Long> into, String key, long value) {
+            if (value > 0L) {
+                into.put(key, value);
+            }
+        }
+
+        private static void incrementTag(ConcurrentHashMap<String, LongAdder> map, String key) {
             LongAdder counter = map.get(key);
             if (counter == null) {
                 counter = map.computeIfAbsent(key, ignored -> new LongAdder());
@@ -392,6 +502,9 @@ public final class FinalResponseWindow {
         }
 
         private static void copyTags(Map<String, Long> into, ConcurrentHashMap<String, LongAdder> from) {
+            if (from == null) {
+                return;
+            }
             from.forEach((key, adder) -> {
                 long value = adder.sum();
                 if (value > 0L) {

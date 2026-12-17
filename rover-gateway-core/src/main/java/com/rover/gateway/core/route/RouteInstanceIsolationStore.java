@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Collectors;
 
 /** 路由代次级实例隔离持久存储：默认内置 SQLite，支持配置切换 MySQL / PostgreSQL / H2。 */
 public final class RouteInstanceIsolationStore implements AutoCloseable {
@@ -288,20 +287,47 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
 
     public List<Isolation> active(String routeUid, long generation, String routeId,
                                   String serviceName, String group) {
+        Map<String, Isolation> map = active.get();
+        if (map.isEmpty()) {
+            return List.of();
+        }
         String normalizedGroup = group == null ? "" : group;
-        return active.get().values().stream()
-                .filter(row -> row.key().routeUid().equals(routeUid)
-                        && row.key().generation() == generation
-                        && row.key().routeId().equals(routeId)
-                        && row.key().serviceName().equals(serviceName)
-                        && (normalizedGroup.isEmpty() || row.key().group().equals(normalizedGroup)))
-                .toList();
+        Isolation single = null;
+        List<Isolation> matched = null;
+        for (Isolation row : map.values()) {
+            Key key = row.key();
+            if (key.generation() == generation
+                    && key.routeUid().equals(routeUid)
+                    && key.routeId().equals(routeId)
+                    && key.serviceName().equals(serviceName)
+                    && (normalizedGroup.isEmpty() || key.group().equals(normalizedGroup))) {
+                if (single == null) {
+                    single = row;
+                } else {
+                    if (matched == null) {
+                        matched = new ArrayList<>(4);
+                        matched.add(single);
+                    }
+                    matched.add(row);
+                }
+            }
+        }
+        if (matched != null) {
+            return List.copyOf(matched);
+        }
+        return single == null ? List.of() : List.of(single);
     }
 
     /** Exact identity lookup for the live request snapshot, including the host/port fence. */
     public boolean isolates(Key key) {
-        Isolation row = active.get().get(key.cacheKey());
-        return !readable || row != null;
+        if (!readable) {
+            return true;
+        }
+        Map<String, Isolation> map = active.get();
+        if (map.isEmpty()) {
+            return false;
+        }
+        return map.get(key.cacheKey()) != null;
     }
 
     public boolean healthy() {
@@ -585,17 +611,20 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
         }
 
         String canonical() {
-            return java.util.stream.Stream.of(
-                            routeUid,
-                            Long.toString(generation),
-                            routeId,
-                            serviceName,
-                            group,
-                            instanceId,
-                            host,
-                            Integer.toString(port))
-                    .map(value -> value.length() + ":" + value)
-                    .collect(Collectors.joining());
+            StringBuilder sb = new StringBuilder(96);
+            appendLengthPrefixed(sb, routeUid);
+            appendLengthPrefixed(sb, Long.toString(generation));
+            appendLengthPrefixed(sb, routeId);
+            appendLengthPrefixed(sb, serviceName);
+            appendLengthPrefixed(sb, group);
+            appendLengthPrefixed(sb, instanceId);
+            appendLengthPrefixed(sb, host);
+            appendLengthPrefixed(sb, Integer.toString(port));
+            return sb.toString();
+        }
+
+        private static void appendLengthPrefixed(StringBuilder sb, String value) {
+            sb.append(value.length()).append(':').append(value);
         }
     }
 
