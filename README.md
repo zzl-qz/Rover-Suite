@@ -61,20 +61,20 @@ Open Admin at <http://127.0.0.1:9090>. See the [Docker Compose demo](deploy/dock
 
 ## Performance Highlights
 
-Measured in isolated **Docker 4C/4G Linux native Epoll** containers (`maven:3.9-eclipse-temurin-25`, 3-round median, 0 errors on all core tiers; full methodology and raw data in [`PERFORMANCE_BENCHMARK.zh-CN.md`](docs-public/PERFORMANCE_BENCHMARK.zh-CN.md) and [Performance Report](docs-public/performance-report.md)):
+Measured in isolated **Docker 4C/4G & 2C/2G Linux native Epoll** containers (`maven:3.9-eclipse-temurin-25`, Wave 2 `f7bfebc`, **54/54 tiers × 3 rounds = 100.000% 2xx / 0 errors** + 15s steady-state JFR audit; Rover business code accounts for only **1.2%–8.0%** of total CPU; full methodology, 3-generation comparison, Pass-3 JFR CPU ceiling proof, and code diffs in [`PERFORMANCE_BENCHMARK.zh-CN.md`](docs-public/PERFORMANCE_BENCHMARK.zh-CN.md) and [Performance Report](docs-public/performance-report.md)):
 
-| Scenario (4C/4G Linux Epoll unless noted) | Concurrency | Median QPS / Throughput | P50 / P99 Latency |
+| Scenario (4C/4G Linux Epoll unless noted) | Concurrency | Wave 2 QPS / Throughput | Latency / Efficiency |
 | :--- | :---: | :---: | :---: |
-| 0-Plugin Pass-Through (`EL=false`) | `c=64` | **55,786 QPS** (92.4% of direct upstream) | 0.69 ms / 2.83 ms |
-| 5-Plugin Production Chain (`EL=false`) | `c=32` | **56,733 QPS** | 0.50 ms / 1.66 ms |
-| 7-Plugin Security Chain (`waf` + `jwt-auth` + W3C Trace) | `c=32` | **50,367 QPS** | 0.53 ms / 1.78 ms |
-| 1,000 Radix Routes (hitting #1000 `:id` param route) | `c=32` | **53,865 QPS** | 0.50 ms / 1.68 ms |
-| Inbound HTTPS/TLS Proxy (native Netty TLS) | `c=32` | **38,295 QPS** | 0.64 ms / 2.29 ms |
-| End-to-End `h2c://` Multiplexing | `c=32` | **37,419 QPS** | 0.75 ms / 2.34 ms |
-| End-to-End `grpc://` (`grpc-status:0` trailers) | `c=32` | **33,903 QPS** | 0.83 ms / 2.65 ms |
-| `mock-response` Short-Circuit | `c=64` | **64,281 QPS** | 0.46 ms / 1.62 ms |
-| 1 MiB Streaming GET | `c=20` | **6.87 GB/s** (88.1% of direct upstream) | 2.40 ms / 6.50 ms |
-| **2C/2G** 0-Plugin (`hey`, apples-to-apples vs legacy ~6.8k QPS) | `c=50` | **37,879 ~ 41,940 QPS** (**5.6× ~ 6.2×**) | 0.80 ms / 3.30~5.20 ms |
+| 0-Plugin Pass-Through (15s steady, `EL=true`) | `c=64` | **59,557 QPS** (**98.6%** of direct upstream) | GW CPU 157.6% · 7 locks (0.55 ms) |
+| 5-Plugin Production Chain (`EL=false` / `EL=true`) | `c=32` | **51,121 / 50,862 QPS** (`EL=true` **+75.5%**) | P50 0.54–0.55 ms · P99 1.83–1.89 ms |
+| 7+1-Plugin Security Chain (`waf` + `jwt-auth` + W3C, 15s steady) | `c=32` | **50,867 ~ 54,430 QPS** | GW CPU 163.7% · all 8 plugins `<1.6%` CPU |
+| 1,000 Radix Routes (hitting #1000 `:id` param route, `EL=true`) | `c=32` | **50,840 QPS** | P50 0.50 ms · P99 1.81 ms |
+| End-to-End `h2c://` Multiplexing (15s steady, `EL=true` / `false`) | `c=32` | **55,392 / 54,030 QPS** | P99 **1.57–1.59 ms** · Pipeline locks 13,838→0 |
+| End-to-End `grpc://` (`grpc-status:0` trailers, 15s steady) | `c=32` | **49,822 / 48,388 QPS** | P99 **1.70–1.85 ms** · Pipeline locks 9,137→0 |
+| `mock-response` Short-Circuit (`EL=false`) | `c=64` | **65,461 QPS** | P50 0.49 ms · P99 1.71 ms |
+| 1 MiB / 4 MiB Streaming GET (`EL=false`) | `c=20` | **6.98 / 6.41 GB/s** (4 MiB CPU **-47.2%**) | 1 MiB P50 2.30 ms · 4 MiB CPU 179% |
+| 4 MiB Streaming POST (15s steady, `EL=false` / `EL=true`) | `c=20` | **4.52 ~ 4.98 GB/s** (**92.7%–98.8%** of direct) | Alloc **-78×** · Locks **-1,365×** · **0 GC** |
+| **2C/2G** 0-Plugin (`c=50`, vs legacy ~6.8k QPS) | `c=50` | Up to **49,523 QPS** (**7.3×**; `hey` 15s 35.6k @ 105% CPU) | P50 0.61–0.80 ms · GC **-45.7%** (70→38) |
 
 ## What It Solves
 

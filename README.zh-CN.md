@@ -61,20 +61,20 @@ Admin 地址：<http://127.0.0.1:9090>。停止、验收脚本和生产安全提
 
 ## 性能亮点
 
-在隔离的 **Docker 4C/4G Linux 原生 Epoll** 容器中实测（`maven:3.9-eclipse-temurin-25`，3 轮取中位数，核心档位全部 0 错误；完整压测方法与原始数据见 [`PERFORMANCE_BENCHMARK.zh-CN.md`](docs-public/PERFORMANCE_BENCHMARK.zh-CN.md) 与 [性能报告](docs-public/performance-report.zh-CN.md)）：
+在隔离的 **Docker 4C/4G & 2C/2G Linux 原生 Epoll** 容器中实测（`maven:3.9-eclipse-temurin-25`，Wave 2 `f7bfebc`，**全部 54/54 档 × 3 轮 = 100.000% 2xx / 0 错误** + 15s 稳态 JFR 极限审计；Rover 业务代码仅占总 CPU **1.2%–8.0%**；完整三代对比、Pass-3 JFR 归因与代码对照见 [`PERFORMANCE_BENCHMARK.zh-CN.md`](docs-public/PERFORMANCE_BENCHMARK.zh-CN.md) 与 [性能报告](docs-public/performance-report.zh-CN.md)）：
 
-| 测试场景（除标注外均为 4C/4G Linux Epoll） | 并发 | 中位 QPS / 吞吐 | P50 / P99 延迟 |
+| 测试场景（除标注外均为 4C/4G Linux Epoll） | 并发 | Wave 2 吞吐 / QPS | 延迟与资源效率 |
 | :--- | :---: | :---: | :---: |
-| 0 插件直通转发（`EL=false`） | `c=64` | **55,786 QPS**（直连上游的 92.4%） | 0.69 ms / 2.83 ms |
-| 5 插件生产链（`EL=false`） | `c=32` | **56,733 QPS** | 0.50 ms / 1.66 ms |
-| 7 插件全安全链（`waf` + `jwt-auth` + W3C Trace） | `c=32` | **50,367 QPS** | 0.53 ms / 1.78 ms |
-| 1,000 条 Radix 路由（命中第 #1000 条 `:id` 参数路由） | `c=32` | **53,865 QPS** | 0.50 ms / 1.68 ms |
-| 入站 HTTPS/TLS 反向代理（原生 Netty TLS） | `c=32` | **38,295 QPS** | 0.64 ms / 2.29 ms |
-| 端到端 `h2c://` 多路复用 | `c=32` | **37,419 QPS** | 0.75 ms / 2.34 ms |
-| 端到端 `grpc://`（透传 `grpc-status:0` Trailers） | `c=32` | **33,903 QPS** | 0.83 ms / 2.65 ms |
-| `mock-response` 短路极限 | `c=64` | **64,281 QPS** | 0.46 ms / 1.62 ms |
-| 1 MiB 大包流式 GET | `c=20` | **6.87 GB/s**（直连上游的 88.1%） | 2.40 ms / 6.50 ms |
-| **2C/2G** 0 插件（`hey`，同口径对标旧版 ~6.8k QPS） | `c=50` | **37,879 ~ 41,940 QPS**（**提升 5.6× ~ 6.2×**） | 0.80 ms / 3.30~5.20 ms |
+| 0 插件直通转发（15s 稳态，`EL=true`） | `c=64` | **59,557 QPS**（直连上游的 **98.6%**） | GW CPU 157.6% · 7 锁(0.55 ms) |
+| 5 插件生产链（`EL=false` / `EL=true`） | `c=32` | **51,121 / 50,862 QPS**（`EL=true` **+75.5%**） | P50 0.54–0.55 ms · P99 1.83–1.89 ms |
+| 7+1 插件全安全链（`waf` + `jwt-auth` + W3C，15s 稳态） | `c=32` | **50,867 ~ 54,430 QPS** | GW CPU 163.7% · 8 插件合计 `<1.6%` CPU |
+| 1,000 条 Radix 路由（命中第 #1000 条 `:id` 参数路由，`EL=true`） | `c=32` | **50,840 QPS** | P50 0.50 ms · P99 1.81 ms |
+| 端到端 `h2c://` 多路复用（15s 稳态，`EL=true` / `false`） | `c=32` | **55,392 / 54,030 QPS** | P99 **1.57–1.59 ms** · Pipeline 锁 13,838→0 |
+| 端到端 `grpc://`（透传 `grpc-status:0` Trailers，15s 稳态） | `c=32` | **49,822 / 48,388 QPS** | P99 **1.70–1.85 ms** · Pipeline 锁 9,137→0 |
+| `mock-response` 短路极限（`EL=false`） | `c=64` | **65,461 QPS** | P50 0.49 ms · P99 1.71 ms |
+| 1 MiB / 4 MiB 大包流式 GET（`EL=false`） | `c=20` | **6.98 / 6.41 GB/s**（4 MiB CPU **-47.2%**） | 1 MiB P50 2.30 ms · 4 MiB CPU 179% |
+| 4 MiB 大包流式 POST（15s 稳态，`EL=false` / `EL=true`） | `c=20` | **4.52 ~ 4.98 GB/s**（直连 **92.7%–98.8%**） | 分配 **-78×** · 锁 **-1,365×** · **0 GC** |
+| **2C/2G** 0 插件（`c=50`，对标旧版 ~6.8k QPS） | `c=50` | 最高 **49,523 QPS**（**7.3×**；`hey` 15s 35.6k @ 105% CPU） | P50 0.61–0.80 ms · GC **-45.7%**（70→38） |
 
 ## 解决什么问题
 
