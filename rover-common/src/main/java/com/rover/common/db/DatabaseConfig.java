@@ -140,6 +140,32 @@ public record DatabaseConfig(
         };
     }
 
+    /**
+     * 基于显式配置的嵌入式基础路径（或回退路径）派生命名子库配置（如 {@code .state} / {@code .isolations}）。
+     * 若显式配置了 {@code storage.path}，则始终尊重该路径并拼接 {@code suffix}，避免静默忽略用户配置的共享嵌入式路径；
+     * 若仅配置了嵌入式 {@code jdbcUrl} 或属于集中式 MySQL/PostgreSQL，则直接复用当前配置。
+     */
+    public DatabaseConfig deriveSibling(Path defaultBasePath, String suffix) {
+        if (!type.isEmbedded()) {
+            return this;
+        }
+        if (path == null) {
+            return jdbcUrl != null ? this : deriveSibling(defaultBasePath);
+        }
+        String normalizedSuffix = suffix == null ? "" : suffix.trim();
+        String base = stripEmbeddedExtension(path);
+        Path targetBase = Path.of(base + normalizedSuffix).toAbsolutePath();
+        return deriveSibling(targetBase);
+    }
+
+    /** 返回嵌入式数据库去除扩展名后的绝对基础路径（用于派生同行文件如 {@code .fence.json}）；集中式返回回退路径。 */
+    public Path embeddedBasePathOrDefault(Path fallback) {
+        if (!type.isEmbedded() || path == null) {
+            return fallback;
+        }
+        return Path.of(stripEmbeddedExtension(path)).toAbsolutePath();
+    }
+
     /** 返回脱敏后的连接展示描述（不包含密码与敏感 query）。 */
     public String displayTarget() {
         if (type.isEmbedded() && embeddedFile() != null) {
@@ -148,6 +174,23 @@ public record DatabaseConfig(
         String url = effectiveJdbcUrl();
         int queryIdx = url.indexOf('?');
         return queryIdx >= 0 ? url.substring(0, queryIdx) : url;
+    }
+
+    private static String stripEmbeddedExtension(String raw) {
+        String normalized = raw.replace('\\', '/');
+        if (normalized.endsWith(".mv.db")) {
+            return normalized.substring(0, normalized.length() - ".mv.db".length());
+        }
+        if (normalized.endsWith(".sqlite3")) {
+            return normalized.substring(0, normalized.length() - ".sqlite3".length());
+        }
+        if (normalized.endsWith(".sqlite")) {
+            return normalized.substring(0, normalized.length() - ".sqlite".length());
+        }
+        if (normalized.endsWith(".db")) {
+            return normalized.substring(0, normalized.length() - ".db".length());
+        }
+        return normalized;
     }
 
     private static String normalizeSqlitePath(String raw) {

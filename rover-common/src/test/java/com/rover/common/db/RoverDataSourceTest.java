@@ -121,4 +121,23 @@ class RoverDataSourceTest {
         assertThrows(IllegalArgumentException.class,
                 () -> DatabaseConfig.resolve("postgresql", null, null, "rover", "secret", 10));
     }
+
+    @Test
+    void deriveSiblingWithSuffixPreservesExplicitEmbeddedPathAndExternalConfig() {
+        Path sharedPath = tempDir.resolve("shared/routes.db");
+        DatabaseConfig sqlite = DatabaseConfig.sqlite(sharedPath);
+        Path fallback = tempDir.resolve("local/routes.overlay.json.state");
+
+        DatabaseConfig stateDb = sqlite.deriveSibling(fallback, ".state");
+        assertEquals(tempDir.resolve("shared/routes.state.db").toAbsolutePath(), stateDb.embeddedFile());
+        assertEquals(tempDir.resolve("shared/routes.state").toAbsolutePath(),
+                stateDb.embeddedBasePathOrDefault(fallback));
+
+        DatabaseConfig isoDb = sqlite.deriveSibling(fallback, ".isolations");
+        assertEquals(tempDir.resolve("shared/routes.isolations.db").toAbsolutePath(), isoDb.embeddedFile());
+
+        DatabaseConfig pg = DatabaseConfig.postgresql("jdbc:postgresql://127.0.0.1:5432/rover", "rover", "secret");
+        assertEquals(pg, pg.deriveSibling(fallback, ".state"));
+        assertEquals(fallback, pg.embeddedBasePathOrDefault(fallback));
+    }
 }

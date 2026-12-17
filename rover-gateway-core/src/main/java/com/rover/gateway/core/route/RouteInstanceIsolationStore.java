@@ -122,7 +122,7 @@ public final class RouteInstanceIsolationStore implements AutoCloseable {
         Path basePath = routeOverlay.toAbsolutePath().resolveSibling(routeOverlay.getFileName() + ".isolations");
         DatabaseConfig dbConfig = storageConfig == null
                 ? DatabaseConfig.sqlite(basePath)
-                : storageConfig.deriveSibling(basePath);
+                : storageConfig.deriveSibling(basePath, ".isolations");
         this.dataSource = RoverDataSource.open(dbConfig);
         this.dialect = dataSource.dialect();
         initialize();

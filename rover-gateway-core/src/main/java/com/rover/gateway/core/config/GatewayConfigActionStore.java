@@ -73,7 +73,7 @@ public final class GatewayConfigActionStore implements AutoCloseable {
                 .resolveSibling(routeOverlay.getFileName() + ".config-actions");
         DatabaseConfig dbConfig = storageConfig == null
                 ? DatabaseConfig.sqlite(basePath)
-                : storageConfig.deriveSibling(basePath);
+                : storageConfig.deriveSibling(basePath, ".config-actions");
         this.dataSource = RoverDataSource.open(dbConfig);
         this.configs = Objects.requireNonNull(configs);
         try (Connection conn = open();

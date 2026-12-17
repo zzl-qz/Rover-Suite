@@ -61,10 +61,11 @@ public class RouteOperationStore implements AutoCloseable {
         Path basePath = overlay.toAbsolutePath().resolveSibling(overlay.getFileName() + ".state");
         this.dbConfig = storageConfig == null
                 ? DatabaseConfig.sqlite(basePath)
-                : storageConfig.deriveSibling(basePath);
+                : storageConfig.deriveSibling(basePath, ".state");
         this.dialect = SqlDialect.forType(this.dbConfig.type());
         this.externalPool = this.dbConfig.type().isEmbedded() ? null : RoverDataSource.open(this.dbConfig);
-        this.fence = basePath.resolveSibling(basePath.getFileName() + ".fence.json");
+        Path fenceBase = this.dbConfig.embeddedBasePathOrDefault(basePath);
+        this.fence = fenceBase.resolveSibling(fenceBase.getFileName() + ".fence.json");
         this.clock = clock == null ? Clock.systemUTC() : clock;
     }
 
