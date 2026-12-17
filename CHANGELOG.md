@@ -5,104 +5,62 @@ All notable changes to Rover-Suite are documented here. Releases follow
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- Gateway: an enabled retry no longer writes a stray 502 after a successful
-  response (the deferred-error path now requires that the first attempt really
-  produced no response).
-- Gateway: responses without `Content-Length` are framed with chunked encoding
-  instead of being closed, keeping keep-alive connections usable.
-- Gateway: the rate limiter key table evicts idle keys instead of rejecting every
-  new path once it reaches capacity; hitting the cap no longer turns the limiter
-  into a 4096-path allowlist.
-- Gateway: `least_connections` rotates its scan start so idle instances share
-  traffic instead of always picking the first one.
-- Gateway: request bodies are flushed upstream every 8 KiB, and inbound reads
-  pause while the upstream is not writable.
-- WebSocket: handshaking now uses its own timeout budget
-  (`rover.gateway.proxy.websocketHandshakeTimeoutMillis`, default 10 s) instead of
-  the ordinary 3 s request timeout, and the upgraded pipeline no longer keeps
-  HTTP keep-alive/aggregation handlers.
-- Nameserver: `/_manage/events` keeps newest-first ordering after the ring buffer
-  fills up (200 events).
-- Agent: `incident` / `session` rows now save with a version predicate, so
-  concurrent updates no longer silently drop task/incident links.
-- Agent: a failure between task registration and enqueue rolls the registration
-  back instead of leaving the session permanently `SESSION_BUSY`.
-- Agent: `markRunning()` rolls back the thread-bound budget when it throws,
-  keeping the worker thread clean for the next task.
-- Agent: the 30-call read-only tool budget is enforced in local mode too, not
-  only when RBAC is managed.
-- Agent: the weight-change proposal requires an explicit user instruction, so
-  prompt-injected tool output can no longer fabricate a pending change.
-- Agent: durable task events share one scheduler thread instead of one thread per
-  subscription.
-- Admin: login redirect validation rejects backslashes and control characters
-  (`/\evil.com` no longer leaves the site).
-- Admin: `/api/agent/actions/{id}/resolve` requires `APPROVE`, and model config
-  routes are actually guarded by the `/api/model` prefix.
-- Admin: alert ingestion enforces a 16 KiB request-body limit before
-  deserialization, matching the release endpoint.
-- Admin: Actuator binds to a separate loopback management port by default.
-- Admin: `rover-admin` declares its `spring-ai-deepseek` dependency; the module
-  previously failed to compile.
-- Build: executable modules emit `app.jar` (`finalName`), so Docker builds no
-  longer break when the project version changes.
-- Config: the shipped `application.yml` stores data under `./rover-logs` instead
-  of a hard-coded absolute path.
-- Docs: production samples use one management token placeholder and state that
-  Gateway, Nameserver and Admin must share it.
+- **Unified multi-database storage (`com.rover.common.db`):** Switched default embedded persistence to SQLite (Admin WAL `./rover-logs/rover.db`; Gateway transactional route/receipt/isolation state `config/routes.overlay.json.state.db` with `DELETE` + `FULL` sync) with drop-in configuration for MySQL, PostgreSQL, and H2 (`DatabaseType`, `DatabaseConfig`, `RoverDataSource`, `SqlDialect`, `SqlSchemaHelper`).
+- **Compressed Radix Tree routing (`RadixRouteTree`):** Upgraded Gateway route matching from linear scan to $O(L)$ multi-dimensional routing supporting `hosts`, `methods`, `priority`, `conditions` (headers/query/cookie), `:param`, `*wildcard`, and prefix matching, with YAML binding and overlay persistence.
+- **Route-level plugin engine & 12 built-in plugins:** Added `RoutePluginFactory` SPI, immutable pre-compiled `CompiledPlugin[]` execution in `RoutePluginFilter`, reusable `pluginConfigs` templates, management endpoints (`/_manage/plugins`, `/_manage/routes/plugins`, `/_manage/plugin-configs`), and 12 built-in plugins: `mock-response`, `ip-restriction`, linear-time Aho-Corasick anti-ReDoS `waf`, `cors`, `fault-injection`, `key-auth`, `jwt-auth`, `ext-plugin-pre-req`, `rate-limit`, `header-rewrite`, `response-rewrite`, and `traffic-mirror`.
+- **Polyglot external plugin runners (`ext-runners/`):** Added binary RPC protocol (`ExtPluginClient`, `ExtPluginTransportPool`) and zero-dependency Rust (`ext-runners/rust-runner/`) and Python (`ext-runners/python-runner/`) runners for `ext-plugin-pre-req`.
+- **Zero-dependency Rust ops CLI (`roverctl/`):** Added offline-buildable single-binary CLI with `diff` (read-only route preview), `apply` (optimistic-locked idempotent rollout), `doctor` (cluster health diagnostics), and `bench` (multi-threaded HTTP/1.1 Keep-Alive benchmarking).
+- **Native TLS/SNI, end-to-end HTTP/2 (`h2`/`h2c`), gRPC, and WSS:**
+  - Inbound TLS termination with zero-downtime SNI certificate hot-reload (`SniCertRegistry`), ALPN `h2`/`http/1.1` negotiation (`GatewayAlpnHandler`), and automatic cleartext `h2c` detection (`Http2CleartextDetector`).
+  - Native Netty outbound TLS/SNI (`OutboundTlsSupport`), WSS WebSocket relay, and multiplexed HTTP/2 & gRPC outbound proxying (`NettyHttp2UpstreamClient`, `NettyHttp2StreamHandler`) for `h2://`, `h2c://`, `grpc://`, and `grpcs://` with full trailers (`grpc-status` / `grpc-message`) and bidirectional streaming.
+- **Active upstream health checking & Kubernetes probes:** Added `ActiveHealthChecker` + `InstanceHealthTracker` (supporting HTTPS probes with outbound TLS trust config) and unauthenticated `GET /healthz` and `GET /readyz` graceful-drain probes.
+- **W3C Distributed Tracing & async OTLP export:** Added W3C `traceparent` / `tracestate` parsing, propagation (`W3cTraceContext`, `GatewayRequestTracer`, `ProxyHeaderSupport`), parent-sampled flag honoring, and non-blocking OTLP/HTTP JSON export (`OtlpTraceExporter`).
+- **HTTP service discovery & zero-dependency polyglot SDKs (`clients/`):** Added `GET /v1/client/instances` on Nameserver HTTP listener (`8889`) with `ETag` / `If-None-Match` 304 caching and idle-timeout hardening, plus zero-dependency Python, Node.js, and Go SDKs (`clients/`) with bounded reads and Go heartbeat helpers.
+- **Admin UI modernization, Workbench upgrades & security hardening:**
+  - Redesigned Admin control panel with a framed-sheet design system, Radix route editor, visual 12-plugin orchestration & template center, SRE security posture banner, search/filter controls, live pause, and multi-language SDK integration guide.
+  - Upgraded Ops Agent Workbench with modular frontend scripts (`pages/workbench/*`), tabbed Inspector, session search, dynamic prompts, real `storageType` display, and guarded session rename/delete endpoints (`PATCH`/`DELETE /api/agent/sessions/{sessionId}`).
+  - Added Admin security response headers, login brute-force protection (`LoginRateLimiter`), default-password warnings (`usingDefaultPassword`), self-service password rotation (`POST /api/auth/password` with Session ID rotation), and Gateway security posture reporting.
+- **Readability guardrails & documentation:** Added offline Maven Checkstyle enforcement (`config/checkstyle/checkstyle.xml`: `OneStatementPerLine`, `LineLength <= 135`, `FileLength <= 750`), `Checks` assertion utilities, package-level architecture javadocs, `CODEBASE_TOUR.zh-CN.md`, `ROUTE_PLUGINS.zh-CN.md`, `ROVERCTL.zh-CN.md`, and `PERFORMANCE_BENCHMARK.zh-CN.md`.
+- **Earlier foundation additions:**
+  - GitHub Actions CI: gateway/nameserver/agent tests, admin tests, and a documentation link guard.
+  - Unified the project under Apache License 2.0 with third-party attribution (`NOTICE`) and Docker Compose local demo.
+  - Added telemetry collection, record store, Agent historical-log query (`LOG_QUERY`) and operational-knowledge retrieval (`KNOWLEDGE_RETRIEVAL`), and human-approved controlled action `ADJUST_ROUTE_TARGET_WEIGHT` with deterministic execution, read-back verification, and compensation rollback.
+  - Added full Admin metrics diagnostics (global P95/P99, routes, upstreams, version/instance observations, and cumulative reject/retry counters).
+
+### Performance
+
+- **Six-wave Gateway data-plane optimization & Docker 4C/4G + 2C/2G Epoll verification:**
+  1. Embedded default `INFO` `logback.xml` in `rover-gateway-bootstrap` and `rover-nameserver-bootstrap` shaded JARs with `io.netty` and `com.zaxxer.hikari` set to `WARN` (+2.3×~2.5× QPS immediately).
+  2. Made `FinalResponseWindow` lock-free on the hot path (per-second immutable `SecondBucket` + `LongAdder` + $O(1)$ bit-shift histogram buckets) and replaced `AtomicInteger` inflight counters with `LongAdder`.
+  3. Eliminated per-request `ScheduledFuture` allocation in `InboundRequestStall` (per-channel reusable `Watch` slot + background sweeper), made `GatewayRequestContext` collections lazily allocated, and added configurable `rover.gateway.server.workerThreads` (default `0`, auto-clamped to `[2, 16]`).
+  4. Introduced single-EventLoop lock-free `EventLoopChannelPool`, $O(1)$ `UpstreamTimeoutWheel` (`HashedWheelTimer`), regex-free `ParsedTarget`, and zero-copy single-allocation empty-body outbound fast path (`ProxyHeaderSupport.buildEmptyOutboundRequest` + `InboundBodyPipe.attachDiscard`).
+  5. Fixed `FullHttpRequest` leak in `GatewayHttpServerHandler` and stabilized zero-copy streaming backpressure for 256 KiB / 1 MiB / 4 MiB payloads.
+  6. Added `GatewayDataPlaneBenchmarkTest` and completed full-matrix **Docker 4C/4G Linux native Epoll** benchmarks: **55.8k QPS** (0-plugin), **56.7k QPS** (5-plugin), **50.4k QPS** (7-plugin WAF+JWT+W3C), **53.9k QPS** (1,000 Radix routes), **38.3k QPS** (inbound HTTPS/TLS), **37.4k QPS** (end-to-end `h2c://`), **33.9k QPS** (end-to-end `grpc://`), **64.3k QPS** (`mock-response`), **6.87 GB/s** (1 MiB streaming GET), and **37.9k~41.9k QPS** on **2C/2G `c=50`** (**5.6×~6.2×** over legacy ~6.8k QPS).
 
 ### Changed
 
-- `/api/agent/actions/**` writes, including `resolve`, are now covered by the
-  write-stop gate.
+- Refactored oversized classes across `rover-common`, `rover-gateway-core`, `rover-agent-runtime`, and `rover-admin` into cohesive domain handlers, repositories, and coordinators below the 750-line Checkstyle guardrail; eliminated implicit `System.setProperty` configuration backchannels in favor of immutable `GatewayOptions`.
+- `/api/agent/actions/**` writes, including `resolve`, are covered by the write-stop gate.
+
+### Fixed
+
+- Gateway: fixed `FullHttpRequest` direct-memory release and handled-request consumption guard in `GatewayHttpServerHandler`.
+- Gateway: persisted canonical `RouteMatcher` route order on apply to prevent state mismatch on subsequent writes; kept route-isolation composite primary key within MySQL `utf8mb4` 3072-byte index limit.
+- Gateway: hardened `InboundRequestStall` sweeper loop and `EventLoopChannelPool` / abort teardown guards; applied outbound TLS trust config to `ActiveHealthChecker` HTTPS probes; honored W3C parent-sampled trace flag in `GatewayRequestTracer`.
+- Gateway: fixed `RoutePluginFilter` rewritten-URI double-application, compile-time `regexUri` replacement validation, and `writeResponse` header validation / framing safety.
+- Gateway: an enabled retry no longer writes a stray 502 after a successful response; responses without `Content-Length` use chunked framing; rate-limiter key table evicts idle keys at capacity; `least_connections` rotates scan start; request bodies flush upstream every 8 KiB with backpressure; WebSocket handshake uses its own timeout budget (`rover.gateway.proxy.websocketHandshakeTimeoutMillis`, default 10 s).
+- Common: eliminated writer/flush race in `JdbcRecordStore`.
+- Nameserver: `/_manage/events` keeps newest-first ordering after the 200-event ring buffer wraps.
+- Agent: `incident` / `session` rows save with optimistic version predicates; failed task enqueue rolls back `SESSION_BUSY`; `markRunning()` rolls back thread-bound budget on exception; 30-call read-only tool budget applies in local mode too; weight-change proposal requires explicit user instruction; durable task events share one scheduler thread.
+- Admin: eliminated routes table 1280px overflow; sorted events newest-first; hardened login redirect validation, `/api/agent/actions/{id}/resolve` (`APPROVE`), `/api/model` prefix guard, 16 KiB alert body cap, Actuator loopback management port, `spring-ai-deepseek` dependency, and `gateway.loadbalance.strategy` type detection.
+- Build & Config: executable modules (`rover-gateway-bootstrap`, `rover-nameserver-bootstrap`, `rover-admin`) emit `target/app.jar` (`finalName`); shipped `application.yml` stores data under `./rover-logs` instead of a hard-coded absolute path; Compose smoke sign-in sends CSRF token and cookie.
 
 ### Removed
 
-- Root-level `eval-*.txt` evaluation logs are no longer tracked; they are
-  git-ignored.
-- Documentation links that pointed into the ignored `artifacts/` tree are now
-  plain text, so a fresh clone has no dead links.
-
-### Added
-
-- GitHub Actions CI: gateway/nameserver/agent tests, admin tests, and a
-  documentation link guard.
-
-- Unified the project under Apache License 2.0.
-- Added Admin, configuration, deployment, troubleshooting, performance and
-  extension documentation.
-- Added a Docker Compose local demo and third-party attribution summary.
-- Added a complete plugin development/integration guide in English and Chinese,
-  a Chinese Admin API reference, a full configuration reference, and a
-  bilingual release checklist.
-- Added an H2-backed record store with asynchronous write, versioned migration,
-  and per-type retention, capturing config-change / rollback / error /
-  instance-event / metrics-sample / slow-or-error-trace evidence.
-- Added a telemetry collector that periodically samples Gateway/Nameserver
-  metrics, component/instance health transitions, and slow/error traces into
-  the record store.
-- Added Agent historical-log query and built-in operational-knowledge
-  retrieval capabilities (`LOG_QUERY` / `KNOWLEDGE_RETRIEVAL`), answering
-  "what changed / what failed" and "how to configure / onboard" questions.
-- Documented the model-driven conversation path (`ToolLoopService` with nine
-  read-only tools), the record store and telemetry collector, the task-cancel
-  API, and the alert-ingestion API across the bilingual Ops Agent guide,
-  configuration reference, Admin API reference, and user guide.
-- Added the first controlled operational action, `ADJUST_ROUTE_TARGET_WEIGHT`:
-  the agent can only file a pending change (a tenth, proposal-only tool), and a
-  human approval in the Workbench triggers a deterministic executor that
-  re-checks the revision and target weight, commits under the gateway's
-  optimistic lock with a pre-persisted `operationId`, reads the route back to
-  verify, and can compensate a successful change when a human requests rollback.
-  Unknown outcomes stay `UNCERTAIN` and are resolved by re-querying that same
-  `operationId`, never by resubmitting. Persisted in a new `agent_action` table
-  (schema v4).
-- Fixed Admin configuration type detection for `gateway.loadbalance.strategy`.
-- Added full Admin metrics diagnostics: global P95/P99, routes, upstreams, version/instance observations, and cumulative reject/retry counters with explicit window and sample semantics.
-- Updated bilingual guides, current `targets` route examples, real Admin screenshots, and the architecture GIF/PNG/interactive diagram for metrics and human-approved Agent changes.
-- Fixed Compose smoke sign-in to send a CSRF token and cookie before checking Admin overview and full metrics.
+- Root-level `eval-*.txt` evaluation logs are no longer tracked (git-ignored).
+- Documentation links that pointed into the ignored `artifacts/` tree were replaced with plain text so a fresh clone has zero dead links.
 
 ## Release process
 

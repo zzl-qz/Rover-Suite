@@ -4,7 +4,7 @@
 
 <br/>
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [公开文档](docs-public/README.md) · [架构](docs-public/architecture.zh-CN.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [公开文档](docs-public/README.md) · [架构](docs-public/architecture.zh-CN.md) · [变更日志](CHANGELOG.md)
 
 <br/>
 
@@ -16,19 +16,20 @@
 
 <br/>
 
-![Java](https://img.shields.io/badge/Java-17-orange?style=flat-square)
+![Java](https://img.shields.io/badge/Java-17+-orange?style=flat-square)
 ![Netty](https://img.shields.io/badge/Netty-4.1-blue?style=flat-square)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2%20%7C%204.1-green?style=flat-square)
 ![Maven](https://img.shields.io/badge/build-Maven-brightgreen?style=flat-square)
+![Rust](https://img.shields.io/badge/CLI%20%26%20Runners-Rust%20%7C%20Python%20%7C%20Go%20%7C%20Node-0f172a?style=flat-square)
 ![Status](https://img.shields.io/badge/status-preview-0ea5e9?style=flat-square)
 
 <br/>
 
-[快速开始](#快速开始) · [核心亮点](#核心亮点) · [截图](#截图) · [接入方式](#接入方式) · [路线图](#路线图)
+[快速开始](#快速开始) · [核心亮点](#核心亮点) · [性能亮点](#性能亮点) · [截图](#截图) · [接入方式](#接入方式) · [路线图](#路线图)
 
 </div>
 
-> 轻量微服务基础设施，自带注册中心与网关，告别在每个 Nginx 或前端配置里手动维护后端地址。
+> 轻量、高吞吐的微服务基础设施：集 Netty API 网关、服务注册发现、可视化控制台、零依赖 Rust 运维 CLI 与人工审批驱动的运维 Agent 于一体，告别在每个 Nginx 或前端配置里手动维护后端地址。
 
 ## 快速开始
 
@@ -50,19 +51,37 @@ Admin 地址：<http://127.0.0.1:9090>。停止、验收脚本和生产安全提
 
 ## 核心亮点
 
-- **网关和注册发现一套小栈解决：** Gateway 通过本地实例缓存转发请求，Nameserver 负责注册、健康检查和快照推送。
-- **混合语言接入：** Java 服务可用 Starter，Node.js、Python、Go、PHP、C++ 可通过 HTTP+JSON API 注册。
-- **运行态可观察：** Admin 提供实时仪表盘与完整指标诊断，展示全局 P95/P99、路由版本、上游实例和累计拒绝/重试计数，并提供请求追踪、注册事件和可热更新配置视图。
-- **轻量扩展：** Java SPI Filter / LoadBalancer 覆盖常见定制场景，不必一上来引入完整服务网格。
-- **运维 Agent（预览）：** Rover Ops Agent 基于 Gateway 与 Nameserver 的运行态数据做只读故障调查，输出结论、证据来源和采集时间；它还能把一类运维变更——灰度版本权重调整——开成待人工审批的变更单，批准后才执行、执行后回读确认，并可补偿回滚；定位与边界见 [Rover Ops Agent](docs-public/ops-agent.zh-CN.md)。
+- **全协议 Netty 网关数据面：** 原生支持入站 HTTPS/TLS 终止（SNI 多证书热重载 + ALPN `h2` / `http/1.1`）、明文 `h2c` 自动识别、SSE 流式代理、WebSocket（`ws://` / `wss://`），以及出站多路复用 `http://`、`https://`、`h2://`、`h2c://`、`grpc://`、`grpcs://`（完整 Trailers 与双向流透传）。
+- **压缩 Radix Tree 路由与 12 大路由级插件：** $O(L)$ 多维路由匹配（`hosts`、`methods`、`priority`、`conditions`、`:param`、`*wildcard`），内置 12 个编译态路由级插件（`mock-response`、`ip-restriction`、Aho-Corasick 抗 ReDoS `waf`、`cors`、`fault-injection`、`key-auth`、`jwt-auth`、`ext-plugin-pre-req`、`rate-limit`、`header-rewrite`、`response-rewrite`、`traffic-mirror`）及可复用 `pluginConfigs` 模板。
+- **多语言外部插件 Runner 与零依赖 SDK：** 支持通过 [`ext-runners/`](ext-runners/README.md) 使用 Rust / Python 编写外部路由插件（二进制 RPC 对接 `ext-plugin-pre-req`）；Java 服务可用 `rover-nameserver-starter`，Python / Node.js / Go 服务可直接使用 [`clients/`](clients/README.md) 零依赖 HTTP SDK（含 `GET /v1/client/instances` 与 ETag 304 缓存）。
+- **生产级韧性与可观测性：** 主动上游健康检查与 Kubernetes `/healthz` `/readyz` 优雅摘流探针、W3C `traceparent`/`tracestate` 传播与异步 OTLP/HTTP 链路导出、无锁 `FinalResponseWindow` + `LongAdder` 指标体系，以及乐观锁路由热更新与持久操作回执。
+- **零依赖 Rust 运维 CLI（`roverctl`）：** 纯 Rust 标准库离线编译单二进制，开箱提供声明式路由 `diff`、乐观锁原子 `apply`、集群体检 `doctor` 与 HTTP/1.1 Keep-Alive `bench` 压测（详见 [`ROVERCTL.zh-CN.md`](docs-public/ROVERCTL.zh-CN.md)）。
+- **统一多数据库存储：** 默认零依赖嵌入式 SQLite（Admin 默认 WAL `./rover-logs/rover.db`；Gateway 路由事务库默认 `config/routes.overlay.json.state.db`），可按需一键切换至 MySQL、PostgreSQL 或 H2。
+- **现代 Admin 控制台与安全加固：** Framed-sheet 控制面板、可视化 Radix 路由与 12 插件编排中心、SRE 安全姿态横幅、安全响应头、登录防爆破与自助改密、标签化 Ops Workbench（会话搜索/重命名/删除与人工审批灰度权重变更，详见 [Rover Ops Agent](docs-public/ops-agent.zh-CN.md)）。
+
+## 性能亮点
+
+在隔离的 **Docker 4C/4G Linux 原生 Epoll** 容器中实测（`maven:3.9-eclipse-temurin-25`，3 轮取中位数，核心档位全部 0 错误；完整压测方法与原始数据见 [`PERFORMANCE_BENCHMARK.zh-CN.md`](docs-public/PERFORMANCE_BENCHMARK.zh-CN.md) 与 [性能报告](docs-public/performance-report.zh-CN.md)）：
+
+| 测试场景（除标注外均为 4C/4G Linux Epoll） | 并发 | 中位 QPS / 吞吐 | P50 / P99 延迟 |
+| :--- | :---: | :---: | :---: |
+| 0 插件直通转发（`EL=false`） | `c=64` | **55,786 QPS**（直连上游的 92.4%） | 0.69 ms / 2.83 ms |
+| 5 插件生产链（`EL=false`） | `c=32` | **56,733 QPS** | 0.50 ms / 1.66 ms |
+| 7 插件全安全链（`waf` + `jwt-auth` + W3C Trace） | `c=32` | **50,367 QPS** | 0.53 ms / 1.78 ms |
+| 1,000 条 Radix 路由（命中第 #1000 条 `:id` 参数路由） | `c=32` | **53,865 QPS** | 0.50 ms / 1.68 ms |
+| 入站 HTTPS/TLS 反向代理（原生 Netty TLS） | `c=32` | **38,295 QPS** | 0.64 ms / 2.29 ms |
+| 端到端 `h2c://` 多路复用 | `c=32` | **37,419 QPS** | 0.75 ms / 2.34 ms |
+| 端到端 `grpc://`（透传 `grpc-status:0` Trailers） | `c=32` | **33,903 QPS** | 0.83 ms / 2.65 ms |
+| `mock-response` 短路极限 | `c=64` | **64,281 QPS** | 0.46 ms / 1.62 ms |
+| 1 MiB 大包流式 GET | `c=20` | **6.87 GB/s**（直连上游的 88.1%） | 2.40 ms / 6.50 ms |
+| **2C/2G** 0 插件（`hey`，同口径对标旧版 ~6.8k QPS） | `c=50` | **37,879 ~ 41,940 QPS**（**提升 5.6× ~ 6.2×**） | 0.80 ms / 3.30~5.20 ms |
 
 ## 解决什么问题
 
-Gateway 路由变更已支持路由与回执同事务提交、重启回查及同操作号异参拒绝。期限与恢复边界见[持久操作回执](docs-public/gateway-operation-receipts.zh-CN.md)；Agent 整体仍是单机预览版。
+Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的小团队。服务地址变化时，业务服务注册到 Nameserver，Gateway 在数据面完成全协议代理与七层治理，运维团队通过 Admin 或 `roverctl` 安全变更路由，不再到处修改 Nginx 或前端硬编码配置。
 
-单 Admin 的资源 UID、实时角色授权、机器告警令牌、H2 Job/预算恢复、审计与 SSE 重放、停写和备份见[运行基础与验收入口](docs-public/agent-single-admin-foundation.zh-CN.md)。
-
-Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的小团队。服务地址变化时，业务服务注册到 Nameserver，Gateway 只路由到健康实例，不再到处改 Nginx 或前端配置。
+- Gateway 路由变更已支持路由快照与操作回执同事务提交（默认 SQLite；可切 MySQL / PostgreSQL / H2）、重启回查及同 `operationId` 异参拒绝。期限与恢复边界见[持久操作回执](docs-public/gateway-operation-receipts.zh-CN.md)。
+- 单 Admin 的资源 UID、实时角色授权、机器告警令牌、持久 Job/预算恢复（默认 SQLite WAL；可切 MySQL / PostgreSQL / H2）、审计与 SSE 重放、停写和备份见[运行基础与验收入口](docs-public/agent-single-admin-foundation.zh-CN.md)；Ops Agent 整体仍是单机预览版。
 
 ## 截图
 
@@ -89,21 +108,23 @@ Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的�
 ## 当前运行边界
 
 - 当前版本：`1.0.0-SNAPSHOT` 单机预览版。
-- Nameserver 当前是纯内存软状态，重启后的实例由客户端重新注册。
+- Nameserver 当前是纯内存软状态注册表，重启后的实例由存活客户端重新注册，发现链路通过快照推送 + 周期查询对账恢复；多节点 Nameserver 集群高可用尚未实现。
 - 已支持按组发现和 `targets` 加权版本路由；`group` 是路由过滤维度，不是租户安全边界。
-- Gateway 支持 SSE 与 WebSocket 反向代理（上游 WebSocket 使用 `ws://`），但不终止客户端 HTTPS。发现链路依赖重新注册与查询对账恢复；尚未实现 Nameserver 高可用和持久化恢复。
-- 默认配置适合本地或可信网络零配置启动；跨越信任边界时，请收紧监听地址并配置协议、管理面 token 和外层 TLS/ACL。
-- SDK 构件暂未发布到 Maven Central；第一个公开 SDK 版本发布前，请从源码构建。
+- Gateway 已原生支持入站 TLS/SNI/ALPN（`h2` / `http/1.1`）、明文 `h2c`、SSE、WebSocket（`ws://` / `wss://`）与出站多路复用 `http` / `https` / `h2` / `h2c` / `grpc` / `grpcs`。Nameserver 自定义 TCP（`8888`）与 HTTP 管理/注册端口（`8889`）跨信任边界时仍需配置 token、收紧监听地址或置于内网/VPN/外层 TLS 之后。
+- Gateway 限流与熔断均为单实例进程内状态，暂不包含跨节点分布式共享计数。
+- SDK 与可执行产物（`rover-gateway-bootstrap/target/app.jar`、`rover-nameserver-bootstrap/target/app.jar`、`rover-admin/target/app.jar`）暂未发布到 Maven Central，首个公开版本发布前请从源码构建。
 
 ## 接入方式
 
 | 场景 | 入口 |
 | :--- | :--- |
 | Java Spring Boot 服务 | [服务注册指南](docs-public/service-registration.zh-CN.md) · `rover-nameserver-starter` |
-| Node.js / Python / Go / PHP / C++ 服务 | [HTTP+JSON Registrar 示例](examples/http-registration/README.md) |
-| 固定上游或动态服务发现路由 | [使用指南](docs-public/user-guide.zh-CN.md) |
-| 查看或更新运行时配置 | [Admin 使用手册](docs-public/admin-guide.zh-CN.md) · [Admin API](docs-public/admin-api.zh-CN.md) |
-| Filter / LoadBalancer 二次开发 | [插件开发与接入](docs-public/plugin-development.zh-CN.md) |
+| Python / Node.js / Go 服务（注册 + ETag 服务发现） | [零依赖多语言 SDK](clients/README.md) · [HTTP+JSON Registrar 示例](examples/http-registration/README.md) |
+| Radix 多维路由与 12 大内置路由插件 | [路由级插件手册](docs-public/ROUTE_PLUGINS.zh-CN.md) · [使用指南](docs-public/user-guide.zh-CN.md) |
+| 使用 Rust / Python 编写外部路由插件 | [外部插件 Runner 指南](ext-runners/README.md) |
+| 命令行路由编排与压测（`diff` / `apply` / `doctor` / `bench`） | [`roverctl` 使用指南](docs-public/ROVERCTL.zh-CN.md) |
+| 查看或更新运行时配置、指标与 Ops Agent | [Admin 使用手册](docs-public/admin-guide.zh-CN.md) · [Admin API](docs-public/admin-api.zh-CN.md) |
+| Java SPI 扩展（`RoutePluginFactory` / `Filter` / `LoadBalancer`） | [插件开发与接入](docs-public/plugin-development.zh-CN.md) |
 
 ## 文档地图
 
@@ -111,9 +132,11 @@ Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的�
 | :--- | :--- |
 | 第一次跑通请求 | [快速上手](docs-public/quick-start.zh-CN.md) |
 | 理解运行方式和配置边界 | [使用指南](docs-public/user-guide.zh-CN.md) · [配置项参考](docs-public/configuration-reference.zh-CN.md) |
-| 理解系统设计 | [架构与权衡](docs-public/architecture.zh-CN.md) |
-| 部署、加固和上线 | [生产部署](docs-public/production-deployment.zh-CN.md) · [小团队上线 10 条](docs-public/small-team-go-live.zh-CN.md) · [Docker Compose](deploy/docker/README.md) |
-| 排查问题和验证性能 | [故障排查](docs-public/troubleshooting.zh-CN.md) · [性能测试指南](docs-public/benchmark-guide.zh-CN.md) · [性能报告](docs-public/performance-report.zh-CN.md) |
+| 配置 Radix 路由、12 插件与模板复用 | [路由级插件手册](docs-public/ROUTE_PLUGINS.zh-CN.md) · [外部插件 Runner](ext-runners/README.md) |
+| 使用 Rust CLI 运维与压测 | [`roverctl` 使用指南](docs-public/ROVERCTL.zh-CN.md) |
+| 理解系统设计与快速上手源码 | [架构与权衡](docs-public/architecture.zh-CN.md) · [5~10 分钟源码导读](docs-public/CODEBASE_TOUR.zh-CN.md) |
+| 部署、加固和上线 | [生产部署](docs-public/production-deployment.zh-CN.md) · [小团队上线 10 条](docs-public/small-team-go-live.zh-CN.md) · [Docker Compose](deploy/docker/README.md) · [生产配置模板](deploy/production/README.md) |
+| 排查问题和验证性能 | [故障排查](docs-public/troubleshooting.zh-CN.md) · [性能测试指南](docs-public/benchmark-guide.zh-CN.md) · [性能报告](docs-public/performance-report.zh-CN.md) · [数据面压测与调优报告](docs-public/PERFORMANCE_BENCHMARK.zh-CN.md) |
 | 修改源码或维护公开文档 | [二次开发指南](docs-public/development-guide.zh-CN.md) · [发布前检查清单](docs-public/release-checklist.zh-CN.md) |
 | 了解运维 Agent 的定位与边界 | [Rover Ops Agent](docs-public/ops-agent.zh-CN.md) |
 
@@ -121,22 +144,29 @@ Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的�
 
 ## 项目结构
 
+仓库包含 **12 个 Maven 子模块**（连同根父 POM 共 13 个 `pom.xml`）及独立的多语言工具链目录：
+
 | 目录 | 职责 |
 | :--- | :--- |
-| `rover-common` | 协议、编解码和公共能力 |
-| `rover-nameserver-*` | Nameserver 核心、进程、客户端和 Starter |
-| `rover-gateway-*` | Gateway 核心、进程和可选 Nacos 适配器 |
-| `rover-admin` | 可选运行时管理控制台 |
-| `rover-agent-core` | Ops Agent 领域与规则层（领域对象、只读端口、中立快照），不依赖 Spring / Jackson |
-| `rover-agent-runtime` | Ops Agent 运行层：Spring AI ReAct 工具循环、任务生命周期、模型解读 |
-| `rover-gateway-test` | Demo 后端与测试前端，仅用于验证 |
-| `docs-public` | 随源码发布的中英文公开文档 |
+| `rover-common` | 协议帧、SPI 扩展接口（`RoutePluginFactory` / `Filter` / `LoadBalancer`）、统一多库层（`com.rover.common.db`）、落盘记录库与轻量断言 `Checks` |
+| `rover-nameserver-*`（4 个模块） | `core`、`bootstrap`（`target/app.jar`）、`client`、`starter` —— 纯内存注册表、TCP + HTTP 注册发现、租约扫描与快照推送 |
+| `rover-gateway-*`（3 个模块） | `core`、`bootstrap`（`target/app.jar`）与可选 `adapter-nacos` —— Netty HTTP/HTTPS/HTTP2/gRPC/SSE/WS 数据面、Radix 路由、12 插件、主动健康检查与 W3C/OTLP 追踪 |
+| `rover-admin` | 可选运行时管理控制台（`target/app.jar`）、framed-sheet UI、RBAC 与安全加固、遥测采集、大模型网关 |
+| `rover-agent-core` | Ops Agent 零框架纯领域与端口层（不依赖 Spring / Jackson） |
+| `rover-agent-runtime` | Ops Agent 运行层：Spring AI 工具循环、调查任务生命周期、受控权重/配置动作状态机、多库 JDBC 持久化 |
+| `rover-gateway-test/backend` | Demo 后端（`rover-demo`）与验证前端 / `stream-lab` |
+| `roverctl/` | 零三方依赖 Rust 运维与压测 CLI（`diff` / `apply` / `doctor` / `bench`） |
+| `ext-runners/` | 零三方依赖 Rust & Python 外部路由插件 Runner（对接 `ext-plugin-pre-req`） |
+| `clients/` | 零三方依赖 Python / Node.js / Go 注册与 ETag 服务发现 HTTP SDK |
+| `deploy/` | Docker Compose、systemd 与生产配置模板 |
+| `docs-public/` | 随源码发布的中英文公开文档 |
 
 ## 路线图
 
-- 分布式追踪集成，超出 Gateway 本地请求时间线。
-- 更完整的流量治理能力，例如鉴权策略和分布式限流。
 - Nameserver 集群高可用，继续保持租约软状态模型。
+- 跨节点分布式限流与共享配额协同（可选 Redis / 共享存储后端）。
+- 发布 Maven Central 公共 SDK 与 `roverctl` / `ext-runners` 预编译二进制产物。
+- 扩展 Ops Agent 受控变更剧本，支持多步核验与更丰富的自动补偿保护。
 
 ## 反馈与许可证
 

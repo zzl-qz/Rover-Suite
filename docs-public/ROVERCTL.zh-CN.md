@@ -124,7 +124,7 @@ CHECK                  STATUS   DETAIL
 ------------------------------------------------------------------------------
 Gateway Status         OK       UP (port=80, discovery=NAMESERVER, inflight=3/1024, lb=ROUND_ROBIN)
 Gateway Routes         OK       4 route(s), revision=12, lastOp=op-12
-Gateway Plugins        OK       8 registered, 2 template(s) [jwt-auth, rate-limit, ...]
+Gateway Plugins        OK       12 registered, 2 template(s) [mock-response, ip-restriction, waf, ...]
 Instance Isolations    OK       0 active (store durable=true)
 Metrics Selfcheck      OK       7/7 checks passed
 Nameserver Status      OK       UP (port=8888, manage=8889, instances=6, push=true)

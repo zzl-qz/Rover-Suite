@@ -1,9 +1,10 @@
 # Rover-Suite Architecture
 
-[简体中文](./architecture.zh-CN.md) · [Documentation index](./README.md)
+[简体中文](./architecture.zh-CN.md) · [Documentation index](./README.md) · [Codebase Tour (ZH)](./CODEBASE_TOUR.zh-CN.md)
 
 > Companion to [README.zh-CN.md](../README.zh-CN.md) / [README.md](../README.md).  
-> See [Service Registration](./service-registration.md) for the HTTP contract and client lifecycle, and
+> See [Service Registration](./service-registration.md) for the HTTP contract and client lifecycle,
+> [Route Plugins Guide (ZH)](./ROUTE_PLUGINS.zh-CN.md) for the 12 built-in route plugins, and
 > [Development Guide](./development-guide.md) for local build and extension workflows.
 
 ---
@@ -24,37 +25,42 @@ The GIF, PNG, [SVG](./assets/rover-suite-architecture.svg), and interactive diag
 
 ## 1. Overview
 
-Rover-Suite separates the request data plane from the registration and discovery control plane:
+Rover-Suite separates the high-throughput request data plane from the registration, discovery, and operations control plane:
 
 ```text
-Clients
-  → Rover-Gateway
-      → Business Services
+Clients (HTTP/1.1, HTTPS/TLS, h2, h2c, gRPC, SSE, WS/WSS)
+  → Rover-Gateway  (Four-stage Netty data plane: Radix Routing → 12 Plugins → Upstream Select → Proxy)
+      → Business Services (http / https / h2 / h2c / grpc / grpcs / ws / wss)
 
-Business Services
-  → Rover-Nameserver       (provider registration and lease renewal)
+Business Services (Java Starter · Python / Node / Go SDKs · HTTP Registrars)
+  → Rover-Nameserver       (registration, lease renewal, ETag HTTP discovery)
 
 Rover-Nameserver
-  → Rover-Gateway          (instance snapshot push)
+  → Rover-Gateway          (TCP instance snapshot push)
 
 Rover-Gateway
   → Rover-Nameserver       (initial query and periodic reconciliation)
+
+Admin / roverctl / Ops Agent
+  → Gateway & Nameserver   (/_manage/** control, telemetry, diff/apply/doctor/bench)
 ```
 
 | Component | Responsibility |
 | :--- | :--- |
-| Nameserver | In-memory service registration, lease expiry, query, subscription, and snapshot push |
-| Gateway | Routing, local discovery cache, load balancing, reverse proxy, and filters |
+| Nameserver | In-memory soft-state registry, lease expiry, TCP query/subscription/snapshot push, and HTTP+JSON registration & ETag discovery (`GET /v1/client/instances`) |
+| Gateway | Native TLS/SNI/ALPN & `h2c` ingress, $O(L)$ Radix Tree routing, 12 compiled route plugins (+ Rust/Python external runners), active health checks & `/healthz`/`/readyz`, W3C `traceparent` + async OTLP export, local discovery cache, and multiplexed Netty HTTP/1.1, HTTPS, HTTP/2, gRPC, SSE & WS/WSS proxying |
 | Java Client / Starter | TCP registration, heartbeat, reconnect, state replay, and Spring Boot lifecycle integration |
-| HTTP Registrar | Minimal cross-language registration, heartbeat, retry, and best-effort deregistration |
-| Admin | Optional console with a live dashboard, full metrics diagnostics, model configuration, and human approval; off the proxy hot path |
-| Ops Agent | Runs inside the Admin JVM to query facts, investigate alerts, and file pending version-weight changes |
-| Local record store | With a configured path, H2 persists conversations, evidence, changes, and telemetry independently of the Nameserver registry |
+| Cross-language HTTP SDKs & Registrars | Zero-dependency Python, Node.js, and Go SDKs in [`clients/`](../clients/README.md) (registration, heartbeat, graceful unregister, and `ETag`/`If-None-Match` 304 discovery) plus minimal Registrar examples in [`examples/http-registration/`](../examples/http-registration/README.md) |
+| External Plugin Runners (`ext-runners/`) | Zero-dependency Rust and Python binary-RPC runners invoked by Gateway's `ext-plugin-pre-req` route plugin |
+| Ops CLI (`roverctl/`) | Zero-dependency Rust single binary for declarative route `diff`, optimistic-locked `apply`, cluster `doctor`, and Keep-Alive `bench` |
+| Admin | Optional framed-sheet console with live dashboard, full metrics diagnostics, visual Radix/plugin orchestration, RBAC & security hardening, model configuration, and human approval; off the proxy hot path |
+| Ops Agent | Runs inside the Admin JVM to investigate alerts/incidents with read-only tools and file approval-gated version-weight or config changes |
+| Unified multi-DB storage | `com.rover.common.db` defaults to embedded **SQLite** (Admin WAL `./rover-logs/rover.db`; Gateway transactional route/receipt/isolation store `config/routes.overlay.json.state.db` with `DELETE` + `FULL` sync) and supports drop-in switching to **MySQL**, **PostgreSQL**, or **H2**; strictly separate from Nameserver's in-memory registry |
 
-The Nameserver deliberately supports two provider-side transports while keeping one registration model:
+The Nameserver supports two provider-side transports while keeping one registration domain model:
 
-- Java applications use the existing custom TCP client and Spring Boot Starter.
-- Node.js, Python, Go, long-running PHP processes, and C++ applications can use the HTTP+JSON Registration API.
+- Java applications use the custom Netty TCP client and Spring Boot Starter.
+- Python, Node.js, Go, long-running PHP processes, and C++ applications use the HTTP+JSON Registration & Discovery API.
 
 Both transports enter the same
 [`RegistrationService`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/registration/RegistrationService.java)
@@ -68,19 +74,21 @@ Transport adapters do not maintain separate registration rules.
 
 ```mermaid
 flowchart TB
-    subgraph Traffic["Business traffic"]
+    subgraph Traffic["Business traffic (Full-protocol Netty data plane)"]
         direction LR
-        Client["Clients"] -->|"HTTP"| GW["Rover-Gateway"]
-        GW -->|"Route and proxy"| Service["Business services"]
+        Client["Clients"] -->|"HTTP/1.1 · HTTPS/TLS · h2/h2c · gRPC · WS/WSS"| GW["Rover-Gateway"]
+        GW -->|"http/https · h2/h2c · grpc/grpcs · ws/wss"| Service["Business services"]
+        GW -.->|"ext-plugin-pre-req RPC"| Ext["ext-runners (Rust / Python)"]
     end
 
-    subgraph Control["Registration and discovery"]
+    subgraph Control["Registration, discovery and operations"]
         direction LR
         Java["Java · Starter"] -->|"TCP · 8888"| NS["Rover-Nameserver"]
-        Other["Other languages · Registrar"] -->|"HTTP+JSON · 8889"| NS
+        Other["Python / Node / Go SDKs & Registrars"] -->|"HTTP+JSON + ETag · 8889"| NS
         NS -->|"Snapshot push"| Cache["Gateway Discovery / local cache"]
         Cache -.->|"Initial + periodic query"| NS
         Nacos["Optional Nacos adapter"] -.->|"Event snapshots"| Cache
+        Admin["Admin / Ops Agent / roverctl"] -.->|"/_manage/** + SQLite/MySQL/PG/H2"| GW
     end
 
     Cache -.->|"Request-time local read"| GW
@@ -89,7 +97,7 @@ flowchart TB
     classDef gateway fill:#EAF4FF,stroke:#2563EB,color:#172554,stroke-width:2px;
     classDef service fill:#ECFDF5,stroke:#10B981,color:#064E3B,stroke-width:1.5px;
     classDef registry fill:#F5F3FF,stroke:#7C3AED,color:#3B0764,stroke-width:2px;
-    class Client,Java,Other,Cache,Nacos edge;
+    class Client,Java,Other,Cache,Nacos,Ext,Admin edge;
     class GW gateway;
     class Service service;
     class NS registry;
@@ -100,28 +108,33 @@ flowchart TB
 | Process or listener | Default port | Purpose |
 | :--- | :--- | :--- |
 | Nameserver TCP listener | `8888` | Java registration, query, subscribe, push, and protocol heartbeat |
-| Nameserver HTTP listener | `8889` | `/_manage/**` and optional `/v1/client/**` Registration API |
-| Gateway | configured in `rover-gateway.yml` | Public request entry |
+| Nameserver HTTP listener | `8889` | `/_manage/**` and optional `/v1/client/**` Registration & Discovery API |
+| Gateway | configured in `rover-gateway.yml` (default `80`, Docker `8080`) | Public traffic entry (HTTP/1.1, TLS/SNI, `h2`/`h2c`, gRPC, SSE, WS/WSS), `/healthz`, `/readyz`, and `/_manage/**` |
 | `rover-demo` | `8081` | Example business service |
-| Admin | `9090` | Optional management console |
+| Admin | `9090` | Optional management console & Ops Agent JVM |
 
-Ports `8888` and `8889` belong to the same Nameserver process. The HTTP Registration API does not add a
+Ports `8888` and `8889` belong to the same Nameserver process. The HTTP client API does not add a
 sidecar, daemon, separate server process, or separate deployment JAR. It is disabled by default and must be
-enabled explicitly with `rover.nameserver.clientApiEnabled: true`. Rover does not force authentication; when a
-deployment crosses a trust boundary, it can configure `rover.nameserver.token`, narrow the bind address, or add
-outer network policy.
+enabled explicitly with `rover.nameserver.clientApiEnabled: true`. When a deployment crosses a trust boundary,
+configure `rover.nameserver.token`, narrow the bind address, or add outer network/TLS controls.
 
 ---
 
-### 2.1 Admin and Ops Agent
+### 2.1 Admin, Ops Agent, and Unified Multi-DB Storage
 
 Admin reads Gateway and Nameserver through management APIs. The visible dashboard polls live once per second; visible diagnostics reads full snapshots about every 10 seconds. Global metrics show P99, route/instance metrics show P95, and a version reports the maximum instance P95. See the [Admin guide](./admin-guide.md) for the metric semantics.
 
-Ops Agent runs in the Admin JVM. An available model helps with conversation, planning, and explanation; read-only tools query runtime facts and a proposal tool files pending weight changes. After human approval, the executor checks the revision and previous weight, submits, and reads back. A successful change can be compensated on request; uncertain outcomes use the original operationId. The model cannot directly call a write port. See [Ops Agent](./ops-agent.md) and the [Admin API](./admin-api.md).
+Ops Agent runs in the Admin JVM. An available model helps with conversation, planning, and explanation; read-only tools query runtime facts and a proposal tool files pending weight changes. After human approval, the executor checks the revision and previous weight, submits under Gateway's optimistic lock with a pre-persisted `operationId`, and reads back. A successful change can be compensated on request; uncertain outcomes reconcile by querying the original `operationId`. The model cannot directly call a write port. See [Ops Agent](./ops-agent.md) and the [Admin API](./admin-api.md).
 
-With a configured record-store path, local H2 persists conversations, investigation evidence, changes, and telemetry. The Nameserver registry remains in memory. Without a model, conversations report unavailability and alert investigations can use rule fallback.
+**Unified storage layer (`com.rover.common.db`):** Both Admin/Agent and Gateway share `DatabaseType` (`SQLITE | MYSQL | POSTGRESQL | H2`), `DatabaseConfig`, `RoverDataSource` (HikariCP + automatic SQLite WAL/busy_timeout setup), `SqlDialect`, and `SqlSchemaHelper`:
 
-## 3. Provider registration plane
+- **Admin & Ops Agent** default to embedded **SQLite WAL** (`./rover-logs/rover.db`, `rover.admin.storage.type=sqlite`), persisting sessions, tasks, plans, actions, change timelines, knowledge base, audit logs, users, write-stop state, machine tokens, and telemetry records.
+- **Gateway** defaults to embedded **SQLite** single-file mode (`config/routes.overlay.json.state.db`, `DELETE` journal + `FULL` synchronous, `rover.gateway.storage.*`), committing route snapshots, idempotent operation receipts, route-generation instance isolations, and config actions transactionally.
+- Both can switch cleanly to **MySQL**, **PostgreSQL**, or **H2** via configuration without code changes. The Nameserver online instance registry remains strictly in memory.
+
+---
+
+## 3. Provider registration and discovery plane
 
 ### 3.1 Java TCP path
 
@@ -146,23 +159,22 @@ Relevant implementation:
 - [`RegisterListener`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/event/listener/RegisterListener.java)
 - [`ChannelInactiveListener`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/event/listener/ChannelInactiveListener.java)
 
-Rover's current Java transport is a custom Netty TCP protocol with Protostuff serialization. It is not gRPC.
+Rover's Java Nameserver transport is a custom Netty TCP protocol with Protostuff serialization (separate from Gateway's end-to-end gRPC proxy support).
 
-### 3.2 Cross-language HTTP path
+### 3.2 Cross-language HTTP path (Registration + ETag Discovery)
 
 ```text
 Business endpoint ready
-  → HTTP Registrar
+  → Zero-dependency SDK (clients/python, clients/node, clients/go) or HTTP Registrar
   → POST /v1/client/instances/register
   → POST /v1/client/instances/heartbeat on a fixed schedule
   → POST /v1/client/instances/unregister during graceful shutdown
+  → GET  /v1/client/instances?serviceName=...&group=...  (supports ETag / If-None-Match → 304 Not Modified)
   → NameserverClientApi
-  → RegistrationService
-  → InMemoryServiceRegistry
+  → RegistrationService / InMemoryServiceRegistry
 ```
 
-The HTTP API only covers the provider registration lifecycle. It does not expose query, subscription, local
-caching, load balancing, or Gateway routing as a cross-language SDK.
+In addition to provider registration, Nameserver's HTTP client API exposes lightweight service discovery via `GET /v1/client/instances` with `ETag` / `If-None-Match` (`304 Not Modified`) caching and idle-timeout hardening. Zero-dependency Python, Node.js, and Go SDKs live in [`clients/`](../clients/README.md), while minimal copyable Registrar scripts remain in [`examples/http-registration/`](../examples/http-registration/README.md).
 
 HTTP registration uses a process-scoped UUID `sessionId` as logical ownership fencing because short HTTP
 requests have no durable channel identity. The registry key remains `serviceName + instanceId`:
@@ -175,15 +187,14 @@ requests have no durable channel identity. The registry key remains `serviceName
   therefore use unique `instanceId` values.
 
 The default reference lifecycle is intentionally predictable: register immediately, retry transient failures
-after a fixed 5-second delay, heartbeat every 5 seconds, and use a 3-second request timeout. It does not use
-exponential backoff. HTTP instances normally rely on graceful deregistration or lease expiry because there is no
-long-lived channel disconnect event.
+after a fixed 5-second delay, heartbeat every 5 seconds, and use a 3-second request timeout. HTTP instances
+normally rely on graceful deregistration or lease expiry because there is no long-lived channel disconnect event.
 
 Implementation and contract:
 
 - [`NameserverClientApi`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/clientapi/NameserverClientApi.java)
 - [OpenAPI v1 contract](../rover-nameserver-core/src/main/resources/openapi/rover-registration-v1.yaml)
-- [Reference Registrars](../examples/http-registration/README.md)
+- [Zero-dependency Client SDKs](../clients/README.md) · [Reference Registrars](../examples/http-registration/README.md)
 - [Detailed registration guide](./service-registration.md)
 
 ### 3.3 One shared domain model
@@ -239,8 +250,8 @@ epoch and revisions start again, so consumers compare `epoch` before `revision`.
 
 Online instances are **soft state**, not durable business data:
 
-- The registry exists only in process memory.
-- The Nameserver does not persist instance snapshots to a database, WAL, or configuration overlay.
+- The Nameserver registry exists only in process memory.
+- Nameserver does not persist instance snapshots to a database, WAL, or configuration overlay.
 - Every Nameserver process start creates a new `epoch` and an empty online registry.
 - Live clients re-register after reconnect, `INSTANCE_NOT_FOUND`, or their next recovery cycle.
 - A historical address is never restored merely because it was previously registered.
@@ -249,21 +260,17 @@ This is a safety decision, not an unfinished persistence feature. A past Pod IP 
 that an endpoint is still alive. A short empty-registry window after restart is safer than routing traffic to a
 stale endpoint that no active client has reaffirmed.
 
-The
-[`HealthChecker`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/health/HealthChecker.java)
-only scans `lastHeartbeatMillis` in memory. It does **not** connect to provider ports and does not call a provider
-`/health` endpoint. By default, an HTTP ephemeral instance expires after 30 seconds without a successful renewal;
-with the default 5-second scan interval, removal normally occurs roughly 30–35 seconds after the last successful
-heartbeat.
-
-Runtime configuration overlays and logs may be written to disk independently, while the lightweight metrics stay
-in memory. None of them is used to reconstruct the online registry.
+Nameserver's [`HealthChecker`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/health/HealthChecker.java)
+only scans `lastHeartbeatMillis` in memory (active HTTP/HTTPS/TCP upstream probing belongs to Gateway's
+[`ActiveHealthChecker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/ActiveHealthChecker.java)).
+By default, an HTTP ephemeral instance expires after 30 seconds without a successful renewal; with the default
+5-second scan interval, removal normally occurs roughly 30–35 seconds after the last successful heartbeat.
 
 ---
 
 ## 5. Discovery plane: push plus pull reconciliation
 
-Rover is not a pure pull system and not a push-only system. It uses a hybrid discovery flow:
+Rover uses a hybrid discovery flow:
 
 ```text
 Gateway startup
@@ -279,27 +286,24 @@ Periodic reconciliation or rejected push
   → service state is reconciled with the Nameserver
 ```
 
-The three directions should not be conflated:
+The four interaction patterns stay clearly separated:
 
 | Direction | Mechanism | Semantics |
 | :--- | :--- | :--- |
 | Provider → Nameserver | TCP heartbeat or HTTP periodic renewal | Client-driven reporting / lease renewal |
 | Nameserver → Gateway | TCP snapshot notification | Server push |
-| Gateway → Nameserver | Initial query and periodic reconciliation | Client pull |
+| Gateway → Nameserver | Initial query and periodic reconciliation | Client pull repair |
+| Non-Java Consumer → Nameserver | `GET /v1/client/instances` + `If-None-Match` (`ETag`) | Lightweight HTTP conditional pull (`304 Not Modified`) |
 
-HTTP Registration is therefore not strictly a “pull mode”: the provider actively reports its own lease. The true
-pull path is Gateway reconciliation. Push is the low-latency notification path; query is the repair path for
-startup, reconnect, a missed or rejected push, and epoch/revision reconciliation.
-
-This is not a strong real-time consistency guarantee. Removing or expiring the last instance advances revision and
-pushes an empty list; Gateway clears the group when it accepts the newer snapshot. Empty-push protection rejects only
-empty packets that are not newer than the local cache. Missed pushes, disconnections, and failed initial subscriptions
-are repaired by periodic reconciliation (default `reconcileIntervalMs=30000`). The old 17-second measurement is not a
-fixed current removal delay.
+Removing or expiring the last instance advances revision and pushes an empty list; Gateway clears the group when
+it accepts the newer snapshot. Empty-push protection rejects only empty packets that are not newer than the local
+cache. Missed pushes, disconnections, and failed initial subscriptions are repaired by periodic reconciliation
+(default `reconcileIntervalMs=30000`).
 
 `group` filters queries, subscriptions, and version routing without changing instance identity. Pushes and local
-caches are keyed by service+group, with no fallback to another group when a specific group is empty. It distinguishes versions or
-environments but supplies no tenant authentication; see [Service Registration](./service-registration.md#23-current-group-boundary).
+caches are keyed by `service+group`, with no fallback to another group when a specific group is empty. It
+distinguishes versions or environments but supplies no tenant authentication; see
+[Service Registration](./service-registration.md#23-current-group-boundary).
 
 Relevant implementation:
 
@@ -308,94 +312,93 @@ Relevant implementation:
 - [`NameserverServiceDiscovery`](../rover-gateway-core/src/main/java/com/rover/gateway/core/discovery/NameserverServiceDiscovery.java)
 
 Gateway continues serving from its local instance cache during a temporary Nameserver outage. Periodic query
-reconciliation repairs the cache after connectivity returns. If the outage happens before Gateway's first
-subscription, recovery may wait until the next reconciliation.
+reconciliation repairs the cache after connectivity returns.
 
 ---
 
 ## 6. Lightweight trade-offs
 
-The HTTP path is optimized for a small team that needs provider registration across several languages without
-maintaining a complete discovery SDK in every ecosystem.
+The HTTP registration and discovery path is designed so small teams can onboard polyglot services with zero external SDK dependencies:
 
 | Decision | Benefit | Accepted cost |
 | :--- | :--- | :--- |
-| Standard HTTP+JSON for non-Java providers | Easy to inspect with ordinary tools; minimal language-specific code | More header and JSON parsing overhead than a compact binary heartbeat |
-| Small copyable Registrar instead of a full SDK | No package publishing matrix or cross-language discovery cache to maintain | Non-Java callers receive registration only |
-| Reuse the existing Nameserver HTTP listener | No sidecar, agent, daemon, or extra deployment artifact | Registration and management APIs share port `8889`; their token domains are separate but may both be left empty |
-| All-interface listeners and empty tokens by default | Zero-config startup on a local or trusted network | The deployer adds bind restrictions, tokens, ACLs, VPN, or TLS when needed |
-| Fixed retry interval | Predictable recovery behavior and simple state machines | Very large synchronized fleets may create a recovery spike; current references deliberately keep fixed behavior |
-| HTTP lease expiry | No active probe configuration or server-side probe fan-out | Abnormal HTTP instance removal is slower than a confirmed TCP disconnect |
-| Pure in-memory online state | No stale endpoint restoration and no storage dependency | Clients must re-register after a Nameserver restart |
-
-“Lightweight” here refers to deployment, dependencies, maintenance surface, and ease of modification. It does not
-claim that HTTP uses fewer bytes or detects failures faster than a long-lived binary connection. A gRPC or custom
-streaming transport remains a valid future adapter if measured scale or latency requirements justify its ongoing
-cross-language maintenance cost.
+| Standard HTTP+JSON for non-Java providers & consumers | Easy to inspect with `curl`; zero third-party runtime dependencies in Python/Node/Go SDKs | More header/JSON parsing overhead than a compact binary protocol |
+| Conditional `ETag` / `304` HTTP discovery instead of binary push SDKs | Simple polling with near-zero payload when unchanged; no cross-language binary state machine | Discovery latency bounded by caller poll interval |
+| Reuse the existing Nameserver HTTP listener (`8889`) | No sidecar, agent, daemon, or extra deployment JAR | Registration/discovery and management APIs share port `8889` with separate token domains |
+| All-interface listeners and empty tokens by default | Zero-config startup on a local or trusted network | Deployer configures bind restrictions, tokens, ACLs, VPN, or TLS across trust boundaries |
+| Fixed retry interval | Predictable recovery behavior and simple state machines | Very large synchronized fleets may create a recovery spike |
+| HTTP lease expiry in Nameserver + active probes in Gateway | Keeps Nameserver stateless and fan-out free while letting Gateway actively eject broken upstreams | Nameserver removal of dead HTTP providers takes ~30–35 s unless Gateway active probing triggers first |
+| Pure in-memory online registry | No stale endpoint restoration and no Nameserver DB dependency | Clients re-register after a Nameserver restart |
 
 ---
 
-## 7. Explicit non-goals
+## 7. Explicit non-goals (Nameserver core)
 
-The current Registration API intentionally does not provide:
+The Nameserver registration core intentionally does not provide:
 
-- Nameserver-initiated TCP or HTTP health probes against business endpoints.
+- Nameserver-initiated active TCP/HTTP health probes against business endpoints (active upstream probing lives on the Gateway data plane via `ActiveHealthChecker`).
 - Persistence or restoration of historical online instances.
-- An Agent, sidecar, or separate registration proxy.
-- Query, subscribe, push-cache, load-balancing, or routing APIs for non-Java providers.
-- A complete gRPC/Protobuf SDK matrix for every language.
-- Embedded TLS termination or a tenant-aware governance platform in the registration core.
-
-Keep TCP on a trusted network/VPN/TLS tunnel, and use a reverse proxy for HTTP HTTPS termination and perimeter
-controls. If non-Java consumers later require
-full discovery, or if HTTP heartbeat cost and expiry latency become measured bottlenecks, a new transport adapter
-can be added without replacing `RegistrationService` or the registry semantics.
+- An external sidecar, mesh agent, or separate registration proxy.
+- Heavy gRPC/Protobuf binary push SDKs for every language ecosystem.
+- Embedded TLS termination or multi-tenant governance inside Nameserver itself (keep Nameserver TCP `8888` and HTTP `8889` on a trusted network/VPN or behind an outer TLS/ACL perimeter).
 
 ---
 
-## 8. Gateway request path
+## 8. Gateway four-stage data-plane architecture
 
-```text
-HTTP request
-  → Netty server
-  → FilterChain
-  → Route match
-  → Upstream selection from static configuration or the discovery cache
-  → LoadBalancer
-  → Reverse proxy
-  → Business service
+Rover-Gateway is a pure Netty asynchronous reverse proxy engineered for low-latency, lock-free execution on the hot path:
+
+```mermaid
+flowchart LR
+    In["GatewayHttpServer\nTLS/SNI + ALPN h2/h1\nHttp2CleartextDetector\n/healthz & /readyz"] --> F1["Stage 1\nRouteMatchFilter\nRadixRouteTree O(L)"]
+    F1 --> F2["Stage 2\nRoutePluginFilter (12 Compiled)\n+ ext-plugin-pre-req\n+ RateLimitFilter"]
+    F2 --> F3["Stage 3\nUpstreamSelectFilter\nGray · Isolation · ActiveHealth\nCircuitBreaker · LB"]
+    F3 --> F4["Stage 4\nProxyForwardFilter\nW3C traceparent + OTLP\nEventLoopChannelPool / H2 / WS"]
+    F4 --> Up["Upstreams\nhttp/https · h2/h2c\ngrpc/grpcs · ws/wss"]
+
+    classDef ingress fill:#F8FAFC,stroke:#64748B,color:#0F172A,stroke-width:1.5px;
+    classDef stage fill:#EAF4FF,stroke:#2563EB,color:#172554,stroke-width:1.5px;
+    classDef up fill:#ECFDF5,stroke:#10B981,color:#064E3B,stroke-width:1.5px;
+    class In ingress;
+    class F1,F2,F3,F4 stage;
+    class Up up;
 ```
 
-Discovery is outside the hot request path: request routing reads the Gateway's local cache rather than querying
-the Nameserver synchronously for every request.
+### 8.1 Ingress & protocol negotiation (`GatewayHttpServer`)
 
-The default path starts the proxy when inbound headers arrive and pipes the request body. Default Netty outbound
-writes the upstream response in chunks. An empty GET is still sent as one complete outbound request. The JDK
-outbound path waits until the request body is complete. The default request-body limit is 1 MiB and the hard
-response-body limit is 16 MiB. SSE is detected by `text/event-stream`, flushed per chunk, and uses an idle timeout
-instead of the ordinary total response timeout and size limit. WebSocket uses the same listener for HTTP Upgrade,
-then a dedicated non-pooled connection relays frames in both directions. Active sessions are bounded per Gateway;
-upstream WebSocket currently supports `ws://` only. Client HTTPS/WSS must terminate at an outer TLS proxy.
+- **Transport & threading:** Inbound EventLoops and outbound Channels share the same Netty I/O family (`rover.gateway.server.ioTransport: auto` → Linux **Epoll**, macOS **KQueue**, fallback **NIO**). `rover.gateway.server.workerThreads` defaults to `0`, auto-clamping to `[2, 16]` for predictable container density.
+- **Native TLS/SNI & ALPN:** When `rover.gateway.tls.enabled=true`, [`SniCertRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/tls/SniCertRegistry.java) supports multi-domain SNI selection and zero-downtime certificate hot-reload (`reloadTls`), while [`GatewayAlpnHandler`](../rover-gateway-core/src/main/java/com/rover/gateway/core/tls/GatewayAlpnHandler.java) negotiates `h2` or `http/1.1`.
+- **Cleartext HTTP/2 (`h2c`):** On plaintext listeners, [`Http2CleartextDetector`](../rover-gateway-core/src/main/java/com/rover/gateway/core/server/Http2CleartextDetector.java) inspects connection prefaces to serve HTTP/1.1 and `h2c` (including cleartext gRPC) on the same port with zero extra overhead on HTTP/1.1.
+- **Unauthenticated Kubernetes probes & stall protection:** `GatewayHttpServerHandler` serves `GET /healthz` and `GET /readyz` (flipping to `503 DRAINING` during graceful shutdown) before authentication and filter execution. Per-channel [`InboundRequestStall`](../rover-gateway-core/src/main/java/com/rover/gateway/core/server/InboundRequestStall.java) uses a reusable `Watch` slot + low-frequency background sweeper instead of allocating a per-request `ScheduledFuture`.
 
-Inbound EventLoops and outbound Channels use the same I/O family. `server.ioTransport` defaults to `auto`: Epoll
-on Linux, KQueue when the process runs on macOS, and NIO if native libraries are missing. The published reference
-benchmarks run in a Docker Desktop Linux container, so `auto` logs epoll rather than host kqueue. In the same-session
-comparison Epoll was about 3.5% above NIO; capacity numbers stay with the Netty-outbound run.
+### 8.2 Four-stage filter pipeline
 
-The Gateway process does not terminate client HTTPS, and default outbound does not speak TLS to upstreams.
-Terminate caller HTTPS at a reverse proxy and keep Gateway-to-service traffic as plain HTTP. If the upstream URL
-must be `https://`, set `proxy.outbound` to `jdk` (the first-generation client, kept for rollback and comparison;
-throughput then returns to that band).
+1. **Stage 1 — `RouteMatchFilter` (`MIN+250`):** Matches requests in $O(L)$ via compressed [`RadixRouteTree`](../rover-gateway-core/src/main/java/com/rover/gateway/core/route/RadixRouteTree.java) across `hosts`, `methods`, `priority`, `conditions` (headers/query/cookie), exact paths, `:param` parameters, `*wildcard`, and prefix rules. Unmatched requests short-circuit with `404`.
+2. **Stage 2 — `RoutePluginFilter` (`MIN+275`) & `RateLimitFilter` (`MIN+300`):**
+   - Executes immutable pre-compiled `CompiledPlugin[]` arrays built at route-apply time (zero JSON parsing on the hot path; zero-allocation pass-through when no plugin is mounted).
+   - 12 built-in plugins: `mock-response`, `ip-restriction`, linear-time Aho-Corasick anti-ReDoS `waf`, `cors`, `fault-injection`, `key-auth`, `jwt-auth`, `ext-plugin-pre-req` (binary RPC to Rust/Python external runners), `rate-limit` (overrides global limiter when attached to a route), `header-rewrite`, `response-rewrite`, and `traffic-mirror`. Reusable `pluginConfigs` templates can be referenced by ID across routes.
+   - Global user SPI `Filter` plugins execute right after `RateLimitFilter`, with the matched `RouteConfig` and path parameters already populated in the lazily allocated `GatewayRequestContext`.
+3. **Stage 3 — `UpstreamSelectFilter` (`MAX-100`):**
+   - Reads the local discovery cache (never queries Nameserver synchronously on the hot path), selects weighted target versions (`WeightedTargetRouter`), filters out route-generation isolated instances, applies active upstream health state ([`ActiveHealthChecker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/ActiveHealthChecker.java) + [`InstanceHealthTracker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/InstanceHealthTracker.java)) and process-local circuit breaking, and invokes the configured `LoadBalancer`.
+   - If every discovered instance is marked unhealthy, Gateway falls back to the full cached set (availability-first fail-open).
+4. **Stage 4 — `ProxyForwardFilter` (`MAX`) & `HttpProxyClient`:**
+   - Propagates W3C `traceparent` / `tracestate` headers ([`W3cTraceContext`](../rover-gateway-core/src/main/java/com/rover/gateway/core/trace/W3cTraceContext.java) + [`ProxyHeaderSupport`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/ProxyHeaderSupport.java)), emits sampled spans asynchronously to [`OtlpTraceExporter`](../rover-gateway-core/src/main/java/com/rover/gateway/core/trace/OtlpTraceExporter.java), performs connect-fail same-version retry when safe, and dispatches by protocol:
+   - **HTTP/1.1, HTTPS & SSE → [`NettyUpstreamClient`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/NettyUpstreamClient.java):** Runs on the inbound EventLoop using lock-free per-EventLoop [`EventLoopChannelPool`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/EventLoopChannelPool.java), $O(1)$ [`UpstreamTimeoutWheel`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/UpstreamTimeoutWheel.java) (`HashedWheelTimer`), regex-free [`ParsedTarget`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/ParsedTarget.java), native outbound TLS/SNI (`OutboundTlsSupport`), single-allocation zero-copy empty-body fast path, and backpressured chunked streaming. SSE (`text/event-stream`) flushes per chunk under `proxy.streamIdleTimeoutSeconds`.
+   - **HTTP/2 (`h2://`, `h2c://`) & gRPC (`grpc://`, `grpcs://`) → [`NettyHttp2UpstreamClient`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/NettyHttp2UpstreamClient.java) & [`NettyHttp2StreamHandler`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/NettyHttp2StreamHandler.java):** Maintains multiplexed HTTP/2 connections keyed by `(EventLoop, host, port, tls)` with ALPN `h2` or cleartext prior-knowledge, forwarding bidirectional streams, 5-byte gRPC frames, and trailing `HEADERS` (`grpc-status` / `grpc-message` and Trailers-Only responses).
+   - **WebSocket (`ws://`, `wss://`) → [`WebSocketProxyClient`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/WebSocketProxyClient.java):** Upgrades on the same listener and relays frames bidirectionally over a dedicated non-pooled upstream connection (bounded per Gateway, native `wss://` TLS supported).
+   - **Fallback (`proxy.outbound=jdk`):** Legacy JDK `HttpClient` path retained for rollback and comparison.
 
-If every persistent discovered instance is unhealthy, Gateway falls back to the full cached set and keeps trying,
-which is an availability-first fail-open policy. A static upstream URL contributes only its scheme, host, and port;
-use route options such as `stripPrefix` for path rewriting instead of relying on a base path in the upstream URL.
+### 8.3 Lock-free metrics & hot-path efficiency
+
+- [`FinalResponseWindow`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/FinalResponseWindow.java) replaces per-request `synchronized (slot)` locks with immutable per-second `SecondBucket` swaps, sharded `LongAdder` counters, and $O(1)$ bit-shift histogram indexing.
+- [`MetricsRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/MetricsRegistry.java) tracks inflight concurrency via `LongAdder`, eliminating cross-core CAS contention on high-core-count machines.
+- Default `INFO` `logback.xml` is packaged inside shaded bootstrap JARs (`io.netty` and `com.zaxxer.hikari` at `WARN`). Verified Docker 4C/4G Linux Epoll results (55.8k QPS 0-plugin, 56.7k 5-plugin, 50.4k 7-plugin WAF+JWT+W3C, 53.9k 1,000 Radix routes, 38.3k TLS, 37.4k h2c, 33.9k gRPC, 6.87 GB/s 1 MiB GET) are documented in [`PERFORMANCE_BENCHMARK.zh-CN.md`](./PERFORMANCE_BENCHMARK.zh-CN.md).
 
 ---
 
 ## 9. Module dependency
 
-`A → B` means **B depends on A**.
+The repository contains **12 Maven sub-modules** (13 `pom.xml` files including the root parent) plus standalone polyglot toolchains (`roverctl/`, `ext-runners/`, `clients/`). `A → B` means **B depends on A**.
 
 ```mermaid
 flowchart TB
@@ -410,7 +413,7 @@ flowchart TB
     NK --> NS["rover-nameserver-bootstrap"]
     GC --> GB["rover-gateway-bootstrap"]
     GC --> NA["rover-gateway-adapter-nacos"]
-    ST --> DM["rover-demo"]
+    ST --> DM["rover-gateway-test/backend"]
     CM --> AD["rover-admin"]
 
     AC["rover-agent-core"]
@@ -431,41 +434,28 @@ flowchart TB
 
 Conventions:
 
-- `rover-common` holds shared contracts and protocol primitives.
-- `*-core` modules hold business logic.
-- `*-bootstrap` modules are process entry points.
-- `rover-admin` is an optional console that calls management APIs over HTTP; it does not compile against the
-  Nameserver or Gateway core modules.
-- `rover-agent-core` is the Ops Agent domain and rules layer (domain objects, read-only snapshots, controlled-change ports); it
-  depends on neither Spring, Jackson, nor Spring AI.
-- `rover-agent-runtime` carries the Spring AI and Spring AI Alibaba Graph orchestration; only `rover-admin` depends on
-  it, and both currently run in the same JVM. See
-  [Rover Ops Agent](ops-agent.md#61-code-layout-and-module-boundaries).
-- The `rover-agent-runtime` execution layer depends only on the port `ChatModelGateway`
-  (`com.rover.agent.runtime.llm.ChatModelGateway`, default implementation `NoopChatModelGateway`). The Admin side
-  provides the OpenAI-compatible adapter `AdminChatModelGateway` (hot-swap, three states) plus `ModelConfigStore`,
-  `SecretCipher`, `ModelVendor`, and `ModelPresets`. Spring AI dependencies appear only in the `rover-agent-runtime` and `rover-admin`
-  modules.
-- Admin console authentication: `AdminSecurityConfiguration` provides the `SecurityFilterChain`; the login rate-limit
-  filter backed by `LoginRateLimiter` is inserted before `UsernamePasswordAuthenticationFilter`; login-state queries live
-  in `AdminAuthController`; logout is handled by Spring Security's `LogoutFilter`.
-- The dependency direction is unchanged: `rover-admin` → `rover-agent-runtime` → `rover-agent-core` (core is plain
-  Java, no Spring, no Jackson).
-- `rover-gateway-adapter-nacos` is an optional Nacos service-discovery adapter, included with the `nacos` Maven profile.
-- Cross-language Registrar examples live under [`examples/http-registration/`](../examples/http-registration/README.md).
+- `rover-common` holds shared contracts, SPI interfaces (`RoutePluginFactory`, `Filter`, `LoadBalancer`), protocol primitives, unified multi-DB layer (`com.rover.common.db`), record store, and `Checks`.
+- `*-core` modules hold core business logic; `*-bootstrap` modules and `rover-admin` package executable `target/app.jar` artifacts.
+- `rover-admin` calls Gateway and Nameserver management APIs over HTTP; it does not compile against Nameserver or Gateway core modules.
+- `rover-agent-core` is the pure-Java Ops Agent domain & ports layer (no Spring, Jackson, or Spring AI); `rover-agent-runtime` hosts Spring AI orchestration and multi-DB repositories (`rover-admin` → `rover-agent-runtime` → `rover-agent-core`). See [Rover Ops Agent](./ops-agent.md#61-code-layout-and-module-boundaries).
+- `rover-agent-runtime` depends only on `ChatModelGateway`; `rover-admin` supplies the hot-swappable OpenAI-compatible `AdminChatModelGateway` plus `ModelConfigStore`, `SecretCipher`, `ModelVendor`, and `ModelPresets`.
+- Admin security: `AdminSecurityConfiguration` wires security headers and `SecurityFilterChain`, `LoginRateLimiter` protects against login brute-force before `UsernamePasswordAuthenticationFilter`, `AdminAuthController` handles auth state and self-service password rotation with session ID rotation, and `AgentSecurityFilters` enforces RBAC, machine tokens, and write-stop gates.
+- `rover-gateway-adapter-nacos` is an optional Nacos discovery adapter enabled via the `nacos` Maven profile.
+- Companion non-Maven toolchains: [`roverctl/`](./ROVERCTL.zh-CN.md) (Rust CLI), [`ext-runners/`](../ext-runners/README.md) (Rust & Python external route-plugin runners), [`clients/`](../clients/README.md) (Python, Node.js & Go zero-dependency SDKs), and [`examples/http-registration/`](../examples/http-registration/README.md).
 
 ---
 
 ## 10. Extension points
 
-| Extension | Purpose |
+| Extension | Scope & Mechanism |
 | :--- | :--- |
-| Filter plugin JAR | Request pipeline customization; loaded when the chain is assembled |
-| LoadBalancer plugin JAR | Upstream selection strategy; loaded when a strategy is created/switched |
-| ServiceDiscovery source adapter | External registry integration; not a drop-in plugin today |
-| Registration transport source adapter | Add another wire protocol while retaining `RegistrationService` semantics |
+| **`RoutePluginFactory` SPI (Recommended)** | Route-scoped plugin JAR (pre-compiled into `CompiledPlugin[]` on route apply; supports `pluginConfigs` templates and Admin UI orchestration). See [`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
+| **External Plugin Runners (`ext-plugin-pre-req`)** | Out-of-process Rust / Python route plugins communicating over binary RPC ([`ext-runners/`](../ext-runners/README.md)) |
+| **Global `Filter` plugin JAR** | Global request pipeline customization loaded when `FilterChain` is assembled |
+| **`LoadBalancer` plugin JAR** | Custom upstream selection strategy invoked in `UpstreamSelectFilter` |
+| **`ServiceDiscovery` source adapter** | External registry integration (e.g., `rover-gateway-adapter-nacos`) |
+| **Registration transport adapter** | Add another wire protocol on Nameserver while retaining `RegistrationService` semantics |
 
-There is no continuous plugin-directory watcher. Rebuilding the relevant runtime object or restarting Gateway is
-required before a replaced JAR is used predictably.
+There is no continuous plugin-directory watcher for Java JARs; rebuilding the relevant runtime object or restarting Gateway is required before a replaced JAR takes effect cleanly.
 
-For extension boundaries and validation commands, see the [Development Guide](./development-guide.md).
+For extension boundaries and validation commands, see [Plugin Development](./plugin-development.md) and the [Development Guide](./development-guide.md).

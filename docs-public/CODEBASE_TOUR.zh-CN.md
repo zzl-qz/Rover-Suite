@@ -1,34 +1,35 @@
 # Rover-Suite 5~10 分钟源码导读地图
 
-> 这份文档面向**第一次打开源码的人类程序员**。不需要通读全部 12 个模块，顺着下面的 6 条主干链路和速查表在 IDE 里点击核心类，5~10 分钟即可掌握 **Gateway + Nameserver + Ops Agent + Admin + 多数据库存储** 的全套架构。
+> 这份文档面向**第一次打开源码的人类程序员**。不需要通读全部 12 个 Maven 子模块，顺着下面的 6 条主干链路和速查表在 IDE 里点击核心类，5~10 分钟即可掌握 **Gateway + Nameserver + Ops Agent + Admin + 多数据库存储 + 多语言工具链** 的全套架构。
 
 ---
 
-## 0. 全景模块地图（12 个 Maven 模块 + 多语言工具链）
+## 0. 全景模块地图（12 个 Maven 子模块 + 根父 POM = 13 POMs + 多语言工具链）
 
-| 层次 | 模块 | 核心职责 |
+| 层次 | 模块 / 目录 | 核心职责 |
 | :--- | :--- | :--- |
-| **公共基座** | `rover-common` | 协议帧、SPI 扩展接口（`Filter` / `RoutePlugin` / `LoadBalancer`）、多数据库抽象（`db`）、落盘记录库（`log`）、轻量断言（`Checks`） |
-| **注册中心** | `rover-nameserver-core` | 纯内存服务注册表、TCP + HTTP 双协议注册入口、租约健康检查、订阅与快照推送、旁路管理口 |
-| | `rover-nameserver-bootstrap` | Nameserver 独立启动器与 YAML 配置装配 |
+| **公共基座** | `rover-common` | 协议帧、SPI 扩展接口（`Filter` / `RoutePluginFactory` / `LoadBalancer`）、多数据库抽象（`com.rover.common.db`）、落盘记录库（`log`）、轻量断言（`Checks`） |
+| **注册中心** | `rover-nameserver-core` | 纯内存服务注册表、TCP + HTTP 双协议注册与 ETag 发现入口（`GET /v1/client/instances`）、租约健康检查、订阅与快照推送、旁路管理口 |
+| | `rover-nameserver-bootstrap` | Nameserver 独立启动器与 YAML 配置装配（产物 `target/app.jar`） |
 | | `rover-nameserver-client` | Java TCP 客户端（注册、心跳、重连、订阅与状态重放） |
 | | `rover-nameserver-starter` | Spring Boot 自动注册 Starter |
-| **网关数据面** | `rover-gateway-core` | Netty 异步 HTTP/HTTPS/HTTP2/SSE/WebSocket 代理、TLS/SNI 热重载、Radix Tree 多维路由、12 大内置路由级插件（含抗 ReDoS WAF / 故障注入 / 流量镜像 / 外部插件）、主动上游健康检查与 K8s `/healthz` `/readyz` 探针、W3C `traceparent` + 异步 OTLP 导出、灰度/熔断/限流/隔离与管理 API |
-| | `rover-gateway-bootstrap` | Gateway 启动器，将 `YAML > -D > 默认值` 收敛为不可变 `GatewayOptions` 及 `TlsSettings`/`HealthCheckSettings`/`OtlpSettings` |
-| | `rover-gateway-adapter-nacos` | 可选 Nacos 服务发现适配器 |
-| | `rover-gateway-test/backend` | 网关端到端演示服务与回归测试（`rover-demo`） |
+| **网关数据面** | `rover-gateway-core` | Netty 异步 HTTP/HTTPS/HTTP2(`h2`/`h2c`)/gRPC(`grpc`/`grpcs`)/SSE/WebSocket(`ws`/`wss`) 全协议代理、TLS/SNI 热重载、Radix Tree 多维路由、12 大内置路由级插件（含抗 ReDoS `waf` / `fault-injection` / `traffic-mirror` / `ext-plugin-pre-req`）、主动上游健康检查与 K8s `/healthz` `/readyz` 探针、W3C `traceparent` + 异步 OTLP 导出、单 EventLoop 无锁池与时间轮、无锁指标窗口、灰度/熔断/限流/隔离与管理 API |
+| | `rover-gateway-bootstrap` | Gateway 启动器（产物 `target/app.jar`），将 `YAML > -D > 默认值` 收敛为不可变 `GatewayOptions` 及 `TlsSettings` / `HealthCheckSettings` / `OtlpSettings` |
+| | `rover-gateway-adapter-nacos` | 可选 Nacos 服务发现适配器（Maven `nacos` profile） |
+| | `rover-gateway-test/backend` | 网关端到端演示服务与回归测试（`rover-demo`），旁配测试前端与 `stream-lab` |
 | **运维 Agent** | `rover-agent-core` | 零框架依赖的纯领域层：会话/任务/事件/计划/动作/时间线模型与读写端口（`port`） |
-| | `rover-agent-runtime` | Agent 编排引擎：调查循环、规则证据门控、受控权重/配置动作状态机、变更时间线与 JDBC 持久化 |
-| **控制台** | `rover-admin` | Spring Boot 控制台：可视化路由与插件中心（`js/pages/plugins.js`）、模块化 Ops Workbench（`js/pages/workbench/`）、RBAC 与双人恢复写停控制、遥测采集、大模型网关、Agent 端口适配器 |
-| **运维 CLI 与多语言插件** | `roverctl/` | 零三方依赖 Rust 运维 CLI（`diff` / `apply` / `doctor` / `bench`，详见 [`ROVERCTL.zh-CN.md`](./ROVERCTL.zh-CN.md)） |
+| | `rover-agent-runtime` | Agent 编排引擎：调查循环、规则证据门控、受控权重/配置动作状态机、变更时间线与多库 JDBC 持久化 |
+| **控制台** | `rover-admin` | Spring Boot 控制台（产物 `target/app.jar`）：framed-sheet UI、可视化 Radix 路由与 12 插件中心（`js/pages/plugins.js`）、模块化 Ops Workbench（`js/pages/workbench/`，含会话搜索/重命名/删除）、安全响应头/防爆破/自助改密/RBAC 与双人恢复写停控制、遥测采集、大模型网关、Agent 端口适配器 |
+| **多语言工具链与 SDK** | `roverctl/` | 零三方依赖 Rust 运维与压测 CLI（`diff` / `apply` / `doctor` / `bench`，详见 [`ROVERCTL.zh-CN.md`](./ROVERCTL.zh-CN.md)） |
 | | `ext-runners/` | 零三方依赖 Rust & Python 外部路由插件 Runner（对接 `ext-plugin-pre-req`，详见 [`ext-runners/README.md`](../ext-runners/README.md)） |
+| | `clients/` | 零三方依赖 Python / Node.js / Go Nameserver HTTP 注册与 ETag 304 发现 SDK（详见 [`clients/README.md`](../clients/README.md)） |
 
 ---
 
-## 1. Gateway：一个 HTTP / SSE / WebSocket 请求的完整生命周期
+## 1. Gateway：一个全协议请求的完整生命周期
 
 ```text
-客户端 HTTP / SSE / WebSocket
+客户端 HTTP/1.1 · HTTPS/TLS · h2 / h2c · gRPC · SSE · WS / WSS
   │
   ▼
 [1] GatewayApplication            (rover-gateway-bootstrap)
@@ -37,42 +38,55 @@
   │
   ▼
 [2] GatewayHttpServer             (rover-gateway-core/.../server & .../tls)
-      启动 Netty Boss/Worker/Biz 线程组，委托 GatewayRuntimeConfigSeeder 播种运行态配置；
-      启用 TLS 时自动挂载 SniCertRegistry（支持 reloadTls 零停机热换证）→ GatewayAlpnHandler（协商 h2 / http/1.1），
-      未启用 TLS 时保持零开销明文管道：HttpServerCodec → InboundIdleCloser → CorsHandler → GatewayHttpServerHandler
+      启动 Netty Boss/Worker/Biz 线程组（workerThreads 默认 0 自动收敛 [2, 16]，ioTransport 默认 auto），
+      委托 GatewayRuntimeConfigSeeder 播种运行态配置；
+      - 启用 TLS 时挂载 SniCertRegistry（支持 reloadTls 零停机热换证）→ GatewayAlpnHandler（协商 h2 / http/1.1）
+      - 明文端口挂载 Http2CleartextDetector（同一端口自动识别 HTTP/1.1 与明文 h2c prior-knowledge，HTTP/1.1 零开销）
+      - 连接级 InboundRequestStall 复用单 Watch 槽位 + 低频后台 Sweeper（热路径零每请求 ScheduledFuture）
+      → InboundIdleCloser → CorsHandler → GatewayHttpServerHandler
   │
   ▼
 [3] GatewayHttpServerHandler      (rover-gateway-core/.../server)
-      ① 占连接锁、优先零鉴权响应 K8s 探针 GET /healthz（UP/DOWN）与 /readyz（READY / drain 后 503 DRAINING），检查 /_manage/** 管理口分流
-      ② 申请整机在途许可（Semaphore），创建 GatewayRequestContext + InboundBodyPipe
-      ③ 入口解析/生成 W3C traceparent/tracestate（GatewayRequestTracer），登记显式 onStreamStarted 回调（SSE 首包提前归还许可）
+      ① 占连接锁、优先零鉴权响应 K8s 探针 GET /healthz（UP/DOWN）与 /readyz（READY / drain 后 503 DRAINING），分流 /_manage/**
+      ② 申请整机在途许可，创建按需懒分配的 GatewayRequestContext + InboundBodyPipe（FullHttpRequest 显式释放防堆外泄漏）
+      ③ 入口解析/生成 W3C traceparent/tracestate（W3cTraceContext + GatewayRequestTracer，遵循 parent-sampled 标志），
+         登记显式 onStreamStarted 回调（SSE 首包提前归还许可）
       ④ 交给 DefaultFilterChain 推进异步过滤器链；请求结束采样落本地 TraceBuffer 并可选异步投递 OtlpTraceExporter（OTLP/HTTP JSON）
   │
   ▼
 [4] 四段式过滤器链                 (rover-gateway-core/.../filter)
       AccessLogFilter        (MIN+100)  完成时打 debug 访问日志
-      MetricsFilter          (MIN+200)  完成时写入 MetricsRegistry（内部拆分为 MetricsTimeRing + RouteVersionMetricsAggregator）
+      MetricsFilter          (MIN+200)  完成时写入 MetricsRegistry（热路径无锁 FinalResponseWindow + LongAdder 在途计数 +
+                                        MetricsTimeRing + RouteVersionMetricsAggregator）
       ── 第 1 段 ──
-      RouteMatchFilter       (MIN+250)  RadixRouteTree 多维路由匹配（精确/参数 :id/通配 *path/前缀 + Host/Method/Header/Query/优先级），未命中即 404
+      RouteMatchFilter       (MIN+250)  RadixRouteTree O(L) 多维路由匹配（精确/参数 :id/通配 *path/前缀 + Host/Method/Header/Query/优先级），未命中即 404
       ── 第 2 段 ──
-      RoutePluginFilter      (MIN+275)  路由级插件引擎（详见 ROUTE_PLUGINS.zh-CN.md）：按优先级执行 12 大内置/SPI/外部预编译
-                                        CompiledPlugin[]（无插件零分配直通；启用路由级 rate-limit 时跳过全局限流）
+      RoutePluginFilter      (MIN+275)  路由级插件引擎（详见 ROUTE_PLUGINS.zh-CN.md）：按优先级执行预编译不可变 CompiledPlugin[]
+                                        12 大内置插件：mock-response / ip-restriction / waf (Aho-Corasick 线性抗 ReDoS) / cors /
+                                        fault-injection / key-auth / jwt-auth / ext-plugin-pre-req (Rust/Python 二进制 RPC) /
+                                        rate-limit / header-rewrite / response-rewrite / traffic-mirror
+                                        （无插件零分配直通；启用路由级 rate-limit 时跳过全局限流）
       RateLimitFilter        (MIN+300)  本地限流（令牌桶 / 滑动窗口）
       [外部 SPI / 配置插件]   (默认 0)    全局 Filter 扩展（此时已可直接读取命中的 RouteConfig 与路径参数）
       ── 第 3 段 ──
-      UpstreamSelectFilter   (MAX-100)  灰度选版本 → 服务发现 → 路由级隔离 → 主动健康检查（InstanceHealthTracker）→ 熔断过滤 → LB 选点
+      UpstreamSelectFilter   (MAX-100)  灰度选版本 → 本地服务发现缓存 → 路由代次级隔离 → 主动健康检查（ActiveHealthChecker /
+                                        InstanceHealthTracker）→ 熔断过滤 → LB 选点
       ── 第 4 段 ──
       ProxyForwardFilter     (MAX)      拼接目标 URL → 透传 W3C traceparent → 流式转发 → 连接失败同版本换台重试 → 提交结果
   │
   ▼
 [5] HttpProxyClient               (rover-gateway-core/.../proxy)
-      共享 ProxyHeaderSupport 处理逐跳/透传头与 W3C traceparent/tracestate 传播，按请求协议与配置分派：
-      - 普通 HTTP/HTTPS/SSE → NettyUpstreamClient（与入站共 EventLoop，原生支持 HTTPS 出站 TLS/SNI 校验与零整包拷贝；
-                              内部拆分为 NettyUpstreamExchange / NettyStreamBackpressureHandler /
-                              NettyUpstreamResponseHandler / NettyUpstreamPoolHandler）
-      - WebSocket (WS/WSS)  → WebSocketProxyClient（独立非池化双向中继，原生支持 WSS 出站；
-                              内部拆分为 WebSocketRelaySession / WebSocketRelayHandler / WebSocketUpstreamHandshakeHandler）
-      - outbound=jdk        → JDK HttpClient + JdkStreamingResponseSubscriber（历史回退路径）
+      共享 ProxyHeaderSupport 处理逐跳/透传头、空 Body 一次构造零拷贝快路径与 W3C traceparent/tracestate 传播，按协议分派：
+      - HTTP/1.1 · HTTPS · SSE → NettyUpstreamClient（与入站共 EventLoop，单 EventLoop 无锁 EventLoopChannelPool +
+                                 O(1) UpstreamTimeoutWheel + 无正则 ParsedTarget + 原生出站 TLS/SNI OutboundTlsSupport；
+                                 拆分为 NettyUpstreamExchange / NettyStreamBackpressureHandler /
+                                 NettyUpstreamResponseHandler / NettyUpstreamPoolHandler）
+      - HTTP/2 (h2/h2c) · gRPC → NettyHttp2UpstreamClient + NettyHttp2StreamHandler
+                                 （按 (EventLoop, host, port, tls) 复用单连接多路复用 HTTP/2，完整透传 gRPC 5 字节帧、
+                                 双向流与 Trailers/Trailers-Only）
+      - WebSocket (WS/WSS)     → WebSocketProxyClient（独立非池化双向中继，原生支持 WSS 出站；
+                                 拆分为 WebSocketRelaySession / WebSocketRelayHandler / WebSocketUpstreamHandshakeHandler）
+      - outbound=jdk           → JDK HttpClient + JdkStreamingResponseSubscriber（历史回退与对照路径）
 ```
 
 ---
@@ -87,7 +101,7 @@ GatewayManageApi                  (rover-gateway-core/.../manage)
   路由分发门面 + ManageRequestSupport 鉴权/参数解析，按域委托给：
   - ManageRouteHandler        路由查询 / 热更新 / 回滚 / 预检
   - ManagePluginHandler       路由插件清单 / 单路由插件热更新 / 可复用 pluginConfigs 管理
-  - ManageRuntimeHandler      status / live / metrics / traces / instances / configs
+  - ManageRuntimeHandler      status（含安全姿态）/ live / metrics / traces / instances / configs
   - ManageIsolationHandler    路由代次级实例隔离与恢复
   - ManageConfigActionHandler 受控配置动作与幂等回执查询
   │
@@ -99,25 +113,26 @@ GatewayRuntime                    (rover-gateway-core/.../runtime)
 RouteTableManager                 (rover-gateway-core/.../runtime)
   ① 幂等重放检查（按 operationId + SHA-256 请求摘要查持久回执）
   ② 乐观锁检查（expectedRevision == currentRevision）
-  ③ RouteValidator 清洗校验 + 维护 resourceUid / generation + 检查活动实例隔离
+  ③ RouteValidator 清洗校验 + 维护 resourceUid / generation + 检查活动实例隔离 + 持久化规范路由序
   ④ 落盘前预构建：提前组装下一版 RouteMatcher、RoutePluginSnapshot（预编译全部路由插件）与完整 FilterChain（失败不脏盘）
-  ⑤ 事务落盘：RouteOperationStore 将新路由快照与操作回执同事务提交到数据库（默认 SQLite WAL，可切 MySQL/PG/H2）+ Fence 文件
+  ⑤ 事务落盘：RouteOperationStore 将新路由快照与操作回执同事务提交到数据库（默认嵌入式 SQLite 单文件 `DELETE`+`FULL`，可切 MySQL/PG/H2）+ Fence 文件
   ⑥ 原子发布：切换 routeMatcherRef / pluginSnapshotRef（关闭旧插件实例）/ StaticUpstreamCluster / filters
   ⑦ 排空失效长连接：StreamLifecycleCoordinator 对不再匹配的 SSE/WS 错峰优雅结束
 ```
 
 ---
 
-## 3. Nameserver：双协议如何收敛到同一套注册与推送模型
+## 3. Nameserver：双协议如何收敛到同一套注册与发现模型
 
-Nameserver 有意保留 **Java 自定义 TCP（默认 8888）** 与 **跨语言 HTTP+JSON（默认 8889）** 两条接入路径，但业务规则全部收敛到同一个 `RegistrationService` 与 `InMemoryServiceRegistry`：
+Nameserver 保留 **Java 自定义 TCP（默认 8888）** 与 **跨语言 HTTP+JSON（默认 8889，支持注册与 `ETag` 304 发现）** 两条接入路径，业务规则统一收敛到 `RegistrationService` 与 `InMemoryServiceRegistry`：
 
 ```text
-Java 服务 (rover-nameserver-client / starter)        非 Java 服务 (Go / Python / Node / C++)
+Java 服务 (rover-nameserver-client / starter)        非 Java 服务 (clients/ Python/Node/Go SDK 或 Registrar)
   │ TCP 自定义帧 (8888)                                 │ HTTP+JSON /v1/client/instances/* (8889)
+  │ 注册 / 心跳 / 订阅 / 推送                             │ 注册 / 心跳 / 注销 + GET /v1/client/instances (ETag 304)
   ▼                                                     ▼
-NameserverTcpServer → NameserverRequestDispatcher    NameserverHttpManageServer → NameserverClientApi
-  │ 发布强类型事件 (event/model/*)                       │ Bearer 鉴权 + 64KiB 限长 + UUID 校验
+NameserverTcpServer → NameserverRequestDispatcher    NameserverHttpManageServer（含空闲超时加固）→ NameserverClientApi
+  │ 发布强类型事件 (event/model/*)                       │ Bearer 鉴权 + 64KiB 限长 + UUID 校验 + ETag 条件响应
   ▼                                                     │
 RegisterListener / HeartbeatListener / ...              │
   └──────────────────────────┬──────────────────────────┘
@@ -128,7 +143,7 @@ RegisterListener / HeartbeatListener / ...              │
               ┌──────────────┼──────────────┐
               ▼              ▼              ▼
   InMemoryServiceRegistry  PushService   NameserverMetricsRegistry
-   原子更新 + revision++   向订阅方推送   统计生命周期计数与事件环
+   原子更新 + revision++   向订阅方推送   统计生命周期计数与事件环（新→旧排序）
                              全量快照        供 NameserverManageApi 查询
               ▲
   HealthChecker（定时扫描超时实例，标不健康/剔除并触发 PushService）
@@ -145,7 +160,7 @@ Ops Agent 采用**六边形架构**，严格隔离纯领域逻辑、运行时编
   │
   ▼
 rover-admin (com.rover.admin.agent.*)
-  AgentController / AgentActionController / AgentPlanController /
+  AgentController（含会话重命名 PATCH / 删除 DELETE）/ AgentActionController / AgentPlanController /
   GatewayConfigActionController / AutoExecutionPolicyController / ChangeTimelineController
   │
   ▼
@@ -167,7 +182,7 @@ rover-agent-runtime (com.rover.agent.runtime.*)
   ├─ timeline/                  ChangeTimelineService + JdbcChangeTimeline（聚合路由/实例/配置/发布变更时间线）
   ├─ knowledge/ + journal/      版本化知识库草稿审批、事件复盘与资源历史结论
   └─ repository/                AgentStore → JdbcAgentStore（门面）+ AgentJdbcTemplate +
-                                AgentSchemaMigrations / AgentSchemaGovernanceMigrations（v1..v26 跨库迁移）+
+                                AgentSchemaMigrations / AgentSchemaGovernanceMigrations（跨库迁移）+
                                 分域仓储（JdbcSessionRepositories / JdbcTaskRepositories / JdbcActionRepositories /
                                 JdbcGatewayConfigActionRepository / JdbcGovernanceRepositories /
                                 JdbcKnowledgeRepositories / JdbcDurableJobSupport / JdbcCaseQuerySupport）
@@ -187,13 +202,15 @@ rover-admin (com.rover.admin.agent.adapter.*)
 
 `rover-admin` 是可选旁路控制台，**不进入 Gateway 转发热路径**，主要由四条清晰子链路组成：
 
-### 5.1 请求安全与写停控制（`com.rover.admin.security`）
+### 5.1 请求安全、防爆破、自助改密与写停控制（`com.rover.admin.security`）
 
 ```text
 HTTP Request
-  ├─ [1] AgentSecurityFilters.ReleasePayload  限制发布事件请求体 <= 16KiB
+  ├─ [0] AdminSecurityConfiguration           安全响应头（CSP / X-Frame-Options / Referrer-Policy 等）+ LoginRateLimiter 登录防爆破
+  ├─ [1] AgentSecurityFilters.ReleasePayload  限制发布/告警事件请求体 <= 16KiB
   ├─ [2] AgentSecurityFilters.Machine         校验 Bearer rvr_* 机器令牌（ALERT / RELEASE 分流）
-  ├─ [3] Spring Security Session / CSRF       AdminUserStore（BCrypt，禁止停用最后一个管理员）
+  ├─ [3] Spring Security Session / CSRF       AdminUserStore（BCrypt，禁止停用最后一个管理员）+ AdminAuthController
+  │                                           （usingDefaultPassword 检测与 POST /api/auth/password 自助改密 + Session ID 轮换）
   └─ [4] AgentSecurityFilters.Permissions     按路径+方法实时检查 RBAC 权限与全局写停开关
                                                 │
                                                 ▼
@@ -219,8 +236,8 @@ HTTP Request
 
 ### 5.4 前端模块化 SPA（`rover-admin/src/main/resources/static/js/pages/`）
 
-- **可视化插件中心与路由插件编排**：`pages/plugins.js` + `pages/routes.js` 提供 12 大内置插件一键预设、模板管理与前端 JSON 实时校验；
-- **模块化 Ops Workbench**：原 2,000 行巨石 `workbench.js` 已拆分为 6 个独立内聚模块（`pages/workbench/{helpers,stream,sessions,timeline,approvals,operations}.js`）+ 轻量编排入口 `pages/workbench.js`，经 `index.html` 按序挂载到 `window.RoverAdminWorkbenchParts`，并由 `rover-admin/src/test/js/*.test.cjs` 守护。
+- **Framed-sheet 控制面板与插件中心**：`pages/plugins.js` + `pages/routes.js` 提供 Radix 多维路由编辑、12 大内置插件一键预设、模板管理、SRE 安全姿态横幅、搜索筛选、实时暂停、自助改密弹窗与多语言 SDK 接入引导；
+- **模块化 Ops Workbench**：原巨石 `workbench.js` 拆分为 6 个内聚模块（`pages/workbench/{helpers,stream,sessions,timeline,approvals,operations}.js`）+ 轻量编排入口 `pages/workbench.js`，支持标签化 Inspector、会话搜索、会话重命名/删除、动态提示词与真实 `storageType` 展示，由 `rover-admin/src/test/js/*.test.cjs` 守护。
 
 ---
 
@@ -236,17 +253,17 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 ```
 
 各组件持久化落点：
-- **Gateway**：`RouteOperationStore`（路由快照与幂等回执）、`RouteInstanceIsolationStore` + `RouteIsolationCodec`（持久实例隔离）、`GatewayConfigActionStore`（配置动作回执）；
-- **Admin / Agent**：`JdbcAgentStore`（委托 `AgentJdbcTemplate`、`AgentSchemaMigrations`/`AgentSchemaGovernanceMigrations` 与分域仓储持久化会话/任务/计划/动作/时间线/知识库/审计）、`JdbcRecordStore`（遥测与操作记录）、`AdminUserStore`（控制台账号）、`SecurityJdbcSupport`（写停开关/双人审批/机器令牌）。
+- **Gateway**（默认嵌入式 SQLite 单文件 `config/routes.overlay.json.state.db`，`DELETE` + `FULL` 同步，`rover.gateway.storage.*`）：`RouteOperationStore`（路由快照与幂等回执）、`RouteInstanceIsolationStore` + `RouteIsolationCodec`（持久实例隔离）、`GatewayConfigActionStore`（配置动作回执）；
+- **Admin / Agent**（默认嵌入式 SQLite WAL `./rover-logs/rover.db`，`rover.admin.storage.type=sqlite`）：`JdbcAgentStore`（委托 `AgentJdbcTemplate`、`AgentSchemaMigrations`/`AgentSchemaGovernanceMigrations` 与分域仓储持久化会话/任务/计划/动作/时间线/知识库/审计）、`JdbcRecordStore`（遥测与操作记录）、`AdminUserStore`（控制台账号）、`SecurityJdbcSupport`（写停开关/双人审批/机器令牌）。
 
-> 生产切换 MySQL / PostgreSQL 示例见 [`deploy/`](../deploy/) 与 [`configuration-reference.zh-CN.md`](./configuration-reference.zh-CN.md)。
+> 生产切换 MySQL / PostgreSQL 示例见 [`deploy/production/README.md`](../deploy/production/README.md) 与 [`configuration-reference.zh-CN.md`](./configuration-reference.zh-CN.md)。
 
 ---
 
 ## 7. 配置如何从 YAML / `-D` 流入核心模块（零隐式暗渠）
 
 - **唯一合并边界**：Gateway 启动时 `GatewayConfig.toGatewayOptions()` 按 **`YAML > -D > GatewayDefaults`** 生成不可变强类型对象 [`GatewayOptions`](../rover-gateway-core/src/main/java/com/rover/gateway/core/config/GatewayOptions.java)。
-- **核心约束**：不再使用 `System.setProperty(...)` 跨层回写；`GatewayHttpServer`、`GatewayRuntime`、`GatewayHttpServerHandler`、`HttpProxyClient`、`NettyUpstreamClient`、`WebSocketProxyClient`、`StreamAdmission`、`RouteValidator` 全部显式消费 `GatewayOptions`。
+- **核心约束**：不再使用 `System.setProperty(...)` 跨层回写；`GatewayHttpServer`、`GatewayRuntime`、`GatewayHttpServerHandler`、`HttpProxyClient`、`NettyUpstreamClient`、`NettyHttp2UpstreamClient`、`WebSocketProxyClient`、`StreamAdmission`、`RouteValidator` 全部显式消费 `GatewayOptions`。
 - **单测兼容**：未显式传入 `GatewayOptions` 的便捷构造器会在入口处调用一次 `GatewayOptions.fromSystemProperties()`，保持所有独立测试零改动兼容。
 
 ---
@@ -256,27 +273,30 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 | 我想改什么 | 直接打开这些文件 |
 | :--- | :--- |
 | **加一个全局网关过滤器** | `rover-common/.../spi/filter/Filter.java`、`GatewayFilterAssembler.java` |
-| **配置或扩展路由级插件（推荐）** | `rover-common/.../spi/plugin/RoutePluginFactory.java`、`RoutePluginFilter.java`、`RoutePluginCompiler.java`、`plugin/builtin/*`、`plugin/waf/*`、`plugin/ext/*`、[`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
+| **配置或扩展路由级插件（推荐，12 内置）** | `rover-common/.../spi/plugin/RoutePluginFactory.java`、`RoutePluginFilter.java`、`RoutePluginCompiler.java`、`plugin/builtin/*`（含 `WafPluginFactory` / `FaultInjectionPluginFactory` / `TrafficMirrorPluginFactory` / `ExtPluginPreReqFactory` 等）、`plugin/waf/*`、`plugin/ext/*`、[`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
 | **改路由匹配规则（Radix/前缀/参数/域名/方法/Header）** | `RouteConfig.java`、`RadixRouteTree.java`、`RoutePathPattern.java`、`RouteCondition.java`、`RouteMatcher.java`、`RouteMatchFilter.java` |
-| **改原生 TLS/SNI 热重载与 HTTP/2 ALPN** | `core/tls/TlsSettings.java`、`SniCertRegistry.java`、`TlsContextFactory.java`、`GatewayAlpnHandler.java`、`OutboundTlsSupport.java` |
+| **改原生 TLS/SNI 热重载、ALPN 与明文 `h2c` 检测** | `core/tls/TlsSettings.java`、`SniCertRegistry.java`、`TlsContextFactory.java`、`GatewayAlpnHandler.java`、`OutboundTlsSupport.java`、`core/server/Http2CleartextDetector.java` |
+| **改端到端 HTTP/2（`h2`/`h2c`）与 gRPC 多路复用代理** | `core/proxy/NettyHttp2UpstreamClient.java`、`NettyHttp2StreamHandler.java`、`HttpProxyClient.java` |
+| **改数据面热路径无锁池 / 时间轮 / 零拷贝 / 无锁指标** | `core/proxy/EventLoopChannelPool.java`、`UpstreamTimeoutWheel.java`、`ParsedTarget.java`、`ProxyHeaderSupport.java`、`core/server/InboundRequestStall.java`、`core/metrics/FinalResponseWindow.java`、`MetricsRegistry.java` |
 | **改主动健康检查与 K8s `/healthz` `/readyz` 探针** | `core/health/HealthCheckSettings.java`、`InstanceHealthTracker.java`、`ActiveHealthChecker.java`、`GatewayRuntime.java`、`GatewayHttpServerHandler.java` |
 | **改 W3C `traceparent` 与 OTLP/HTTP 异步导出** | `core/trace/W3cTraceContext.java`、`OtlpSettings.java`、`OtlpTraceExporter.java`、`GatewayRequestTracer.java`、`ProxyHeaderSupport.java` |
 | **改灰度分流 / 负载均衡 / 熔断 / 隔离** | `UpstreamSelector.java`、`UpstreamSelectFilter.java`、`WeightedTargetRouter.java` |
 | **改转发逻辑 / 请求头清洗 / 重试条件** | `ProxyForwardFilter.java`、`ProxyHeaderSupport.java`、`NettyUpstreamClient.java`、`HttpProxyClient.java`、`WebSocketProxyClient.java` |
 | **改网关管理口 `/_manage/**` 端点** | `GatewayManageApi.java` → `ManageRouteHandler` / `ManagePluginHandler` / `ManageRuntimeHandler` / `ManageIsolationHandler` / `ManageConfigActionHandler` |
-| **改网关指标聚合与时间窗口** | `MetricsRegistry.java`、`MetricsTimeRing.java`、`RouteVersionMetricsAggregator.java`、`MetricsExporter.java` |
+| **改网关指标聚合与时间窗口** | `MetricsRegistry.java`、`FinalResponseWindow.java`、`MetricsTimeRing.java`、`RouteVersionMetricsAggregator.java`、`MetricsExporter.java` |
 | **运行真实数据面性能压测与看调优报告** | `rover-gateway-core/src/test/.../perf/GatewayDataPlaneBenchmarkTest.java`、[`PERFORMANCE_BENCHMARK.zh-CN.md`](./PERFORMANCE_BENCHMARK.zh-CN.md) |
 | **用 Rust CLI 做声明式路由 diff / apply / doctor / bench** | `roverctl/`、[`ROVERCTL.zh-CN.md`](./ROVERCTL.zh-CN.md) |
 | **用 Rust / Python 编写外部路由插件** | `ext-runners/rust-runner/`、`ext-runners/python-runner/`、[`ext-runners/README.md`](../ext-runners/README.md) |
+| **用 Python / Node.js / Go 零依赖 SDK 注册与 ETag 发现** | `clients/python/`、`clients/node/`、`clients/go/`、[`clients/README.md`](../clients/README.md) |
 | **改路由热更新 / 版本回滚 / 幂等回执** | `RouteTableManager.java`、`RouteOperationStore.java`、`RouteOverlayStore.java` |
 | **改 SSE / WebSocket 排空与发现对账** | `StreamLifecycleCoordinator.java`、`LongLivedRegistry.java`、`StreamAdmission.java` |
 | **加一个网关启动期配置项** | `GatewayDefaults.java` → `GatewayOptions.java` → `GatewayConfig.java` |
 | **改服务注册、租约过期与快照推送** | `rover-nameserver-core/.../registration/RegistrationService.java`、`InMemoryServiceRegistry.java`、`HealthChecker.java`、`PushService.java` |
-| **改非 Java HTTP 注册 API** | `rover-nameserver-core/.../clientapi/NameserverClientApi.java` |
-| **改多数据库方言或连接池初始化** | `rover-common/.../db/RoverDataSource.java`、`SqlDialect.java`、`SqlSchemaHelper.java` |
+| **改非 Java HTTP 注册与 ETag 服务发现 API** | `rover-nameserver-core/.../clientapi/NameserverClientApi.java`、`NameserverHttpManageServer.java` |
+| **改多数据库方言或连接池初始化** | `rover-common/.../db/RoverDataSource.java`、`DatabaseConfig.java`、`SqlDialect.java`、`SqlSchemaHelper.java` |
 | **复用通用前置参数校验** | `rover-common/.../util/Checks.java` |
-| **改 Admin 权限过滤、写停或机器令牌** | `rover-admin/.../security/AgentSecurityFilters.java`、`AgentSecurityService.java`、`WriteStopControl.java`、`MachineTokenStore.java` |
-| **改 Admin 仪表盘聚合或管理口代理** | `rover-admin/.../web/AdminConfigController.java`、`service/AdminConfigService.java`、`service/AdminObservabilityReader.java`、`service/AdminAuditLogger.java` |
+| **改 Admin 安全加固、登录防爆破、改密、写停或机器令牌** | `rover-admin/.../security/AdminSecurityConfiguration.java`、`LoginRateLimiter.java`、`AdminAuthController.java`、`AgentSecurityFilters.java`、`AgentSecurityService.java`、`WriteStopControl.java`、`MachineTokenStore.java` |
+| **改 Admin 仪表盘聚合或管理口代理** | `rover-admin/.../web/AdminConfigController.java`、`AdminPluginController.java`、`service/AdminConfigService.java`、`service/AdminObservabilityReader.java`、`service/AdminAuditLogger.java` |
 | **改 Admin 遥测采样或变更时间线采集** | `rover-admin/.../log/TelemetryCollector.java`、`log/TimelineObservationCollector.java` |
 | **改大模型协议适配或主/快模型路由** | `rover-admin/.../agent/model/AdminChatModelGateway.java`、`AdminModelConfigService.java`、`ModelConfigStore.java` |
 | **改 Ops Agent 只读取数能力** | `rover-agent-core/.../capability/CapabilityExecutor.java` → `GatewayTopologyCapabilityReader` / `ObservabilityCapabilityReader` / `HistoryAndTelemetryCapabilityReader` |

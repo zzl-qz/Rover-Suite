@@ -1,10 +1,10 @@
 # Rover-Suite 架构
 
-[English](./architecture.md) · [公开文档索引](./README.md)
+[English](./architecture.md) · [公开文档索引](./README.md) · [源码导读地图](./CODEBASE_TOUR.zh-CN.md)
 
 > 本文与 [中文 README](../README.zh-CN.md) / [English README](../README.md) 配套阅读。  
-> HTTP 契约与客户端生命周期见[服务注册指南](./service-registration.zh-CN.md)，本地构建与扩展流程见
-> [二次开发指南](./development-guide.zh-CN.md)。
+> HTTP 契约与客户端生命周期见[服务注册指南](./service-registration.zh-CN.md)，12 大内置路由插件见
+> [路由级插件手册](./ROUTE_PLUGINS.zh-CN.md)，本地构建与扩展流程见[二次开发指南](./development-guide.zh-CN.md)。
 
 ---
 
@@ -24,37 +24,42 @@ GIF、PNG、[SVG](./assets/rover-suite-architecture.svg) 与交互图使用同�
 
 ## 1. 概览
 
-Rover-Suite 将请求数据面与注册发现控制面分开：
+Rover-Suite 将高吞吐请求数据面与注册发现、运维治理控制面清晰分层：
 
 ```text
-客户端
-  → Rover-Gateway
-      → 业务服务
+客户端（HTTP/1.1、HTTPS/TLS、h2、h2c、gRPC、SSE、WS/WSS）
+  → Rover-Gateway（四段式 Netty 数据面：Radix 路由 → 12 插件 → 选点 → 代理）
+      → 业务服务（http / https / h2 / h2c / grpc / grpcs / ws / wss）
 
-业务服务
-  → Rover-Nameserver       （服务提供方注册与租约续约）
+业务服务（Java Starter · Python / Node / Go 零依赖 SDK · HTTP Registrar）
+  → Rover-Nameserver       （注册、租约续约、ETag HTTP 服务发现）
 
 Rover-Nameserver
-  → Rover-Gateway          （实例快照推送）
+  → Rover-Gateway          （TCP 实例快照推送）
 
 Rover-Gateway
   → Rover-Nameserver       （首次查询与周期对账）
+
+Admin / roverctl / Ops Agent
+  → Gateway & Nameserver   （/_manage/** 控制面、遥测、diff/apply/doctor/bench）
 ```
 
 | 组件 | 职责 |
 | :--- | :--- |
-| Nameserver | 纯内存服务注册、租约过期、查询、订阅与实例快照推送 |
-| Gateway | 路由、本地发现缓存、负载均衡、反向代理与 Filter |
+| Nameserver | 纯内存软状态注册表、租约过期、TCP 查询/订阅/快照推送，以及 HTTP+JSON 注册与 ETag 服务发现（`GET /v1/client/instances`） |
+| Gateway | 原生 TLS/SNI/ALPN 与 `h2c` 入站、$O(L)$ Radix Tree 路由、12 个编译态内置路由插件（含 Rust/Python 外部 Runner）、主动健康检查与 `/healthz`/`/readyz`、W3C `traceparent` + 异步 OTLP 导出、本地发现缓存及 Netty 多路复用 HTTP/1.1、HTTPS、HTTP/2、gRPC、SSE 与 WS/WSS 代理 |
 | Java Client / Starter | TCP 注册、心跳、重连、状态重放与 Spring Boot 生命周期集成 |
-| HTTP Registrar | 最小化的跨语言注册、心跳、重试与尽力注销 |
-| Admin | 可选管理台：实时 Dashboard、完整指标诊断、模型配置与人工审批；不进入转发热路径 |
-| Ops Agent | 在 Admin JVM 内查询事实、调查告警和登记待审批的版本权重变更 |
-| 本地记录库 | 配置路径后以 H2 持久化会话、证据、变更和遥测；独立于 Nameserver 注册表 |
+| 跨语言 HTTP SDK 与 Registrar | [`clients/`](../clients/README.md) 提供零依赖 Python / Node.js / Go SDK（注册、心跳、优雅注销与 `ETag`/`If-None-Match` 304 发现），[`examples/http-registration/`](../examples/http-registration/README.md) 保留极简可复制参考脚本 |
+| 外部插件 Runner（`ext-runners/`） | 零依赖 Rust 与 Python 二进制 RPC 外部插件进程，由 Gateway `ext-plugin-pre-req` 插件调用 |
+| 运维 CLI（`roverctl/`） | 零依赖纯 Rust 单二进制工具，覆盖声明式路由 `diff`、乐观锁 `apply`、集群体检 `doctor` 与 Keep-Alive `bench` |
+| Admin | 可选 framed-sheet 管理台：实时 Dashboard、完整指标诊断、可视化 Radix 路由与 12 插件编排、RBAC 与安全加固、大模型配置及人工审批；不进入转发热路径 |
+| Ops Agent | 在 Admin JVM 内通过只读工具查询运行事实、调查告警，并登记人工审批驱动的版本权重或受控配置变更 |
+| 统一多库存储层 | `com.rover.common.db` 默认使用嵌入式 **SQLite**（Admin WAL `./rover-logs/rover.db`；Gateway 路由事务库 `config/routes.overlay.json.state.db`，`DELETE` + `FULL` 同步），支持零改码切换 **MySQL**、**PostgreSQL** 或 **H2**；独立于 Nameserver 纯内存注册表 |
 
-Nameserver 有意保留两种服务提供方传输方式，但只维护一套注册模型：
+Nameserver 保留两种服务提供方传输方式，但只维护一套注册领域模型：
 
-- Java 应用使用现有自定义 TCP Client 与 Spring Boot Starter。
-- Node.js、Python、Go、长驻 PHP 进程与 C++ 应用使用 HTTP+JSON Registration API。
+- Java 应用使用自定义 Netty TCP Client 与 Spring Boot Starter。
+- Python、Node.js、Go、长驻 PHP 进程与 C++ 应用使用 HTTP+JSON 注册与发现 API。
 
 两种传输最终都进入同一个
 [`RegistrationService`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/registration/RegistrationService.java)
@@ -68,19 +73,21 @@ Nameserver 有意保留两种服务提供方传输方式，但只维护一套注
 
 ```mermaid
 flowchart TB
-    subgraph Traffic["业务流量"]
+    subgraph Traffic["业务流量（全协议 Netty 数据面）"]
         direction LR
-        Client["客户端"] -->|"HTTP"| GW["Rover-Gateway"]
-        GW -->|"路由与代理"| Service["业务服务"]
+        Client["客户端"] -->|"HTTP/1.1 · HTTPS/TLS · h2/h2c · gRPC · WS/WSS"| GW["Rover-Gateway"]
+        GW -->|"http/https · h2/h2c · grpc/grpcs · ws/wss"| Service["业务服务"]
+        GW -.->|"ext-plugin-pre-req RPC"| Ext["ext-runners（Rust / Python）"]
     end
 
-    subgraph Control["注册与发现"]
+    subgraph Control["注册、发现与运维控制"]
         direction LR
         Java["Java · Starter"] -->|"TCP · 8888"| NS["Rover-Nameserver"]
-        Other["其他语言 · Registrar"] -->|"HTTP+JSON · 8889"| NS
+        Other["Python / Node / Go SDK 与 Registrar"] -->|"HTTP+JSON + ETag · 8889"| NS
         NS -->|"实例快照推送"| Cache["Gateway Discovery / 本地缓存"]
         Cache -.->|"首次查询 + 周期对账"| NS
         Nacos["可选 Nacos 适配器"] -.->|"事件快照"| Cache
+        Admin["Admin / Ops Agent / roverctl"] -.->|"/_manage/** + SQLite/MySQL/PG/H2"| GW
     end
 
     Cache -.->|"请求时读取本地实例"| GW
@@ -89,7 +96,7 @@ flowchart TB
     classDef gateway fill:#EAF4FF,stroke:#2563EB,color:#172554,stroke-width:2px;
     classDef service fill:#ECFDF5,stroke:#10B981,color:#064E3B,stroke-width:1.5px;
     classDef registry fill:#F5F3FF,stroke:#7C3AED,color:#3B0764,stroke-width:2px;
-    class Client,Java,Other,Cache,Nacos edge;
+    class Client,Java,Other,Cache,Nacos,Ext,Admin edge;
     class GW gateway;
     class Service service;
     class NS registry;
@@ -100,27 +107,30 @@ flowchart TB
 | 进程或监听器 | 默认端口 | 用途 |
 | :--- | :--- | :--- |
 | Nameserver TCP 监听器 | `8888` | Java 注册、查询、订阅、推送与协议心跳 |
-| Nameserver HTTP 监听器 | `8889` | `/_manage/**` 与可选的 `/v1/client/**` Registration API |
-| Gateway | 在 `rover-gateway.yml` 中配置 | 对外请求入口 |
+| Nameserver HTTP 监听器 | `8889` | `/_manage/**` 与可选的 `/v1/client/**` 注册发现 API |
+| Gateway | 在 `rover-gateway.yml` 中配置（默认 `80`，Docker 为 `8080`） | 对外全协议流量入口（HTTP/1.1、TLS/SNI、`h2`/`h2c`、gRPC、SSE、WS/WSS）、`/healthz`、`/readyz` 与 `/_manage/**` |
 | `rover-demo` | `8081` | 示例业务服务 |
-| Admin | `9090` | 可选管理台 |
+| Admin | `9090` | 可选管理台与 Ops Agent JVM |
 
-`8888` 与 `8889` 属于同一个 Nameserver 进程。HTTP Registration API 不会增加 Sidecar、Agent、守护进程、
-独立 Server 进程或额外部署 JAR。该 API 默认关闭，需要显式配置
-`rover.nameserver.clientApiEnabled: true`。Rover 不强制开启鉴权；部署跨越信任边界时，可以配置非空的
-`rover.nameserver.token`、收紧监听地址或增加外层网络策略。
+`8888` 与 `8889` 属于同一个 Nameserver 进程。HTTP 客户端 API 不会增加 Sidecar、守护进程、独立 Server 进程或额外部署 JAR。该 API 默认关闭，需要显式配置 `rover.nameserver.clientApiEnabled: true`。部署跨越信任边界时，请配置 `rover.nameserver.token`、收紧监听地址或增加外层网络/TLS 策略。
 
 ---
 
-### 2.1 Admin 与 Ops Agent
+### 2.1 Admin、Ops Agent 与统一多数据库存储
 
 Admin 通过管理 API 读取 Gateway 与 Nameserver；Dashboard 可见时每秒请求 live，指标诊断可见时约每 10 秒读取完整快照。全局展示 P99，路由/实例展示 P95；版本耗时取实例 P95 的最大值。统计口径见 [Admin 手册](./admin-guide.zh-CN.md)。
 
-Ops Agent 与 Admin 同一 JVM 运行。可用模型参与对话、规划和解释，只读工具查询运行事实，提议工具登记待审批权重变更。人工批准后，执行器核对 revision 和原权重，提交并回读；成功后可人工补偿回滚，结果未知时按原 operationId 确认。模型不能直接调用写端口。流程见 [Ops Agent](./ops-agent.zh-CN.md) 与 [Admin API](./admin-api.zh-CN.md)。
+Ops Agent 与 Admin 同一 JVM 运行。可用模型参与对话、规划和解释，只读工具查询运行事实，提议工具登记待审批权重变更。人工批准后，执行器核对 `revision` 和原权重，携带预持久化 `operationId` 在乐观锁下提交并回读；成功后可人工补偿回滚，结果未知时按原 `operationId` 对账确认。模型不能直接调用写端口。流程见 [Ops Agent](./ops-agent.zh-CN.md) 与 [Admin API](./admin-api.zh-CN.md)。
 
-Admin 配置记录库路径后，会话、调查证据、变更与遥测写入本地 H2；Nameserver 注册表仍在内存。未配置模型时对话如实提示不可用，告警调查可使用规则兜底。
+**统一多库存储层（`com.rover.common.db`）：** Admin/Agent 与 Gateway 共用 `DatabaseType`（`SQLITE | MYSQL | POSTGRESQL | H2`）、`DatabaseConfig`、`RoverDataSource`（HikariCP + 自动初始化 SQLite WAL/busy_timeout）、`SqlDialect` 与 `SqlSchemaHelper`：
 
-## 3. 服务提供方注册面
+- **Admin 与 Ops Agent** 默认使用嵌入式 **SQLite WAL**（`./rover-logs/rover.db`，`rover.admin.storage.type=sqlite`），持久化会话、任务、计划、动作、变更时间线、知识库、审计日志、账号、写停状态、机器令牌与遥测记录。
+- **Gateway** 默认使用嵌入式 **SQLite** 单文件模式（`config/routes.overlay.json.state.db`，`DELETE` + `FULL` 同步，`rover.gateway.storage.*`），同事务提交路由快照、幂等操作回执、路由代次实例隔离与配置动作。
+- 两者均可通过配置零改码切换至 **MySQL**、**PostgreSQL** 或 **H2**。Nameserver 在线注册表始终保持纯内存软状态。
+
+---
+
+## 3. 服务提供方注册与发现面
 
 ### 3.1 Java TCP 链路
 
@@ -144,39 +154,37 @@ Java Client 保持 TCP 长连接，周期发送心跳，按固定间隔重连，
 - [`RegisterListener`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/event/listener/RegisterListener.java)
 - [`ChannelInactiveListener`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/event/listener/ChannelInactiveListener.java)
 
-Rover 当前的 Java 传输是基于 Netty 与 Protostuff 序列化的自定义 TCP 协议，不是 gRPC。
+Rover 的 Java 注册中心传输是基于 Netty 与 Protostuff 序列化的自定义 TCP 协议（与 Gateway 数据面的端到端 gRPC 代理相互独立）。
 
-### 3.2 跨语言 HTTP 链路
+### 3.2 跨语言 HTTP 链路（注册 + ETag 服务发现）
 
 ```text
 业务端点 ready
-  → HTTP Registrar
+  → 零依赖 SDK（clients/python、clients/node、clients/go）或 HTTP Registrar
   → POST /v1/client/instances/register
   → 按固定周期 POST /v1/client/instances/heartbeat
   → 优雅退出时 POST /v1/client/instances/unregister
+  → GET  /v1/client/instances?serviceName=...&group=...（支持 ETag / If-None-Match → 304）
   → NameserverClientApi
-  → RegistrationService
-  → InMemoryServiceRegistry
+  → RegistrationService / InMemoryServiceRegistry
 ```
 
-HTTP API 只覆盖服务提供方注册生命周期，不会把查询、订阅、本地缓存、负载均衡或 Gateway 路由包装成跨语言 SDK。
+除服务提供方注册生命周期外，Nameserver HTTP 客户端 API 已提供轻量服务发现端点 `GET /v1/client/instances`，支持 `ETag` / `If-None-Match` 条件查询（未变化返回 `304 Not Modified`）与空闲超时加固。零依赖 Python / Node.js / Go SDK 位于 [`clients/`](../clients/README.md)，极简可复制 Registrar 脚本保留在 [`examples/http-registration/`](../examples/http-registration/README.md)。
 
-短 HTTP 请求没有持久 Channel 身份，所以 HTTP 注册使用进程级 UUID `sessionId` 作为逻辑所有权围栏。
-注册表键仍是 `serviceName + instanceId`：
+短 HTTP 请求没有持久 Channel 身份，所以 HTTP 注册使用进程级 UUID `sessionId` 作为逻辑所有权围栏。注册表键仍是 `serviceName + instanceId`：
 
 - 同一 owner 使用相同公开字段重复注册时，只续约租约。
 - 新 owner 注册相同实例键时，按 **last-register-wins** 语义接管，并产生新的服务 revision。
 - 旧 owner 的心跳与注销会被拒绝并返回 `STALE_SESSION`。
 - 新 `sessionId` 无法判断两个并发进程在业务语义上谁更新，所以并发副本需要使用不同的 `instanceId`。
 
-默认参考生命周期有意保持可预测：启动后立即注册，暂态失败后固定等待 5 秒重试，每 5 秒心跳一次，
-单次请求超时 3 秒，不使用指数退避。HTTP 实例没有长连接断开事件，通常依赖优雅注销或租约过期完成摘除。
+默认参考生命周期有意保持可预测：启动后立即注册，暂态失败后固定等待 5 秒重试，每 5 秒心跳一次，单次请求超时 3 秒。HTTP 实例没有长连接断开事件，通常依赖优雅注销或租约过期完成摘除。
 
 实现与契约：
 
 - [`NameserverClientApi`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/clientapi/NameserverClientApi.java)
 - [OpenAPI v1 契约](../rover-nameserver-core/src/main/resources/openapi/rover-registration-v1.yaml)
-- [Registrar 参考实现](../examples/http-registration/README.md)
+- [零依赖多语言 SDK](../clients/README.md) · [Registrar 参考实现](../examples/http-registration/README.md)
 - [服务注册详细指南](./service-registration.zh-CN.md)
 
 ### 3.3 共享领域模型
@@ -217,12 +225,9 @@ flowchart TB
     style Core fill:#FFFFFF,stroke:#CBD5E1,stroke-width:1px;
 ```
 
-共享领域层统一负责注册、心跳、注销、owner 检查、revision 变化、指标与变更通知；注册表负责原子的比较与更新。
-只有消费方可见状态发生变化时才会推送，普通心跳不会产生新的 revision。
+共享领域层统一负责注册、心跳、注销、owner 检查、revision 变化、指标与变更通知；注册表负责原子的比较与更新。只有消费方可见状态发生变化时才会推送，普通心跳不会产生新的 revision。
 
-在同一个 Nameserver `epoch` 内，每个服务分别拥有单调递增的 `revision`。新增实例、注销、owner 接管、
-公开实例字段更新、过期或健康状态变化都会增加对应服务的 revision；同 owner 对已经健康且其他字段未变化的记录重试注册则不会。
-Nameserver 重启会产生新 epoch，revision 也会重新开始，所以消费方需要先比较 `epoch`，再比较 `revision`。
+在同一个 Nameserver `epoch` 内，每个服务分别拥有单调递增的 `revision`。新增实例、注销、owner 接管、公开实例字段更新、过期或健康状态变化都会增加对应服务的 revision；同 owner 对已经健康且其他字段未变化的记录重试注册则不会。Nameserver 重启会产生新 epoch，revision 也会重新开始，所以消费方需要先比较 `epoch`，再比较 `revision`。
 
 ---
 
@@ -230,27 +235,21 @@ Nameserver 重启会产生新 epoch，revision 也会重新开始，所以消费
 
 在线实例是**软状态**，不是需要持久化的业务数据：
 
-- 注册表只存在于进程内存中。
+- Nameserver 注册表只存在于进程内存中。
 - Nameserver 不会将实例快照持久化到数据库、WAL 或配置 overlay。
 - 每次 Nameserver 进程启动都会生成新的 `epoch` 和空的在线注册表。
 - 仍存活的客户端会在重连、收到 `INSTANCE_NOT_FOUND` 或下一次恢复周期重新注册。
 - 某个历史地址不会仅仅因为以前注册过就被恢复。
 
-这是安全取舍，不是尚未完成的持久化功能。过去的 Pod IP 或进程端口不能证明端点现在仍然存活。
-Nameserver 重启后的短暂空注册表窗口，比把流量发给尚未被任何活跃客户端重新确认的陈旧端点更安全。
+这是安全取舍，不是尚未完成的持久化功能。过去的 Pod IP 或进程端口不能证明端点现在仍然存活。Nameserver 重启后的短暂空注册表窗口，比把流量发给尚未被任何活跃客户端重新确认的陈旧端点更安全。
 
-[`HealthChecker`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/health/HealthChecker.java)
-只扫描内存中的 `lastHeartbeatMillis`，**不会**连接服务提供方端口，也不会调用其 `/health` 接口。
-默认情况下，HTTP 临时实例在 30 秒未成功续约后过期；加上默认 5 秒扫描周期，通常会在最后一次成功心跳后的约
-30～35 秒内被摘除。
-
-运行时配置 overlay 与日志可以独立写入磁盘，轻量指标则保存在内存中；这些数据都不会用于重建在线注册表。
+Nameserver 的 [`HealthChecker`](../rover-nameserver-core/src/main/java/com/rover/nameserver/core/health/HealthChecker.java) 只扫描内存中的 `lastHeartbeatMillis`（主动向业务端点发起 HTTP/HTTPS/TCP 探活由 Gateway 数据面的 [`ActiveHealthChecker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/ActiveHealthChecker.java) 负责）。默认情况下，HTTP 临时实例在 30 秒未成功续约后过期；加上默认 5 秒扫描周期，通常会在最后一次成功心跳后的约 30～35 秒内被摘除。
 
 ---
 
 ## 5. 发现面：推送加拉取对账
 
-Rover 既不是纯 pull 系统，也不是只依赖 push 的系统，而是使用混合发现链路：
+Rover 使用混合发现链路：
 
 ```text
 Gateway 启动
@@ -266,24 +265,18 @@ Gateway 启动
   → 按 Nameserver 当前状态对账服务实例
 ```
 
-以下三个方向不能混为一谈：
+四类交互语义彼此独立：
 
 | 方向 | 机制 | 语义 |
 | :--- | :--- | :--- |
 | 服务提供方 → Nameserver | TCP 心跳或 HTTP 周期续约 | 客户端主动周期上报 / 租约续约 |
 | Nameserver → Gateway | TCP 实例快照通知 | 服务端 push |
-| Gateway → Nameserver | 首次查询与周期对账 | 客户端 pull |
+| Gateway → Nameserver | 首次查询与周期对账 | 客户端 pull 修复 |
+| 非 Java 消费方 → Nameserver | `GET /v1/client/instances` + `If-None-Match`（`ETag`） | 轻量条件拉取（未变返回 `304`） |
 
-所以，HTTP Registration 并不是严格意义上的“拉模式”：服务提供方主动周期上报自身租约。
-真正的 pull 链路是 Gateway 查询与对账。Push 是低延迟通知路径；query 是修复路径，用于启动、重连、
-推送丢失或被拒绝，以及 `epoch` / `revision` 对账。
+最后一个实例注销或过期后，服务端推进 revision 并推送空名单；Gateway 接受更新的空快照后清空该组。只有不比本地新的空包才会被推空保护拒绝。丢失推送、连接中断或首次订阅失败时，由周期对账修复（默认 `reconcileIntervalMs=30000`）。
 
-这不是强实时一致性承诺。最后一个实例注销或过期后，服务端推进 revision 并推送空名单；Gateway 接受更新的空快照后清空该组。
-只有不比本地新的空包才会被推空保护拒绝。丢失推送、连接中断或首次订阅失败时，由周期对账修复，默认
-`reconcileIntervalMs=30000`；不要把旧测试中的约 17 秒延迟当作当前固定摘除时间。
-
-`group` 是查询、订阅和版本路由的过滤维度，不属于实例唯一键。推送与本地缓存按 service+group 分键，具体组没有实例时
-不会回落到其他组。它可用于版本或环境区分，但不提供租户鉴权，详见 [服务注册指南](./service-registration.zh-CN.md#23-当前分组边界)。
+`group` 是查询、订阅和版本路由的过滤维度，不属于实例唯一键。推送与本地缓存按 `service+group` 分键，具体组没有实例时不会回落到其他组。它可用于版本或环境区分，但不提供租户鉴权，详见 [服务注册指南](./service-registration.zh-CN.md#23-当前分组边界)。
 
 相关实现：
 
@@ -292,84 +285,92 @@ Gateway 启动
 - [`NameserverServiceDiscovery`](../rover-gateway-core/src/main/java/com/rover/gateway/core/discovery/NameserverServiceDiscovery.java)
 
 Nameserver 短暂不可用时，Gateway 会继续使用本地实例缓存提供请求服务；连接恢复后，周期 query/reconcile 会修复缓存。
-如果不可用发生在 Gateway 第一次订阅之前，恢复可能等到下一次对账。
 
 ---
 
 ## 6. 轻量化取舍
 
-HTTP 链路面向这样的场景优化：小团队需要支持多种服务提供方语言，但没有精力在每个语言生态中维护完整的发现 SDK。
+HTTP 注册与发现链路面向小团队多语言服务快速接入优化，保持零三方依赖：
 
 | 决策 | 收益 | 接受的代价 |
 | :--- | :--- | :--- |
-| 非 Java 服务提供方使用标准 HTTP+JSON | 普通工具即可检查；每种语言只需少量代码 | 相比紧凑二进制心跳，有更多 Header 与 JSON 解析开销 |
-| 使用可复制的小型 Registrar，而不是完整 SDK | 无需维护多语言包发布矩阵与多套发现缓存 | 非 Java 调用方只获得注册能力 |
-| 复用现有 Nameserver HTTP 监听器 | 无需 Sidecar、Agent、守护进程或额外部署构件 | Registration API 与管理 API 共用 `8889`；两套 token 域独立但默认均可留空 |
-| 默认全网卡监听、空 token | 本地或可信网络零配置启动 | 安全边界由部署方按需通过 bind、token、ACL、VPN/TLS 建立 |
-| 固定重试间隔 | 恢复行为可预测，状态机简单 | 超大规模实例同时恢复时可能产生尖峰；当前参考有意保持固定策略 |
-| HTTP 租约过期 | 无需主动探活配置，也没有服务端探测扇出 | HTTP 异常退出的摘除速度慢于确认 TCP 断连 |
-| 纯内存在线状态 | 不恢复陈旧端点，也不依赖存储组件 | Nameserver 重启后客户端需要重新注册 |
-
-这里的“轻量”指部署依赖、维护面、修改难度与整体复杂度，并不表示 HTTP 比长连接二进制协议传输字节更少或故障发现更快。
-如果经过实际测量后，规模或延迟要求足以覆盖持续的跨语言维护成本，未来仍可以增加 gRPC 或自定义流式传输适配层。
+| 非 Java 端使用标准 HTTP+JSON | `curl` 即可排障；Python/Node/Go SDK 零三方依赖 | 相比紧凑二进制协议，有少量 Header/JSON 解析开销 |
+| 条件 `ETag` / `304` HTTP 发现代替重型二进制推送 SDK | 实例未变时几乎零带宽，无需跨语言维护复杂连接状态机 | 非 Java 消费方感知变更的延迟受限于轮询周期 |
+| 复用现有 Nameserver HTTP 监听器（`8889`） | 无需 Sidecar、守护进程或额外部署构件 | 客户端 API 与管理 API 共用 `8889`，两套 token 域独立 |
+| 默认全网卡监听、空 token | 本地或可信网络零配置启动 | 跨信任边界时由部署方按需配置 bind、token、ACL、VPN/TLS |
+| 固定重试间隔 | 恢复行为可预测，状态机简单 | 超大规模实例同时恢复时可能产生尖峰 |
+| Nameserver 租约过期 + Gateway 主动探活 | Nameserver 无探活扇出压力，Gateway 可主动摘除异常上游 | 无 Gateway 主动探活时，HTTP 异常退出摘除约需 30～35 秒 |
+| 纯内存在线注册表 | 不恢复陈旧端点，Nameserver 无数据库依赖 | Nameserver 重启后客户端重新注册 |
 
 ---
 
-## 7. 明确非目标
+## 7. 明确非目标（Nameserver 核心）
 
-当前 Registration API 有意不提供：
+Nameserver 注册核心有意不提供：
 
-- Nameserver 主动向业务端点发起 TCP 或 HTTP 健康探测。
+- Nameserver 主动向业务端点发起 TCP 或 HTTP 健康探测（主动上游健康检查由 Gateway 数据面 `ActiveHealthChecker` 承担）。
 - 持久化或恢复历史在线实例。
-- Agent、Sidecar 或独立注册代理。
-- 面向非 Java 服务提供方的查询、订阅、推送缓存、负载均衡或路由 API。
-- 每种语言一套完整的 gRPC/Protobuf SDK。
-- 注册核心内置 TLS 终止或多租户治理平台。
-
-TCP 应放在可信网络/VPN/TLS 隧道中，HTTP 的 HTTPS 终止与边界访问控制由反向代理承担。
-如果以后非 Java 消费方确实需要完整发现，或者实测证明
-HTTP 心跳成本与过期延迟成为瓶颈，可以增加新的传输适配层，而无需替换 `RegistrationService` 或注册表语义。
+- 独立 Sidecar、服务网格 Agent 或额外注册代理。
+- 每种语言一套重型 gRPC/Protobuf 二进制推送 SDK。
+- 注册核心内置 TLS 终止或多租户治理平台（Nameserver `8888` TCP 与 `8889` HTTP 跨信任边界时应置于内网/VPN 或外层 TLS/ACL 之后）。
 
 ---
 
-## 8. Gateway 请求链路
+## 8. Gateway 四段式数据面架构
 
-```text
-HTTP 请求
-  → Netty Server
-  → FilterChain
-  → 路由匹配
-  → 从静态配置或发现缓存选择上游
-  → LoadBalancer
-  → 反向代理
-  → 业务服务
+Rover-Gateway 是面向低延迟、热路径无锁化的纯 Netty 异步反向代理：
+
+```mermaid
+flowchart LR
+    In["GatewayHttpServer\nTLS/SNI + ALPN h2/h1\nHttp2CleartextDetector\n/healthz & /readyz"] --> F1["第 1 段\nRouteMatchFilter\nRadixRouteTree O(L)"]
+    F1 --> F2["第 2 段\nRoutePluginFilter（12 编译态）\n+ ext-plugin-pre-req\n+ RateLimitFilter"]
+    F2 --> F3["第 3 段\nUpstreamSelectFilter\n灰度 · 隔离 · 主动健康检查\n熔断 · LB"]
+    F3 --> F4["第 4 段\nProxyForwardFilter\nW3C traceparent + OTLP\nEventLoopChannelPool / H2 / WS"]
+    F4 --> Up["上游服务\nhttp/https · h2/h2c\ngrpc/grpcs · ws/wss"]
+
+    classDef ingress fill:#F8FAFC,stroke:#64748B,color:#0F172A,stroke-width:1.5px;
+    classDef stage fill:#EAF4FF,stroke:#2563EB,color:#172554,stroke-width:1.5px;
+    classDef up fill:#ECFDF5,stroke:#10B981,color:#064E3B,stroke-width:1.5px;
+    class In ingress;
+    class F1,F2,F3,F4 stage;
+    class Up up;
 ```
 
-服务发现不在请求热路径上：请求路由读取 Gateway 本地缓存，不会为每个请求同步查询 Nameserver。
+### 8.1 接入层与协议协商（`GatewayHttpServer`）
 
-当前默认路径：入站头到了就开始转发，请求体走管道；上游响应按块回写（默认 Netty 出站）。空 GET 仍以一帧完整
-请求发往上游。JDK 出站路径会先收齐请求体再转发。默认请求体上限为 1 MiB，普通响应体硬上限为 16 MiB。SSE
-按 `text/event-stream` 识别，逐块 flush，不受普通响应体上限和整个响应总时长限制；无数据超过
-`proxy.streamIdleTimeoutSeconds` 后关闭。WebSocket 在同一监听端口完成 HTTP Upgrade，握手后使用专属非池化连接双向转发，
-默认每 Gateway 活跃会话上限为 `max(64, CPU×8)`；目前上游仅支持 `ws://`，客户端 HTTPS/WSS 需由外部 TLS 入口终止。
+- **I/O 与线程模型：** 入站 EventLoop 与出站 Channel 共用同一套 Netty I/O（`rover.gateway.server.ioTransport: auto` → Linux 选 **Epoll**，macOS 选 **KQueue**，缺失原生库时退 **NIO**）。`rover.gateway.server.workerThreads` 默认 `0`，自动收敛至 `[2, 16]`，兼顾容器核数密度与低尾延迟。
+- **原生 TLS/SNI 与 ALPN：** 开启 `rover.gateway.tls.enabled=true` 后，[`SniCertRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/tls/SniCertRegistry.java) 负责多域名 SNI 匹配与零停机热换证（`reloadTls`），[`GatewayAlpnHandler`](../rover-gateway-core/src/main/java/com/rover/gateway/core/tls/GatewayAlpnHandler.java) 自动协商 `h2` 或 `http/1.1`。
+- **明文 HTTP/2（`h2c`）自动识别：** 明文端口挂载 [`Http2CleartextDetector`](../rover-gateway-core/src/main/java/com/rover/gateway/core/server/Http2CleartextDetector.java)，在同一端口自动识别 HTTP/1.1 与 `h2c` prior-knowledge（含明文 gRPC），HTTP/1.1 路径零额外开销。
+- **免鉴权 K8s 探针与零每请求定时任务：** `GatewayHttpServerHandler` 在鉴权与过滤器链之前优先响应 `GET /healthz` 与 `GET /readyz`（优雅停机排空期间自动返回 `503 DRAINING`）；[`InboundRequestStall`](../rover-gateway-core/src/main/java/com/rover/gateway/core/server/InboundRequestStall.java) 采用每连接复用 `Watch` 槽位 + 低频后台 Sweeper，热路径零 `ScheduledFuture` 分配。
 
-入站 EventLoop 与出站 Channel 使用同一套 I/O：`server.ioTransport` 默认 `auto`。Linux 选 Epoll，macOS 上直接
-运行进程选 KQueue，原生库不可用时退 NIO。官方参考压测在 Docker Desktop 的 Linux 容器里跑，因此 `auto` 记为
-epoll，不是宿主机的 kqueue。同场对照里 Epoll 相对 NIO 大约高 3.5%，参考容量仍以 Netty 出站那一轮为准。
+### 8.2 四段式过滤器流水线
 
-Gateway 进程不终止客户端 HTTPS，默认出站也不对上游做 TLS。调用方 HTTPS 放在反向代理上终止；Gateway 到业务
-服务走内网 HTTP。上游地址必须是 `https://` 时，把 `proxy.outbound` 设为 `jdk`（第一版 JDK 客户端，用于回滚和
-对照；吞吐会回到那一档）。
+1. **第 1 段 — `RouteMatchFilter`（`MIN+250`）：** 通过压缩前缀树 [`RadixRouteTree`](../rover-gateway-core/src/main/java/com/rover/gateway/core/route/RadixRouteTree.java) 以 $O(L)$ 复杂度完成多维匹配（`hosts`、`methods`、`priority`、`conditions`、精确路径、`:param` 路径参数、`*wildcard` 与前缀），未命中直接返回 `404`。
+2. **第 2 段 — `RoutePluginFilter`（`MIN+275`）与 `RateLimitFilter`（`MIN+300`）：**
+   - 执行路由热更新时预编译好的不可变 `CompiledPlugin[]` 数组（热路径零 JSON 解析；无插件路由零分配直通）。
+   - 内置 12 大插件：`mock-response`、`ip-restriction`、线性时间 Aho-Corasick 抗 ReDoS `waf`、`cors`、`fault-injection`、`key-auth`、`jwt-auth`、`ext-plugin-pre-req`（二进制 RPC 对接 Rust/Python 外部 Runner）、`rate-limit`（挂载路由时跳过全局限流）、`header-rewrite`、`response-rewrite` 与 `traffic-mirror`，并支持 `pluginConfigs` 模板跨路由复用。
+   - 用户自定义全局 SPI `Filter` 在 `RateLimitFilter` 之后执行，此时可从按需懒分配的 `GatewayRequestContext` 直接读取命中路由与路径参数。
+3. **第 3 段 — `UpstreamSelectFilter`（`MAX-100`）：**
+   - 直接读取本地发现缓存（不在热路径同步请求 Nameserver），按 `WeightedTargetRouter` 选择灰度版本，过滤路由代次级隔离实例、结合主动健康检查（[`ActiveHealthChecker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/ActiveHealthChecker.java) + [`InstanceHealthTracker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/InstanceHealthTracker.java)）与进程内熔断器，最后由 `LoadBalancer` 选点。
+   - 若动态发现中的持久实例全部不健康，回退到全量缓存实例继续尝试（可用性优先 fail-open）。
+4. **第 4 段 — `ProxyForwardFilter`（`MAX`）与 `HttpProxyClient`：**
+   - 传播 W3C `traceparent` / `tracestate`（[`W3cTraceContext`](../rover-gateway-core/src/main/java/com/rover/gateway/core/trace/W3cTraceContext.java) + [`ProxyHeaderSupport`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/ProxyHeaderSupport.java)），采样链路异步投递 [`OtlpTraceExporter`](../rover-gateway-core/src/main/java/com/rover/gateway/core/trace/OtlpTraceExporter.java)，在连接失败且未发包时执行同版本换台重试，并按协议分派：
+   - **HTTP/1.1、HTTPS 与 SSE → [`NettyUpstreamClient`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/NettyUpstreamClient.java)：** 与入站共享同一 EventLoop，采用无锁单线程 [`EventLoopChannelPool`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/EventLoopChannelPool.java)、$O(1)$ 时间轮 [`UpstreamTimeoutWheel`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/UpstreamTimeoutWheel.java)、零正则 [`ParsedTarget`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/ParsedTarget.java)、原生出站 TLS/SNI（`OutboundTlsSupport`）、空 Body 一次构造零拷贝快路径与带背压的分块流式转发。SSE（`text/event-stream`）逐块 flush 并受 `proxy.streamIdleTimeoutSeconds` 保护。
+   - **HTTP/2（`h2://`、`h2c://`）与 gRPC（`grpc://`、`grpcs://`）→ [`NettyHttp2UpstreamClient`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/NettyHttp2UpstreamClient.java) 与 [`NettyHttp2StreamHandler`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/NettyHttp2StreamHandler.java)：** 按 `(EventLoop, host, port, tls)` 维护单连接多路复用 HTTP/2 通道（支持 ALPN `h2` 与明文 prior-knowledge），完整透传双向流、gRPC 5 字节帧与尾部 `HEADERS`（`grpc-status` / `grpc-message` 与 Trailers-Only 响应）。
+   - **WebSocket（`ws://`、`wss://`）→ [`WebSocketProxyClient`](../rover-gateway-core/src/main/java/com/rover/gateway/core/proxy/WebSocketProxyClient.java)：** 在同一端口完成 Upgrade 后使用专属非池化连接双向中继（受单机并发上限控制，原生支持 `wss://` 出站）。
+   - **回退路径（`proxy.outbound=jdk`）：** 保留第一代 JDK `HttpClient` 用于回滚对照。
 
-动态发现中，如果持久实例全部被标记为不健康，Gateway 会回退到缓存中的全部实例继续尝试，属于可用性优先的
-fail-open 策略。静态上游 URL 只使用 scheme、host 与 port，路径改写应通过路由的 `stripPrefix` 等配置完成，
-而不是依赖上游 URL 的基路径。
+### 8.3 无锁指标体系与热路径工程优化
+
+- [`FinalResponseWindow`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/FinalResponseWindow.java) 用秒级不可变 `SecondBucket` 切换 + 分片 `LongAdder` + $O(1)$ 位运算分桶取代了原先每请求 `synchronized (slot)` 锁。
+- [`MetricsRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/MetricsRegistry.java) 的在途计数由 `AtomicInteger` 升级为 `LongAdder`，消除多核高并发下的 cache-line 乒乓。
+- 可执行 fat jar 内置默认 `INFO` 级别 `logback.xml`（`io.netty` 与 `com.zaxxer.hikari` 设为 `WARN`）。完整 Docker 4C/4G Linux Epoll 实测数据（0 插件 55.8k QPS / 5 插件 56.7k / 7 插件 WAF+JWT+W3C 50.4k / 1,000 路由 53.9k / TLS 38.3k / h2c 37.4k / gRPC 33.9k / 1 MiB 流式 GET 6.87 GB/s）见 [`PERFORMANCE_BENCHMARK.zh-CN.md`](./PERFORMANCE_BENCHMARK.zh-CN.md)。
 
 ---
 
 ## 9. 模块依赖
 
-`A → B` 表示 **B 依赖 A**。
+仓库包含 **12 个 Maven 子模块**（连同根父 POM 共 13 个 `pom.xml`）及独立的多语言工具链目录（`roverctl/`、`ext-runners/`、`clients/`）。`A → B` 表示 **B 依赖 A**。
 
 ```mermaid
 flowchart TB
@@ -384,7 +385,7 @@ flowchart TB
     NK --> NS["rover-nameserver-bootstrap"]
     GC --> GB["rover-gateway-bootstrap"]
     GC --> NA["rover-gateway-adapter-nacos"]
-    ST --> DM["rover-demo"]
+    ST --> DM["rover-gateway-test/backend"]
     CM --> AD["rover-admin"]
 
     AC["rover-agent-core"]
@@ -394,9 +395,9 @@ flowchart TB
     AR --> AD
 
     classDef shared fill:#F8FAFC,stroke:#64748B,color:#0F172A,stroke-width:2px;
-    classDef core fill:#EAF4FF,stroke:#2563EB,color:#172554,stroke-width:1.5px;
-    classDef app fill:#ECFDF5,stroke:#10B981,color:#064E3B,stroke-width:1.5px;
-    classDef experimental fill:#FFF7ED,stroke:#F97316,color:#7C2D12,stroke-width:1.5px;
+    classDef core fill:#EAF4FF,stroke:#2563EB,color:#172554;stroke-width:1.5px;
+    classDef app fill:#ECFDF5,stroke:#10B981,color:#064E3B;stroke-width:1.5px;
+    classDef experimental fill:#FFF7ED,stroke:#F97316,color:#7C2D12;stroke-width:1.5px;
     class CM shared;
     class NC,NK,GC,AC core;
     class ST,NS,GB,DM,AD,AR app;
@@ -405,33 +406,28 @@ flowchart TB
 
 约定：
 
-- `rover-common` 保存共享契约与协议原语。
-- `*-core` 模块保存业务逻辑。
-- `*-bootstrap` 模块是进程入口。
-- `rover-admin` 是通过 HTTP 调用管理 API 的可选控制台，编译时不依赖 Nameserver 或 Gateway core 模块。
-- `rover-agent-core` 是 Ops Agent 的领域与规则层（领域对象、只读快照与受控变更端口），不依赖 Spring / Jackson / Spring AI。
-- `rover-agent-runtime` 承载 Spring AI 与 Spring AI Alibaba Graph 编排；只被 `rover-admin` 依赖，当前与 Admin 同一 JVM 运行。
-  详见 [Rover Ops Agent](ops-agent.zh-CN.md#61-代码布局与模块边界)。
-- `rover-agent-runtime` 的运行层只依赖端口 `ChatModelGateway`（`com.rover.agent.runtime.llm.ChatModelGateway`，默认实现 `NoopChatModelGateway`）；
-  Admin 侧提供 OpenAI 兼容适配器 `AdminChatModelGateway`（热切换、三态），以及 `ModelConfigStore`、`SecretCipher`、`ModelVendor` 和 `ModelPresets`。
-  Spring AI 依赖只出现在 `rover-agent-runtime` 与 `rover-admin` 两个模块。
-- Admin 控制台鉴权：`AdminSecurityConfiguration` 提供 `SecurityFilterChain`；登录限流过滤器（由 `LoginRateLimiter` 支撑）
-  插在 `UsernamePasswordAuthenticationFilter` 之前；登录态查询在 `AdminAuthController`；登出由 Spring Security 的 `LogoutFilter` 处理。
-- 依赖方向保持单向：`rover-admin` → `rover-agent-runtime` → `rover-agent-core`（core 是纯 Java，无 Spring、无 Jackson）。
-- `rover-gateway-adapter-nacos` 当前是可选的 Nacos 服务发现适配器，可通过 Maven `nacos` profile 打包。
-- 跨语言 Registrar 示例位于 [`examples/http-registration/`](../examples/http-registration/README.md)。
+- `rover-common` 保存共享契约、SPI 接口（`RoutePluginFactory`、`Filter`、`LoadBalancer`）、协议原语、统一多库层（`com.rover.common.db`）、落盘记录库与 `Checks`。
+- `*-core` 模块保存核心业务逻辑；`*-bootstrap` 模块与 `rover-admin` 均产出可执行 `target/app.jar`。
+- `rover-admin` 通过 HTTP 调用管理 API，编译时不依赖 Nameserver 或 Gateway core 模块。
+- `rover-agent-core` 是纯 Java 领域与端口层（不依赖 Spring / Jackson / Spring AI）；`rover-agent-runtime` 承载 Spring AI 编排与多库仓储（单向依赖 `rover-admin` → `rover-agent-runtime` → `rover-agent-core`）。详见 [Rover Ops Agent](./ops-agent.zh-CN.md#61-代码布局与模块边界)。
+- `rover-agent-runtime` 只依赖 `ChatModelGateway` 端口；`rover-admin` 提供可热切换的 OpenAI 兼容适配器 `AdminChatModelGateway` 及 `ModelConfigStore`、`SecretCipher`、`ModelVendor`、`ModelPresets`。
+- Admin 安全链：`AdminSecurityConfiguration` 配置安全响应头与 `SecurityFilterChain`，`LoginRateLimiter` 在 `UsernamePasswordAuthenticationFilter` 之前拦截暴力登录，`AdminAuthController` 提供登录态查询与自助改密（含 Session ID 轮换），`AgentSecurityFilters` 负责 RBAC、机器令牌与全局写停门禁。
+- `rover-gateway-adapter-nacos` 为可选 Nacos 服务发现适配器，通过 Maven `nacos` profile 启用。
+- 非 Maven 配套工具链：[`roverctl/`](./ROVERCTL.zh-CN.md)（Rust CLI）、[`ext-runners/`](../ext-runners/README.md)（Rust & Python 外部路由插件 Runner）、[`clients/`](../clients/README.md)（Python / Node.js / Go 零依赖 SDK）与 [`examples/http-registration/`](../examples/http-registration/README.md)。
 
 ---
 
 ## 10. 扩展点
 
-| 扩展 | 用途 |
+| 扩展 | 作用域与机制 |
 | :--- | :--- |
-| Filter 插件 JAR | 自定义请求流水线；组装 FilterChain 时加载 |
-| LoadBalancer 插件 JAR | 自定义上游选择策略；创建或切换策略时加载 |
-| ServiceDiscovery 源码适配层 | 接入外部发现源；当前不是即插即用插件 |
-| Registration 传输源码适配层 | 增加新的线协议，同时保留 `RegistrationService` 语义 |
+| **`RoutePluginFactory` SPI（推荐）** | 路由级插件 JAR（热更新时预编译为不可变 `CompiledPlugin[]`；支持 `pluginConfigs` 模板与 Admin 可视化编排），见 [`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
+| **外部插件 Runner（`ext-plugin-pre-req`）** | 进程外 Rust / Python 路由插件，通过二进制 RPC 交互（[`ext-runners/`](../ext-runners/README.md)） |
+| **全局 `Filter` 插件 JAR** | 自定义全局请求流水线，组装 `FilterChain` 时加载 |
+| **`LoadBalancer` 插件 JAR** | 自定义上游选择策略，在 `UpstreamSelectFilter` 阶段调用 |
+| **`ServiceDiscovery` 源码适配层** | 接入外部发现源（如 `rover-gateway-adapter-nacos`） |
+| **Registration 传输源码适配层** | 在 Nameserver 侧扩展新线协议，同时保留 `RegistrationService` 语义 |
 
-当前没有持续监听插件目录的 watcher。要让替换后的 JAR 可预测地生效，需要重建相关运行时对象或重启 Gateway。
+Java 插件 JAR 当前不提供持续监听目录的热加载 watcher，替换 JAR 后需重建对应运行时对象或重启 Gateway 使其可预测地生效。
 
-二开边界与验证命令见[二次开发指南](./development-guide.zh-CN.md)。
+二开边界与验证命令见[插件开发与接入](./plugin-development.zh-CN.md)与[二次开发指南](./development-guide.zh-CN.md)。
