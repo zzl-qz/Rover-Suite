@@ -2,6 +2,7 @@ package com.rover.gateway.core.proxy;
 
 import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.server.IoTransport;
+import com.rover.gateway.core.tls.GatewayAlpnHandler;
 import com.rover.gateway.core.tls.OutboundTlsSupport;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.AdaptiveRecvByteBufAllocator;
@@ -17,22 +18,20 @@ import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.SocketChannel;
-import io.netty.handler.codec.http.DefaultFullHttpRequest;
-import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
-import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
 import io.netty.handler.codec.http2.DefaultHttp2WindowUpdateFrame;
 import io.netty.handler.codec.http2.Http2FrameCodec;
 import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
 import io.netty.handler.codec.http2.Http2GoAwayFrame;
+import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.handler.codec.http2.Http2MultiplexHandler;
 import io.netty.handler.codec.http2.Http2Settings;
 import io.netty.handler.codec.http2.Http2Stream;
 import io.netty.handler.codec.http2.Http2StreamChannel;
 import io.netty.handler.codec.http2.Http2StreamChannelBootstrap;
-import io.netty.handler.codec.http2.Http2StreamFrameToHttpObjectCodec;
 import io.netty.handler.ssl.ApplicationProtocolNames;
 import io.netty.handler.ssl.ApplicationProtocolNegotiationHandler;
 import io.netty.handler.timeout.IdleStateEvent;
@@ -55,10 +54,10 @@ import lombok.extern.slf4j.Slf4j;
  * Netty HTTP/2 与 gRPC 出站多路复用客户端：
  * <ul>
  *   <li>支持明文 Prior Knowledge（{@code h2c://} / {@code grpc://}）与 TLS ALPN {@code h2}（{@code h2://} / {@code grpcs://}）；</li>
- *   <li>按 {@code (EventLoop, host, port, tls)} 复用单条父连接与缓存的 {@link Http2StreamChannelBootstrap}，
- *       活跃父连接命中时走同步直连快路径并响应 {@code GOAWAY} 平滑重连；</li>
- *   <li>与入站共用 EventLoop，复用全局 {@code @Sharable} 编解码器与共享时间轮，支持单帧空体请求、
- *       gRPC 全模式流式透传及 Trailing Headers 完整保真。</li>
+ *   <li>按 {@code (EventLoop, host, port, tls)} 复用单条父连接与缓存的 {@link Http2StreamChannelBootstrap}
+ *       （配置零分配子流 {@code RecvByteBufAllocator}），活跃父连接命中时走同步直连快路径并响应 {@code GOAWAY} 平滑重连；</li>
+ *   <li>与入站共用 EventLoop，彻底绕过出站 HTTP/1.1 编解码器，直接收发原生 {@code Http2HeadersFrame}/
+ *       {@code Http2DataFrame} 并复用 {@code voidPromise()} 与批量 {@code flush()} 合并。</li>
  * </ul>
  */
 @Slf4j
@@ -72,9 +71,8 @@ final class NettyHttp2UpstreamClient {
     static final int MAX_FRAME_SIZE_BYTES = 65_536;
     /** 单父连接最大并发流数。 */
     static final long MAX_CONCURRENT_STREAMS = 1024L;
-    /** 全局复用 @Sharable 出站 HTTP/2 <-> HTTP/1.1 帧转换编解码器。 */
-    static final Http2StreamFrameToHttpObjectCodec SHARED_CLIENT_CODEC =
-            new Http2StreamFrameToHttpObjectCodec(false);
+    /** 出站请求体单流每累计 64 KiB 主动 flush 一次，兼顾大包合并与流控及时推进。 */
+    static final int OUTBOUND_FLUSH_BYTES = 64 * 1024;
 
     private static final int RCVBUF_MIN_BYTES = 2048;
     private static final int RCVBUF_INITIAL_BYTES = 16 * 1024;
@@ -304,29 +302,32 @@ final class NettyHttp2UpstreamClient {
             }
         }
 
+        Http2Headers outboundHeaders = NettyHttp2StreamHandler.buildHttp2OutboundHeaders(
+                exchange.clientCtx, exchange.inbound, exchange.target,
+                exchange.options.requestContext(), exchange.grpc);
         if (NettyHttp2StreamHandler.isEmptyHttp2Request(exchange.inbound, exchange.grpc)) {
-            DefaultFullHttpRequest outbound = NettyHttp2StreamHandler.buildHttp2EmptyOutboundRequest(
-                    exchange.clientCtx, exchange.inbound, exchange.target, exchange.options.requestContext());
             exchange.outboundFlushed = true;
-            stream.writeAndFlush(outbound).addListener((ChannelFutureListener) wf -> {
-                if (!wf.isSuccess()) {
-                    fail(exchange, wf.cause());
-                }
-            });
+            stream.writeAndFlush(new DefaultHttp2HeadersFrame(outboundHeaders, true), stream.voidPromise());
             exchange.body.attachDiscard();
             return;
         }
 
-        DefaultHttpRequest outbound = NettyHttp2StreamHandler.buildHttp2OutboundRequest(
-                exchange.clientCtx, exchange.inbound, exchange.target, exchange.options.requestContext(), exchange.grpc);
-        stream.write(outbound).addListener((ChannelFutureListener) wf -> {
-            if (!wf.isSuccess()) {
-                fail(exchange, wf.cause());
+        stream.write(new DefaultHttp2HeadersFrame(outboundHeaders, false), stream.voidPromise());
+        exchange.body.attach(new InboundBodyPipe.Sink() {
+            @Override
+            public void accept(HttpContent chunk) {
+                writeChunkToStream(exchange, stream, chunk);
+            }
+
+            @Override
+            public void flush() {
+                flushStreamOutbound(exchange, stream);
             }
         });
-        exchange.body.attach(chunk -> writeChunkToStream(exchange, stream, chunk));
-        // 若 body 尚未有可排空分片（如双向流 gRPC 或慢客户端），立刻刷出 HEADERS 避免死锁
-        if (!exchange.outboundFlushed && !exchange.done.get() && stream.isActive()) {
+        // 若 body 尚未有可排空分片（如双向流 gRPC 或慢客户端），或已写入非末块但未 flush，立刻刷出避免死锁
+        if (!exchange.done.get() && stream.isActive()
+                && (!exchange.outboundFlushed || exchange.pendingOutboundBytes > 0)) {
+            exchange.pendingOutboundBytes = 0;
             exchange.outboundFlushed = true;
             stream.flush();
         }
@@ -338,32 +339,23 @@ final class NettyHttp2UpstreamClient {
             chunk.release();
             return;
         }
-        boolean flushNow = chunk instanceof LastHttpContent || exchange.grpc || chunk.content().readableBytes() > 0;
         if (stream.eventLoop().inEventLoop()) {
-            writeChunkOnEventLoop(exchange, stream, chunk, flushNow);
+            NettyHttp2StreamHandler.writeOutboundChunkOnEventLoop(exchange, stream, chunk, OUTBOUND_FLUSH_BYTES);
         } else {
-            stream.eventLoop().execute(() -> writeChunkOnEventLoop(exchange, stream, chunk, flushNow));
+            stream.eventLoop().execute(() ->
+                    NettyHttp2StreamHandler.writeOutboundChunkOnEventLoop(exchange, stream, chunk, OUTBOUND_FLUSH_BYTES));
         }
     }
 
-    private void writeChunkOnEventLoop(
-            NettyHttp2StreamHandler.StreamExchange exchange,
-            Http2StreamChannel stream,
-            HttpContent chunk,
-            boolean flushNow) {
+    private void flushStreamOutbound(
+            NettyHttp2StreamHandler.StreamExchange exchange, Http2StreamChannel stream) {
         if (exchange.done.get() || !stream.isActive()) {
-            chunk.release();
             return;
         }
-        if (flushNow) {
-            exchange.outboundFlushed = true;
-            stream.writeAndFlush(chunk).addListener((ChannelFutureListener) f -> {
-                if (!f.isSuccess()) {
-                    fail(exchange, f.cause());
-                }
-            });
+        if (stream.eventLoop().inEventLoop()) {
+            NettyHttp2StreamHandler.flushOutboundIfPending(exchange, stream);
         } else {
-            stream.write(chunk);
+            stream.eventLoop().execute(() -> NettyHttp2StreamHandler.flushOutboundIfPending(exchange, stream));
         }
     }
 
@@ -453,7 +445,7 @@ final class NettyHttp2UpstreamClient {
         int currentWindow = frameCodec.connection().local().flowController().initialWindowSize(connectionStream);
         int delta = CONNECTION_WINDOW_BYTES - currentWindow;
         if (delta > 0) {
-            ch.writeAndFlush(new DefaultHttp2WindowUpdateFrame(delta));
+            ch.writeAndFlush(new DefaultHttp2WindowUpdateFrame(delta), ch.voidPromise());
         }
     }
 
@@ -600,7 +592,8 @@ final class NettyHttp2UpstreamClient {
         }
 
         void markReady(Channel ch) {
-            this.streamBootstrap = new Http2StreamChannelBootstrap(ch).handler(SHARED_CLIENT_CODEC);
+            this.streamBootstrap = new Http2StreamChannelBootstrap(ch)
+                    .option(ChannelOption.RCVBUF_ALLOCATOR, GatewayAlpnHandler.STREAM_RECV_ALLOCATOR);
             this.channel = ch;
             this.readyFuture.complete(ch);
         }

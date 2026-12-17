@@ -34,6 +34,7 @@ import io.netty.handler.codec.http2.DefaultHttp2DataFrame;
 import io.netty.handler.codec.http2.DefaultHttp2GoAwayFrame;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
+import io.netty.handler.codec.http2.DefaultHttp2ResetFrame;
 import io.netty.handler.codec.http2.Http2DataFrame;
 import io.netty.handler.codec.http2.Http2Error;
 import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
@@ -569,6 +570,65 @@ class Http2AndGrpcProxyIntegrationTest {
             }
             gateway.shutdown();
             hangingUpstream.close();
+        }
+    }
+
+    @Test
+    void upstreamRstStreamCleanlyFailsHttp2AndGrpcWithoutPoisoningParentConnection() throws Exception {
+        AtomicInteger callCount = new AtomicInteger();
+        H2TestServer upstream = startH2Server(null, new AtomicInteger(), (ctx, headers, body) -> {
+            if (headers.path().toString().contains("/reset")) {
+                ctx.writeAndFlush(new DefaultHttp2ResetFrame(Http2Error.INTERNAL_ERROR));
+                return;
+            }
+            int seq = callCount.incrementAndGet();
+            Http2Headers resp = new DefaultHttp2Headers().status("200").set("content-type", "text/plain");
+            ctx.write(new DefaultHttp2HeadersFrame(resp, false));
+            ctx.writeAndFlush(new DefaultHttp2DataFrame(
+                    Unpooled.wrappedBuffer(("ok-" + seq).getBytes(StandardCharsets.UTF_8)), true));
+        });
+
+        int gwPort = freePort();
+        RouteConfig h2Route = route("h2-rst", "/rst-h2", "h2c://127.0.0.1:" + upstream.port());
+        RouteConfig grpcRoute = route("grpc-rst", "/demo.Rst", "grpc://127.0.0.1:" + upstream.port());
+        GatewayHttpServer gateway = buildGateway(gwPort, List.of(h2Route, grpcRoute), TlsSettings.disabled());
+        H2TestClient client = null;
+        try {
+            gateway.start();
+            client = connectH2Client("127.0.0.1", gwPort, null);
+
+            H2Reply h2Reset = client.sendEmpty(new DefaultHttp2Headers()
+                    .method("GET")
+                    .scheme("http")
+                    .authority("127.0.0.1:" + gwPort)
+                    .path("/rst-h2/reset")).get(5, TimeUnit.SECONDS);
+            assertEquals("502", h2Reset.status());
+
+            H2Reply grpcReset = client.sendUnary(new DefaultHttp2Headers()
+                            .method("POST")
+                            .scheme("http")
+                            .authority("127.0.0.1:" + gwPort)
+                            .path("/demo.Rst/reset")
+                            .set("content-type", HttpConstants.MEDIA_TYPE_GRPC)
+                            .set("te", "trailers"),
+                    wrapGrpcFrame("boom".getBytes(StandardCharsets.UTF_8))).get(5, TimeUnit.SECONDS);
+            assertEquals("200", grpcReset.status());
+            assertEquals("14", grpcReset.effectiveGrpcStatus(), "上游 RST_STREAM 时 gRPC 应返回 UNAVAILABLE(14)");
+
+            // 父连接在单流 RST_STREAM 后仍保持健康可复用
+            H2Reply okReply = client.sendEmpty(new DefaultHttp2Headers()
+                    .method("GET")
+                    .scheme("http")
+                    .authority("127.0.0.1:" + gwPort)
+                    .path("/rst-h2/healthy")).get(5, TimeUnit.SECONDS);
+            assertEquals("200", okReply.status());
+            assertEquals("ok-1", new String(okReply.body(), StandardCharsets.UTF_8));
+        } finally {
+            if (client != null) {
+                client.close();
+            }
+            gateway.shutdown();
+            upstream.close();
         }
     }
 

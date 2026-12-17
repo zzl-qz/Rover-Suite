@@ -1,6 +1,7 @@
 package com.rover.gateway.core.server;
 
 import com.rover.common.util.Checks;
+import com.rover.gateway.core.tls.GatewayAlpnHandler;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -39,9 +40,9 @@ final class Http2CleartextDetector extends ByteToMessageDecoder {
     static final int MAX_FRAME_SIZE_BYTES = 65_536;
     /** 单连接最大并发流数。 */
     static final long MAX_CONCURRENT_STREAMS = 1024L;
-    /** 全局复用 @Sharable 入站 HTTP/2 <-> HTTP/1.1 帧转换编解码器，消除每条流重复分配。 */
+    /** 全局复用 @Sharable 入站 HTTP/2 <-> HTTP/1.1 零 toLowercaseMap 编解码器，消除每条流重复分配。 */
     static final Http2StreamFrameToHttpObjectCodec SHARED_SERVER_CODEC =
-            new Http2StreamFrameToHttpObjectCodec(true);
+            GatewayAlpnHandler.SHARED_SERVER_CODEC;
 
     private static final byte[] HTTP2_PREFACE =
             "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
@@ -93,6 +94,7 @@ final class Http2CleartextDetector extends ByteToMessageDecoder {
         pipeline.addLast("h2Multiplex", new Http2MultiplexHandler(new ChannelInitializer<Channel>() {
             @Override
             protected void initChannel(Channel streamChannel) {
+                streamChannel.config().setRecvByteBufAllocator(GatewayAlpnHandler.STREAM_RECV_ALLOCATOR);
                 streamChannel.pipeline().addLast("h2ToHttp", SHARED_SERVER_CODEC);
                 http2StreamConfigurer.accept(streamChannel);
             }
@@ -116,7 +118,7 @@ final class Http2CleartextDetector extends ByteToMessageDecoder {
         int currentWindow = frameCodec.connection().local().flowController().initialWindowSize(connectionStream);
         int delta = CONNECTION_WINDOW_BYTES - currentWindow;
         if (delta > 0) {
-            pipeline.writeAndFlush(new DefaultHttp2WindowUpdateFrame(delta));
+            pipeline.writeAndFlush(new DefaultHttp2WindowUpdateFrame(delta), pipeline.voidPromise());
         }
     }
 }
