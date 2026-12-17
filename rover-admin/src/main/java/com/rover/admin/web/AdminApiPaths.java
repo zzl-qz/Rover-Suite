@@ -21,7 +21,6 @@ public final class AdminApiPaths {
     /** 路由写操作记录查询：请求超时后用同一个 operationId 确认是否已执行。 */
     public static final String ROUTE_OPERATION = "/routes/operations/{operationId}";
     public static final String ROUTE_INSTANCE_ISOLATIONS = "/routes/instances/isolations";
-    public static final String AGENT_ROUTE_INSTANCE_ISOLATIONS = "/agent/routes/instances/isolations";
     /** 已注册路由插件目录与挂载摘要。 */
     public static final String PLUGINS = "/plugins";
     /** 单条路由插件编排热更新入口。 */
@@ -42,11 +41,4 @@ public final class AdminApiPaths {
     public static final String AUTH_PASSWORD = "/auth/password";
     /** 登出。 */
     public static final String LOGOUT = "/logout";
-
-    /** 模型配置读写。 */
-    public static final String MODEL_CONFIG = "/model/config";
-    /** 用提交的候选值做连接测试，不落盘。 */
-    public static final String MODEL_TEST = "/model/test";
-    /** 对当前已生效的配置做效果验证。 */
-    public static final String MODEL_VERIFY = "/model/verify";
 }

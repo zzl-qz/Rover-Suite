@@ -35,7 +35,7 @@ class AdminConfigControllerWebTest {
     private AdminConfigService configService;
 
     @org.springframework.test.context.bean.override.mockito.MockitoBean
-    private com.rover.admin.security.AgentSecurityService security;
+    private com.rover.admin.security.AdminSecurityService security;
 
     @Test
     void servesAdminPage() throws Exception {
@@ -45,7 +45,7 @@ class AdminConfigControllerWebTest {
         mockMvc.perform(get("/index.html"))
                 .andExpect(status().isOk())
                 .andExpect(content().string(containsString("<title>Rover Admin</title>")))
-                .andExpect(content().string(containsString("/js/pages/workbench.js")));
+                .andExpect(content().string(containsString("/js/pages/plugins.js")));
     }
 
     @Test
@@ -140,7 +140,7 @@ class AdminConfigControllerWebTest {
         when(configService.routeInstanceIsolations()).thenReturn(Map.of("isolations", List.of(), "durable", true));
         when(configService.changeRouteInstanceIsolation(Map.of("operation", "ISOLATE", "requestedBy", "admin")))
                 .thenReturn(Map.of("status", "ISOLATED"));
-        when(security.acquireWritePermit("admin", false)).thenReturn(() -> { });
+        when(security.acquireWritePermit("admin")).thenReturn(() -> { });
 
         mockMvc.perform(get("/api/routes/instances/isolations"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.durable").value(true));
@@ -151,13 +151,13 @@ class AdminConfigControllerWebTest {
                         .content("{\"operation\":\"ISOLATE\"}"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("ISOLATED"));
         verify(security).requireInstanceIsolationManager("admin");
-        verify(security).acquireWritePermit("admin", false);
+        verify(security).acquireWritePermit("admin");
         verify(configService).changeRouteInstanceIsolation(Map.of("operation", "ISOLATE", "requestedBy", "admin"));
     }
 
     @Test
     void rejectsIsolationWhenWritePermitIsUnavailable() throws Exception {
-        when(security.acquireWritePermit("admin", false)).thenReturn(null);
+        when(security.acquireWritePermit("admin")).thenReturn(null);
         mockMvc.perform(post("/api/routes/instances/isolations").principal(org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated("admin", null, List.of()))
                         .contentType(MediaType.APPLICATION_JSON).content("{\"operation\":\"ISOLATE\"}"))
                 .andExpect(status().isForbidden());

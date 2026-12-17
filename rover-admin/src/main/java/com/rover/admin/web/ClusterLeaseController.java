@@ -1,7 +1,7 @@
 package com.rover.admin.web;
 
-import com.rover.agent.runtime.cluster.DistributedLeaseManager;
-import com.rover.agent.runtime.cluster.LeaseRecord;
+import com.rover.admin.cluster.DistributedLeaseManager;
+import com.rover.admin.cluster.LeaseRecord;
 import com.rover.common.util.Checks;
 import java.util.LinkedHashMap;
 import java.util.Map;

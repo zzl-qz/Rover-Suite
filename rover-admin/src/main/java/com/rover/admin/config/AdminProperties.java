@@ -22,13 +22,6 @@ public class AdminProperties {
     private String nameserverManageUrl = NameserverConstants.DEFAULT_MANAGE_URL;
     /** 管理口鉴权 token，调用 Gateway/Nameserver 管理口时通过 X-Rover-Admin-Token 携带；空表示不鉴权 */
     private String adminToken;
-
-    /** 单进程 Agent 的服务端资产范围，不接受 HTTP/模型传入的环境或团队覆盖。 */
-    private String agentOrganizationId = "local";
-    private String agentTeamId = "operators";
-    private String agentEnvironmentId = "local";
-    /** 留空时从已配置 Gateway URL 的摘要生成稳定 ID。 */
-    private String gatewayControlTargetId;
     /** 首次建库的引导口令；仅通过环境/受控配置提供，已有账号不覆盖。 */
     private String bootstrapPassword;
 
@@ -52,7 +45,7 @@ public class AdminProperties {
     private int logCriticalCapacity = 16384;
 
     /**
-     * 解析 Admin 持久化存储配置（日志库、账号表、安全控制表与 Agent 状态库共用同一配置）。
+     * 解析 Admin 持久化存储配置（日志库、账号表、审计表与集群租约表共用同一配置）。
      */
     public DatabaseConfig toDatabaseConfig() {
         StorageProperties s = storage == null ? new StorageProperties() : storage;

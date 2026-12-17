@@ -2,10 +2,10 @@ package com.rover.admin.web;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.rover.admin.security.AgentSecurityService;
+import com.rover.admin.security.AdminAccess;
+import com.rover.admin.security.AdminSecurityService;
 import com.rover.admin.service.AdminConfigService;
 import com.rover.admin.service.ConfigUpdateResult;
-import com.rover.agent.core.port.AgentAccess;
 import com.rover.common.constants.ManageApiPaths;
 import com.rover.common.util.Checks;
 import java.util.ArrayList;
@@ -37,9 +37,9 @@ import org.springframework.web.bind.annotation.RestController;
 public class AdminConfigController {
 
     private final AdminConfigService configService;
-    private final AgentSecurityService security;
+    private final AdminSecurityService security;
 
-    public AdminConfigController(AdminConfigService configService, AgentSecurityService security) {
+    public AdminConfigController(AdminConfigService configService, AdminSecurityService security) {
         this.configService = configService;
         this.security = security;
     }
@@ -147,34 +147,12 @@ public class AdminConfigController {
     public Map<String, Object> changeRouteInstanceIsolation(
             @RequestBody Map<String, Object> body,
             Authentication actor) {
-        return changeRouteInstanceIsolation(body, actor, false);
-    }
-
-    @GetMapping(AdminApiPaths.AGENT_ROUTE_INSTANCE_ISOLATIONS)
-    public Map<String, Object> agentRouteInstanceIsolations() {
-        return configService.routeInstanceIsolations();
-    }
-
-    @PostMapping(AdminApiPaths.AGENT_ROUTE_INSTANCE_ISOLATIONS)
-    public Map<String, Object> agentChangeRouteInstanceIsolation(
-            @RequestBody Map<String, Object> body,
-            Authentication actor) {
-        return changeRouteInstanceIsolation(body, actor, true);
-    }
-
-    private Map<String, Object> changeRouteInstanceIsolation(
-            Map<String, Object> body,
-            Authentication actor,
-            boolean automated) {
         security.requireInstanceIsolationManager(actor.getName());
         var permit = Checks.isNotNull(
-                security.acquireWritePermit(actor.getName(), automated),
-                () -> new AgentAccess.Denied("生产写入已暂停或持久存储不可用"));
+                security.acquireWritePermit(actor.getName()),
+                () -> new AdminAccess.Denied("控制面写入已暂停或当前无写许可"));
         try (permit) {
             body.put("requestedBy", actor.getName());
-            if (automated) {
-                body.put("source", "AGENT");
-            }
             return configService.changeRouteInstanceIsolation(body);
         }
     }

@@ -5,7 +5,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.rover.agent.core.port.AgentAccess.Permission;
+import com.rover.admin.security.AdminAccess.Permission;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
@@ -15,7 +15,7 @@ import org.springframework.security.web.csrf.CsrfToken;
 class AdminAuthControllerTest {
     @Test
     void exposesAuthenticatedAccountStateToTheAdminPage() {
-        AgentSecurityService security = mock(AgentSecurityService.class);
+        AdminSecurityService security = mock(AdminSecurityService.class);
         when(security.permissions("admin")).thenReturn(Set.of(Permission.READ, Permission.MANAGE_SYSTEM));
         when(security.writesStopped()).thenReturn(true);
         when(security.usingDefaultPassword()).thenReturn(true);
@@ -36,7 +36,7 @@ class AdminAuthControllerTest {
 
     @Test
     void anonymousAccountReceivesNoPermissions() {
-        AgentSecurityService security = mock(AgentSecurityService.class);
+        AdminSecurityService security = mock(AdminSecurityService.class);
         AdminAuthController controller = new AdminAuthController(security);
 
         var body = controller.status(null, mock(HttpServletRequest.class), mock(CsrfToken.class));
@@ -49,7 +49,7 @@ class AdminAuthControllerTest {
 
     @Test
     void authenticatedUserCanRotateOwnPasswordAndSessionId() {
-        AgentSecurityService security = mock(AgentSecurityService.class);
+        AdminSecurityService security = mock(AdminSecurityService.class);
         AdminAuthController controller = new AdminAuthController(security);
         HttpServletRequest req = mock(HttpServletRequest.class);
         jakarta.servlet.http.HttpSession session = mock(jakarta.servlet.http.HttpSession.class);

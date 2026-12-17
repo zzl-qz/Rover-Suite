@@ -1,6 +1,7 @@
 package com.rover.admin.web;
 
 import com.rover.admin.client.ManageApiCallException;
+import com.rover.admin.security.AdminAccess;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
@@ -38,8 +39,14 @@ public class AdminErrorHandler {
         return response(HttpStatus.NOT_FOUND, "资源不存在");
     }
 
+    @ExceptionHandler(AdminAccess.Denied.class)
+    public ResponseEntity<Map<String, Object>> accessDenied(AdminAccess.Denied ex) {
+        log.warn("Admin 权限校验拒绝: {}", ex.getMessage());
+        return response(HttpStatus.FORBIDDEN, ex.getMessage() == null ? "当前账号无此操作权限" : ex.getMessage());
+    }
+
     /**
-     * Admin 自身的状态问题（如模型配置落盘失败）：这不是下游故障，
+     * Admin 自身的状态问题：这不是下游故障，
      * 必须把原因告诉操作者，否则无从排查。
      */
     @ExceptionHandler(IllegalStateException.class)

@@ -23,7 +23,6 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
-import org.springframework.security.web.csrf.CsrfFilter;
 import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
@@ -67,12 +66,10 @@ public class AdminSecurityConfiguration {
     @Bean
     public SecurityFilterChain adminSecurityFilterChain(
             HttpSecurity http,
-            AgentSecurityService agentSecurity,
+            AdminSecurityService adminSecurity,
             LoginRateLimiter loginRateLimiter) throws Exception {
-        http.addFilterBefore(new AgentSecurityFilters.Machine(agentSecurity), CsrfFilter.class);
         http.addFilterBefore(loginRateLimitFilter(loginRateLimiter), UsernamePasswordAuthenticationFilter.class);
-        http.addFilterAfter(new AgentSecurityFilters.Permissions(agentSecurity), AnonymousAuthenticationFilter.class);
-        http.addFilterAfter(new AgentSecurityFilters.ReleasePayload(), AgentSecurityFilters.Permissions.class);
+        http.addFilterAfter(new AdminSecurityFilters.Permissions(adminSecurity), AnonymousAuthenticationFilter.class);
 
         http.headers(headers -> headers
                 .frameOptions(frame -> frame.deny())
@@ -81,9 +78,6 @@ public class AdminSecurityConfiguration {
                 .contentSecurityPolicy(csp -> csp.policyDirectives(CSP_POLICY)));
 
         http.csrf(csrf -> csrf
-                .ignoringRequestMatchers(request -> (AgentSecurityFilters.INGEST.equals(AgentSecurityFilters.path(request))
-                        || AgentSecurityFilters.RELEASE_INGEST.equals(AgentSecurityFilters.path(request)))
-                        && "POST".equals(request.getMethod()) && request.getAttribute(AgentSecurityFilters.MACHINE) != null)
                 .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
                 .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()));
 

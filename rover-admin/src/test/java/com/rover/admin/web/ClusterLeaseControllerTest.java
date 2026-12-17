@@ -7,9 +7,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.rover.admin.cluster.DistributedLeaseManager;
 import com.rover.admin.security.AdminUserStore;
-import com.rover.agent.core.port.RouteControlPort;
-import com.rover.agent.runtime.cluster.DistributedLeaseManager;
 import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -40,13 +39,10 @@ class ClusterLeaseControllerTest {
     @Autowired
     private AdminUserStore userStore;
 
-    @Autowired
-    private RouteControlPort control;
-
     @BeforeEach
     void setUp() {
         userStore.saveAccount(
-                "lease-viewer", "test-viewer-password", Set.of("VIEWER"), control.resourceNamespace(), true);
+                "lease-viewer", "test-viewer-password", Set.of("VIEWER"), "default", true);
     }
 
     @Test

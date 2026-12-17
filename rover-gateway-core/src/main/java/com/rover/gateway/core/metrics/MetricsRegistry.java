@@ -43,8 +43,7 @@ public class MetricsRegistry {
     private static final long MILLIS_PER_SECOND = 1000L;
 
     /**
-     * 版本级汇总判定「样本是否足够」的下限，与 rover-agent-core 的
-     * {@code InvestigationRules.MIN_INSTANCE_SAMPLE} 保持一致（=5）：
+     * 版本级汇总判定「样本是否足够」的下限（=5）：
      * 低于该值只报告样本量，不据此下异常结论。
      */
     public static final int MIN_VERSION_SAMPLE = 5;

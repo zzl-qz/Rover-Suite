@@ -2,11 +2,9 @@ package com.rover.admin.security;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.rover.agent.core.port.RouteControlPort;
 import com.rover.common.db.DatabaseConfig;
 import com.rover.common.db.RoverDataSource;
 import com.rover.common.db.SqlDialect;
-import com.rover.common.db.SqlSchemaHelper;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -16,25 +14,25 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 /**
- * 安全状态持久化与审计事务支撑：管理 {@code admin_agent_control}、{@code admin_agent_write_resume}
- * 与 {@code admin_agent_token} 三张表的建表、事务提交/回滚及 {@code agent_audit} 审计落盘。
+ * 安全审计持久化与事务支撑：管理 {@code admin_audit} 表的建表、事务提交/回滚与审计落盘
+ * （兼容 SQLite / MySQL / PostgreSQL / H2）。
  */
 final class SecurityJdbcSupport {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final Connection connection;
-    private final RouteControlPort control;
+    private final SqlDialect dialect;
     private final Clock clock;
 
-    SecurityJdbcSupport(DatabaseConfig dbConfig, RouteControlPort control, Clock clock) {
-        this.control = control;
-        this.clock = clock;
+    SecurityJdbcSupport(DatabaseConfig dbConfig, Clock clock) {
+        this.dialect = SqlDialect.forType(dbConfig.type());
+        this.clock = clock == null ? Clock.systemUTC() : clock;
         try {
             this.connection = RoverDataSource.openDirectConnection(dbConfig);
-            initSchema(SqlDialect.forType(dbConfig.type()));
+            initAuditSchema();
         } catch (SQLException ex) {
-            throw new IllegalStateException("打开机器身份存储失败: " + dbConfig.displayTarget(), ex);
+            throw new IllegalStateException("打开安全审计存储失败: " + dbConfig.displayTarget(), ex);
         }
     }
 
@@ -42,8 +40,8 @@ final class SecurityJdbcSupport {
         return connection;
     }
 
-    String resourceNamespace() {
-        return control.resourceNamespace();
+    SqlDialect dialect() {
+        return dialect;
     }
 
     long nowMillis() {
@@ -68,21 +66,25 @@ final class SecurityJdbcSupport {
         }
     }
 
-    void audit(String kind, String aggregateId, String actor, Map<String, ?> payload) {
-        String sql = "INSERT INTO agent_audit("
+    void audit(String kind, String aggregateId, String actor, String namespace, Object payload) {
+        String sql = "INSERT INTO admin_audit("
                 + "event_kind, aggregate_id, actor, resource_namespace, payload_json, created_at"
                 + ") VALUES(?, ?, ?, ?, ?, ?)";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, kind);
             statement.setString(2, aggregateId);
             statement.setString(3, actor);
-            statement.setString(4, control.resourceNamespace());
-            statement.setString(5, JSON.writeValueAsString(payload));
+            statement.setString(4, namespace);
+            statement.setString(5, payload instanceof String text ? text : JSON.writeValueAsString(payload));
             statement.setLong(6, clock.millis());
             statement.executeUpdate();
         } catch (SQLException | JsonProcessingException ex) {
             throw new IllegalStateException("持久安全审计失败", ex);
         }
+    }
+
+    void audit(String kind, String aggregateId, String actor, Map<String, ?> payload) {
+        audit(kind, aggregateId, actor, "default", payload);
     }
 
     void close() {
@@ -93,34 +95,18 @@ final class SecurityJdbcSupport {
         }
     }
 
-    private void initSchema(SqlDialect dialect) throws SQLException {
+    private void initAuditSchema() throws SQLException {
         try (Statement statement = connection.createStatement()) {
-            statement.execute("CREATE TABLE IF NOT EXISTS admin_agent_control ("
-                    + "resource_namespace VARCHAR(64) PRIMARY KEY, "
-                    + "stopped BOOLEAN NOT NULL, "
-                    + "stop_generation BIGINT NOT NULL DEFAULT 0)");
-            statement.execute("CREATE TABLE IF NOT EXISTS admin_agent_write_resume ("
-                    + "resource_namespace VARCHAR(64) NOT NULL, "
-                    + "stop_generation BIGINT NOT NULL, "
-                    + "approver VARCHAR(128) NOT NULL, "
-                    + "policy_version VARCHAR(32) NOT NULL, "
-                    + "approved_at BIGINT NOT NULL, "
-                    + "PRIMARY KEY(resource_namespace, stop_generation, approver))");
-            statement.execute("CREATE TABLE IF NOT EXISTS admin_agent_token ("
-                    + "token_id VARCHAR(64) PRIMARY KEY, "
-                    + "principal VARCHAR(128) NOT NULL, "
-                    + "token_hash VARCHAR(64) UNIQUE NOT NULL, "
-                    + "resource_namespace VARCHAR(64) NOT NULL, "
-                    + "expires_at BIGINT NOT NULL, "
-                    + "revoked BOOLEAN NOT NULL, "
-                    + "created_by VARCHAR(128) NOT NULL)");
+            statement.execute("CREATE TABLE IF NOT EXISTS admin_audit ("
+                    + "audit_id " + dialect.autoIncrementPrimaryKey() + ", "
+                    + "event_kind VARCHAR(128) NOT NULL, "
+                    + "aggregate_id VARCHAR(128) NOT NULL, "
+                    + "actor VARCHAR(128), "
+                    + "resource_namespace " + dialect.textType() + ", "
+                    + "payload_json " + dialect.textType() + " NOT NULL, "
+                    + "created_at BIGINT NOT NULL)");
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_admin_audit_aggregate "
+                    + "ON admin_audit(aggregate_id, audit_id)");
         }
-        SqlSchemaHelper.addColumnIfAbsent(
-                connection, dialect, "admin_agent_control", "stop_generation", "BIGINT NOT NULL DEFAULT 0");
-        SqlSchemaHelper.addColumnIfAbsent(
-                connection, dialect, "admin_agent_write_resume", "policy_version",
-                "VARCHAR(32) DEFAULT 'write-resume-v1' NOT NULL");
-        SqlSchemaHelper.addColumnIfAbsent(
-                connection, dialect, "admin_agent_token", "purpose", "VARCHAR(16) DEFAULT 'ALERT' NOT NULL");
     }
 }

@@ -23,9 +23,9 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping(AdminApiPaths.PREFIX)
 public class AdminAuthController {
 
-    private final AgentSecurityService security;
+    private final AdminSecurityService security;
 
-    public AdminAuthController(AgentSecurityService security) {
+    public AdminAuthController(AdminSecurityService security) {
         this.security = security;
     }
 

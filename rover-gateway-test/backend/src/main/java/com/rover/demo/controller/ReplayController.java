@@ -69,7 +69,7 @@ public final class ReplayController {
         }
         return ResponseEntity.status(status).header("X-Rover-Replay-Version", version)
                 .body(Map.of("version", version, "configuredStatus", snapshot.status(),
-                        "delayMillis", snapshot.delayMillis(), "fixture", "rover-agent-fault-replay"));
+                        "delayMillis", snapshot.delayMillis(), "fixture", "rover-fault-replay"));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

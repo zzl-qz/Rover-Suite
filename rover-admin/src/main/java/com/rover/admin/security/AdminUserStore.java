@@ -1,25 +1,21 @@
 package com.rover.admin.security;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rover.admin.config.AdminProperties;
-import com.rover.agent.core.util.AuditActor;
 import com.rover.common.db.DatabaseConfig;
-import com.rover.common.db.RoverDataSource;
 import com.rover.common.db.SqlDialect;
 import com.rover.common.db.SqlSchemaHelper;
 import com.rover.common.util.Checks;
 import jakarta.annotation.PreDestroy;
-import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
-import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -34,26 +30,25 @@ import org.springframework.stereotype.Component;
 /**
  * 控制台账号存在记录库同一份数据库里的 {@code admin_user} 表（默认 SQLite，支持 MySQL / PostgreSQL / H2）。
  *
- * 目前只有一个共用账号：表是空的就写入 admin / admin。已有记录不覆盖，避免重启把口令打回默认值。
+ * <p>表为空时写入默认账号 admin / admin（或受控引导口令）。已有记录不覆盖，避免重启把口令打回默认值。
  */
 @Component
 public class AdminUserStore implements UserDetailsService {
 
     private static final Logger log = LoggerFactory.getLogger(AdminUserStore.class);
-    private static final ObjectMapper JSON = new ObjectMapper();
     private static final Pattern USERNAME_PATTERN = Pattern.compile("[A-Za-z0-9._-]{1,64}");
     private static final Set<String> ALLOWED_ROLES = Set.of(
             "ADMIN", "VIEWER", "OPERATOR", "APPROVER", "POLICY_ADMIN");
     private static final int MIN_PASSWORD_LENGTH = 12;
     private static final int MAX_PASSWORD_LENGTH = 256;
 
-    /** 首次建库时写入的共用账号。 */
+    /** 首次建库时写入的默认账号。 */
     public static final String DEFAULT_USERNAME = "admin";
 
-    /** 首次建库时写入的共用口令，库里只存哈希。 */
+    /** 首次建库时写入的默认口令，库里只存哈希。 */
     public static final String DEFAULT_PASSWORD = "admin";
 
-    private final Connection connection;
+    private final SecurityJdbcSupport jdbc;
     private final PasswordEncoder encoder;
 
     public record Account(String username, List<String> roles, String namespace, boolean enabled) { }
@@ -61,9 +56,9 @@ public class AdminUserStore implements UserDetailsService {
     public AdminUserStore(AdminProperties properties, PasswordEncoder encoder) {
         this.encoder = encoder;
         DatabaseConfig dbConfig = properties.toDatabaseConfig();
+        this.jdbc = new SecurityJdbcSupport(dbConfig, Clock.systemUTC());
         try {
-            connection = RoverDataSource.openDirectConnection(dbConfig);
-            ensureTable(SqlDialect.forType(dbConfig.type()));
+            ensureTable(jdbc.dialect());
             seedIfEmpty(encoder, properties.getBootstrapPassword());
         } catch (SQLException ex) {
             throw new IllegalStateException("打开控制台用户表失败: " + dbConfig.displayTarget(), ex);
@@ -87,8 +82,8 @@ public class AdminUserStore implements UserDetailsService {
     @PreDestroy
     public void close() {
         try {
-            connection.close();
-        } catch (SQLException ex) {
+            jdbc.close();
+        } catch (RuntimeException ex) {
             log.warn("关闭控制台用户表连接失败", ex);
         }
     }
@@ -98,7 +93,7 @@ public class AdminUserStore implements UserDetailsService {
             return null;
         }
         String sql = "SELECT username, roles, resource_namespace, enabled FROM admin_user WHERE username=?";
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+        try (PreparedStatement statement = jdbc.connection().prepareStatement(sql)) {
             statement.setString(1, username);
             try (ResultSet rows = statement.executeQuery()) {
                 return rows.next() ? readAccount(rows) : null;
@@ -139,15 +134,20 @@ public class AdminUserStore implements UserDetailsService {
                 () -> new IllegalArgumentException("当前口令不正确"));
 
         String nextHash = encoder.encode(newPassword);
-        transaction(() -> {
+        jdbc.transaction(() -> {
             try {
-                try (PreparedStatement update = connection.prepareStatement(
+                try (PreparedStatement update = jdbc.connection().prepareStatement(
                         "UPDATE admin_user SET password_hash=? WHERE username=?")) {
                     update.setString(1, nextHash);
                     update.setString(2, username);
                     update.executeUpdate();
                 }
-                writePasswordAudit(username, account.namespace());
+                jdbc.audit(
+                        "PASSWORD_CHANGED",
+                        username,
+                        AuditActor.current(username),
+                        account.namespace(),
+                        Map.of("selfService", true));
                 return null;
             } catch (SQLException ex) {
                 throw new IllegalStateException("修改口令失败", ex);
@@ -155,24 +155,9 @@ public class AdminUserStore implements UserDetailsService {
         });
     }
 
-    private void writePasswordAudit(String username, String namespace) throws SQLException {
-        String auditSql = "INSERT INTO agent_audit("
-                + "event_kind, aggregate_id, actor, resource_namespace, payload_json, created_at"
-                + ") VALUES(?, ?, ?, ?, ?, ?)";
-        try (PreparedStatement audit = connection.prepareStatement(auditSql)) {
-            audit.setString(1, "PASSWORD_CHANGED");
-            audit.setString(2, username);
-            audit.setString(3, AuditActor.current(username));
-            audit.setString(4, namespace);
-            audit.setString(5, "{\"selfService\":true}");
-            audit.setLong(6, System.currentTimeMillis());
-            audit.executeUpdate();
-        }
-    }
-
     public synchronized List<Account> accounts() {
         String sql = "SELECT username, roles, resource_namespace, enabled FROM admin_user ORDER BY username";
-        try (Statement statement = connection.createStatement();
+        try (Statement statement = jdbc.connection().createStatement();
              ResultSet rows = statement.executeQuery(sql)) {
             List<Account> result = new ArrayList<>();
             while (rows.next()) {
@@ -184,7 +169,7 @@ public class AdminUserStore implements UserDetailsService {
         }
     }
 
-    /** 受控管理入口；密码只保存 BCrypt 哈希，权限变更由每次请求/执行实时读取。 */
+    /** 受控管理入口；密码只保存 BCrypt 哈希，权限变更由每次请求实时读取。 */
     public synchronized Account saveAccount(
             String username,
             String password,
@@ -206,13 +191,18 @@ public class AdminUserStore implements UserDetailsService {
         String passwordHash = resolvePasswordHash(username, password);
         String sortedRoles = roles.stream().sorted().collect(Collectors.joining(","));
 
-        return transaction(() -> {
+        return jdbc.transaction(() -> {
             try {
                 upsertAccount(username, passwordHash, sortedRoles, namespace, enabled);
                 Account saved = account(username);
-                writeAccountAudit(username, namespace, saved);
+                jdbc.audit(
+                        "ACCOUNT_CHANGED",
+                        username,
+                        AuditActor.current("local-account-management"),
+                        namespace,
+                        saved);
                 return saved;
-            } catch (SQLException | JsonProcessingException ex) {
+            } catch (SQLException ex) {
                 throw new IllegalStateException("保存身份权限及审计失败", ex);
             }
         });
@@ -258,7 +248,7 @@ public class AdminUserStore implements UserDetailsService {
         String updateSql = "UPDATE admin_user "
                 + "SET password_hash=?, roles=?, resource_namespace=?, enabled=? "
                 + "WHERE username=?";
-        try (PreparedStatement update = connection.prepareStatement(updateSql)) {
+        try (PreparedStatement update = jdbc.connection().prepareStatement(updateSql)) {
             update.setString(1, passwordHash);
             update.setString(2, sortedRoles);
             update.setString(3, namespace);
@@ -269,7 +259,7 @@ public class AdminUserStore implements UserDetailsService {
         if (updated == 0) {
             String insertSql = "INSERT INTO admin_user "
                     + "(username, password_hash, roles, resource_namespace, enabled) VALUES(?, ?, ?, ?, ?)";
-            try (PreparedStatement insert = connection.prepareStatement(insertSql)) {
+            try (PreparedStatement insert = jdbc.connection().prepareStatement(insertSql)) {
                 insert.setString(1, username);
                 insert.setString(2, passwordHash);
                 insert.setString(3, sortedRoles);
@@ -280,52 +270,18 @@ public class AdminUserStore implements UserDetailsService {
         }
     }
 
-    private void writeAccountAudit(String username, String namespace, Account saved)
-            throws SQLException, JsonProcessingException {
-        String auditSql = "INSERT INTO agent_audit("
-                + "event_kind, aggregate_id, actor, resource_namespace, payload_json, created_at"
-                + ") VALUES(?, ?, ?, ?, ?, ?)";
-        try (PreparedStatement audit = connection.prepareStatement(auditSql)) {
-            audit.setString(1, "ACCOUNT_CHANGED");
-            audit.setString(2, username);
-            audit.setString(3, AuditActor.current("local-account-management"));
-            audit.setString(4, namespace);
-            audit.setString(5, JSON.writeValueAsString(saved));
-            audit.setLong(6, System.currentTimeMillis());
-            audit.executeUpdate();
-        }
-    }
-
     private void ensureTable(SqlDialect dialect) throws SQLException {
-        try (Statement statement = connection.createStatement()) {
+        try (Statement statement = jdbc.connection().createStatement()) {
             statement.execute("CREATE TABLE IF NOT EXISTS admin_user ("
                     + "username VARCHAR(64) PRIMARY KEY, "
                     + "password_hash VARCHAR(100) NOT NULL)");
         }
         SqlSchemaHelper.addColumnIfAbsent(
-                connection, dialect, "admin_user", "roles", "VARCHAR(200) DEFAULT 'ADMIN' NOT NULL");
+                jdbc.connection(), dialect, "admin_user", "roles", "VARCHAR(200) DEFAULT 'ADMIN' NOT NULL");
         SqlSchemaHelper.addColumnIfAbsent(
-                connection, dialect, "admin_user", "resource_namespace", "VARCHAR(64)");
+                jdbc.connection(), dialect, "admin_user", "resource_namespace", "VARCHAR(64)");
         SqlSchemaHelper.addColumnIfAbsent(
-                connection, dialect, "admin_user", "enabled", "BOOLEAN DEFAULT TRUE NOT NULL");
-    }
-
-    private <T> T transaction(Supplier<T> operation) {
-        try {
-            connection.setAutoCommit(false);
-            try {
-                T result = operation.get();
-                connection.commit();
-                return result;
-            } catch (RuntimeException error) {
-                connection.rollback();
-                throw error;
-            } finally {
-                connection.setAutoCommit(true);
-            }
-        } catch (SQLException error) {
-            throw new IllegalStateException("账号状态事务失败", error);
-        }
+                jdbc.connection(), dialect, "admin_user", "enabled", "BOOLEAN DEFAULT TRUE NOT NULL");
     }
 
     private static Account readAccount(ResultSet rows) throws SQLException {
@@ -342,7 +298,7 @@ public class AdminUserStore implements UserDetailsService {
 
     /** 没有账号时才播种。已有任何用户就保持原样。 */
     private void seedIfEmpty(PasswordEncoder encoder, String bootstrapPassword) throws SQLException {
-        try (Statement statement = connection.createStatement();
+        try (Statement statement = jdbc.connection().createStatement();
              ResultSet count = statement.executeQuery("SELECT COUNT(*) FROM admin_user")) {
             count.next();
             if (count.getInt(1) > 0) {
@@ -354,20 +310,20 @@ public class AdminUserStore implements UserDetailsService {
             throw new IllegalArgumentException("引导口令至少 12 字符");
         }
         String rawPassword = hasBootstrapPassword ? bootstrapPassword : DEFAULT_PASSWORD;
-        try (PreparedStatement insert = connection.prepareStatement(
+        try (PreparedStatement insert = jdbc.connection().prepareStatement(
                 "INSERT INTO admin_user (username, password_hash) VALUES (?, ?)")) {
             insert.setString(1, DEFAULT_USERNAME);
             insert.setString(2, encoder.encode(rawPassword));
             insert.executeUpdate();
         }
-        log.info("已写入默认控制台账号 {}，口令为初始值，请登录后知悉多人共用这一账号", DEFAULT_USERNAME);
+        log.info("已写入默认控制台账号 {}，口令为初始值，请登录后及时修改", DEFAULT_USERNAME);
     }
 
     private String findHash(String username) {
         if (username == null || username.isBlank()) {
             return null;
         }
-        try (PreparedStatement statement = connection.prepareStatement(
+        try (PreparedStatement statement = jdbc.connection().prepareStatement(
                 "SELECT password_hash FROM admin_user WHERE username = ?")) {
             statement.setString(1, username.trim());
             try (ResultSet rows = statement.executeQuery()) {

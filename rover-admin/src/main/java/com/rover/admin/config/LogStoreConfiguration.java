@@ -15,7 +15,6 @@ import org.springframework.context.annotation.Configuration;
 
 /**
  * 落盘记录库装配根（默认 SQLite，可配置 MySQL / PostgreSQL / H2）：{@link RecordStore} 异步写入/查询、遥测采集、retention 定时清理。
- * 只读查询端口的适配由 {@code RecordStoreLogQueryAdapter}（@Component）提供，不在此重复装配。
  * 放 config 包（非 web 包），不影响 {@code @WebMvcTest} 切片。
  */
 @Configuration(proxyBeanMethods = false)
@@ -39,9 +38,8 @@ public class LogStoreConfiguration {
      * 返回 AutoCloseable，Spring 关闭时自动停止调度线程。
      */
     @Bean
-    public TelemetryCollector telemetryCollector(AdminConfigService service, RecordStore store, AdminProperties props,
-            com.rover.agent.runtime.timeline.ChangeTimelineService timeline) {
-        return new TelemetryCollector(service, store, props, timeline);
+    public TelemetryCollector telemetryCollector(AdminConfigService service, RecordStore store, AdminProperties props) {
+        return new TelemetryCollector(service, store, props);
     }
 
     /**
