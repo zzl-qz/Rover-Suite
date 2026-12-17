@@ -19,6 +19,9 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.DefaultLastHttpContent;
+import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMethod;
@@ -224,6 +227,71 @@ class RequestValidationPluginTest {
     private static int freePort() throws Exception {
         try (ServerSocket socket = new ServerSocket(0)) {
             return socket.getLocalPort();
+        }
+    }
+
+    @Test
+    void validatesStreamingBodyThroughInboundBodyPipeAndPreservesReplayability() throws Exception {
+        RoutePlugin plugin = factory.create(Map.of(
+                "bodySchema", Map.of(
+                        "type", "object",
+                        "required", List.of("name", "age"),
+                        "properties", Map.of(
+                                "name", Map.of("type", "string", "minLength", 2),
+                                "age", Map.of("type", "integer", "minimum", 18)))));
+
+        // Invalid streaming body (chunks arrive asynchronously via InboundBodyPipe)
+        EmbeddedChannel badCh = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+        try {
+            byte[] badBytes = "{\"name\":\"a\",\"age\":12}".getBytes(StandardCharsets.UTF_8);
+            DefaultHttpRequest badReq = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/users");
+            badReq.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json");
+            badReq.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, badBytes.length);
+            GatewayRequestContext gw = new GatewayRequestContext(badCh.pipeline().lastContext(), badReq, "/users");
+            AtomicBoolean passed = new AtomicBoolean();
+            CompletableFuture<Void> future = plugin.execute(gw, c -> {
+                passed.set(true);
+                return CompletableFuture.completedFuture(null);
+            });
+            assertFalse(future.isDone());
+            gw.getBodyPipe().offer(new DefaultLastHttpContent(
+                    Unpooled.wrappedBuffer(badBytes), EmptyHttpHeaders.INSTANCE));
+            future.join();
+            badCh.runPendingTasks();
+            assertFalse(passed.get());
+            FullHttpResponse resp = badCh.readOutbound();
+            assertNotNull(resp);
+            try {
+                assertEquals(400, resp.status().code());
+                JsonNode root = MAPPER.readTree(resp.content().toString(StandardCharsets.UTF_8));
+                assertEquals(2, root.get("violations").size());
+            } finally {
+                resp.release();
+            }
+        } finally {
+            badCh.finishAndReleaseAll();
+        }
+
+        // Valid streaming body (body already offered before execute, matching bizGroup async dispatch)
+        EmbeddedChannel okCh = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+        try {
+            byte[] okBytes = "{\"name\":\"rover\",\"age\":25}".getBytes(StandardCharsets.UTF_8);
+            DefaultHttpRequest okReq = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/users");
+            okReq.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json");
+            okReq.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, okBytes.length);
+            GatewayRequestContext gw = new GatewayRequestContext(okCh.pipeline().lastContext(), okReq, "/users");
+            gw.getBodyPipe().offer(new DefaultLastHttpContent(
+                    Unpooled.wrappedBuffer(okBytes), EmptyHttpHeaders.INSTANCE));
+            AtomicBoolean passed = new AtomicBoolean();
+            plugin.execute(gw, c -> {
+                passed.set(true);
+                return CompletableFuture.completedFuture(null);
+            }).join();
+            assertTrue(passed.get());
+            assertEquals("{\"name\":\"rover\",\"age\":25}",
+                    new String(gw.getBodyPipe().collectBytes().join(), StandardCharsets.UTF_8));
+        } finally {
+            okCh.finishAndReleaseAll();
         }
     }
 

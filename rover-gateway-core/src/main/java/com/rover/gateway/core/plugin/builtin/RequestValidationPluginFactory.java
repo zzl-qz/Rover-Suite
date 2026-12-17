@@ -13,21 +13,12 @@ import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.common.spi.plugin.RoutePluginFactory;
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.filter.GatewayRequestContext;
+import com.rover.gateway.core.proxy.InboundBodyPipe;
 import io.netty.buffer.ByteBuf;
-import io.netty.buffer.Unpooled;
-import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
-import io.netty.channel.ChannelPipeline;
-import io.netty.handler.codec.http.DefaultLastHttpContent;
-import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
-import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpUtil;
-import io.netty.handler.codec.http.LastHttpContent;
-import io.netty.util.ReferenceCountUtil;
-import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -38,9 +29,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -532,12 +523,10 @@ public final class RequestValidationPluginFactory implements RoutePluginFactory 
                     return CompletableFuture.completedFuture(null);
                 }
 
-                // 仅在 EventLoop 同步分发（onContent 尚未消费分片）时挂载有界拦截器，避免 bizGroup 异步线程下与已入队分片死锁。
-                ChannelHandlerContext channelCtx = gw.getChannelContext();
-                if (channelCtx != null && !channelCtx.isRemoved()
-                        && channelCtx.channel() != null && channelCtx.channel().isActive()
-                        && channelCtx.executor().inEventLoop()) {
-                    return interceptStreamingBody(gw, channelCtx, chain);
+                // 通过 InboundBodyPipe 非破坏性有界收集正文，同时兼容 EventLoop 与 bizGroup 异步分发。
+                InboundBodyPipe bodyPipe = gw.getBodyPipe();
+                if (bodyPipe != null) {
+                    return inspectAndValidateStreamingBody(gw, bodyPipe, chain);
                 }
             }
 
@@ -607,20 +596,26 @@ public final class RequestValidationPluginFactory implements RoutePluginFactory 
             bodySchema.validate(root, "$", violations);
         }
 
-        private CompletableFuture<Void> interceptStreamingBody(
-                GatewayRequestContext gw, ChannelHandlerContext channelCtx, FilterChain chain) {
-            CompletableFuture<Void> result = new CompletableFuture<>();
-            ChannelPipeline pipeline = channelCtx.pipeline();
-            BoundedBodyValidatorHandler handler = new BoundedBodyValidatorHandler(gw, chain, result);
-            try {
-                if (pipeline.get(BODY_INTERCEPTOR_NAME) != null) {
-                    pipeline.remove(BODY_INTERCEPTOR_NAME);
+        private CompletableFuture<Void> inspectAndValidateStreamingBody(
+                GatewayRequestContext gw, InboundBodyPipe bodyPipe, FilterChain chain) {
+            return bodyPipe.inspectBytes(maxBodyBytes).handle((rawBytes, error) -> {
+                if (error != null) {
+                    Throwable cause = error instanceof CompletionException && error.getCause() != null
+                            ? error.getCause() : error;
+                    if (cause instanceof InboundBodyPipe.BodyLimitExceededException) {
+                        rejectWithViolations(gw, List.of(
+                                new Violation("$", "body exceeds maxBodyBytes " + maxBodyBytes)));
+                    }
+                    return CompletableFuture.<Void>completedFuture(null);
                 }
-                pipeline.addBefore(channelCtx.name(), BODY_INTERCEPTOR_NAME, handler);
-            } catch (NoSuchElementException ex) {
-                result.completeExceptionally(ex);
-            }
-            return result;
+                List<Violation> bodyViolations = new ArrayList<>();
+                validateJsonBody(new String(rawBytes, StandardCharsets.UTF_8), bodyViolations);
+                if (!bodyViolations.isEmpty()) {
+                    rejectWithViolations(gw, bodyViolations);
+                    return CompletableFuture.<Void>completedFuture(null);
+                }
+                return chain.doFilter(gw);
+            }).thenCompose(stage -> stage);
         }
 
         private void rejectWithViolations(RequestContext context, List<Violation> violations) {
@@ -637,108 +632,6 @@ public final class RequestValidationPluginFactory implements RoutePluginFactory 
             payload.put("message", "Request validation failed");
             payload.put("violations", items);
             context.writeResponse(rejectStatus, JSON_CONTENT_TYPE, Map.of(), JsonCodec.toJson(payload));
-        }
-
-        /** 一次性有界请求体缓冲与校验处理器（仅用于 HTTP/1.1 流式入站且配置了 {@code bodySchema}）。 */
-        private final class BoundedBodyValidatorHandler extends ChannelInboundHandlerAdapter {
-
-            private final GatewayRequestContext gw;
-            private final FilterChain chain;
-            private final CompletableFuture<Void> result;
-            private final ByteArrayOutputStream buffer = new ByteArrayOutputStream(256);
-            private boolean overflow;
-            private boolean finished;
-
-            BoundedBodyValidatorHandler(
-                    GatewayRequestContext gw, FilterChain chain, CompletableFuture<Void> result) {
-                this.gw = gw;
-                this.chain = chain;
-                this.result = result;
-            }
-
-            @Override
-            public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-                if (finished || !(msg instanceof HttpContent content)) {
-                    ctx.fireChannelRead(msg);
-                    return;
-                }
-                boolean isLast = content instanceof LastHttpContent;
-                try {
-                    ByteBuf data = content.content();
-                    int readable = data.readableBytes();
-                    if (!overflow && buffer.size() + readable > maxBodyBytes) {
-                        overflow = true;
-                        buffer.reset();
-                    } else if (!overflow && readable > 0) {
-                        byte[] chunk = new byte[readable];
-                        data.getBytes(data.readerIndex(), chunk);
-                        buffer.write(chunk, 0, chunk.length);
-                    }
-                } finally {
-                    ReferenceCountUtil.safeRelease(content);
-                }
-
-                if (!isLast) {
-                    return;
-                }
-                finished = true;
-                removeSelf(ctx);
-
-                List<Violation> violations = new ArrayList<>();
-                if (overflow) {
-                    violations.add(new Violation("$", "body exceeds maxBodyBytes " + maxBodyBytes));
-                } else {
-                    byte[] rawBytes = buffer.toByteArray();
-                    validateJsonBody(new String(rawBytes, StandardCharsets.UTF_8), violations);
-                    if (violations.isEmpty()) {
-                        gw.getBodyPipe().offer(new DefaultLastHttpContent(
-                                rawBytes.length == 0 ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(rawBytes),
-                                EmptyHttpHeaders.INSTANCE));
-                        proceedChain();
-                        return;
-                    }
-                }
-                rejectWithViolations(gw, violations);
-                result.complete(null);
-            }
-
-            @Override
-            public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-                if (!finished) {
-                    finished = true;
-                    result.complete(null);
-                }
-                super.channelInactive(ctx);
-            }
-
-            private void proceedChain() {
-                try {
-                    CompletableFuture<Void> next = chain.doFilter(gw);
-                    if (next == null || (next.isDone() && !next.isCompletedExceptionally())) {
-                        result.complete(null);
-                        return;
-                    }
-                    next.whenComplete((ignored, err) -> {
-                        if (err != null) {
-                            result.completeExceptionally(err);
-                        } else {
-                            result.complete(null);
-                        }
-                    });
-                } catch (Throwable ex) {
-                    result.completeExceptionally(ex);
-                }
-            }
-
-            private void removeSelf(ChannelHandlerContext ctx) {
-                try {
-                    if (ctx.pipeline().context(this) != null) {
-                        ctx.pipeline().remove(this);
-                    }
-                } catch (NoSuchElementException ignored) {
-                    // 忽略并发摘除
-                }
-            }
         }
     }
 }

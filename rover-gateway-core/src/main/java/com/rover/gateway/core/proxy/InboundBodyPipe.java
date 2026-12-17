@@ -1,12 +1,16 @@
 package com.rover.gateway.core.proxy;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.LastHttpContent;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -31,6 +35,29 @@ public final class InboundBodyPipe {
         }
     }
 
+    /** 供有界检查插件感知请求体超过插件自身上限（不等同于网关全局 413 溢出）。 */
+    public static final class BodyLimitExceededException extends RuntimeException {
+        private final int limitBytes;
+        private final int actualBytes;
+
+        public BodyLimitExceededException(int limitBytes, int actualBytes) {
+            super("body size " + actualBytes + " exceeds limit " + limitBytes);
+            this.limitBytes = limitBytes;
+            this.actualBytes = actualBytes;
+        }
+
+        public int limitBytes() {
+            return limitBytes;
+        }
+
+        public int actualBytes() {
+            return actualBytes;
+        }
+    }
+
+    private record InspectWaiter(int limitBytes, CompletableFuture<byte[]> future) {
+    }
+
     private final int maxBytes;
     /** 仅在有真实分片需要缓存时懒创建，空体和直通场景零队列分配。 */
     private ArrayDeque<HttpContent> pending;
@@ -45,6 +72,7 @@ public final class InboundBodyPipe {
     private volatile boolean overflow;
     private volatile boolean attached;
     private CompletableFuture<byte[]> bytesFuture;
+    private List<InspectWaiter> inspectWaiters;
     private Runnable abortedCallback;
 
     public InboundBodyPipe(int maxBytes) {
@@ -146,6 +174,11 @@ public final class InboundBodyPipe {
         Sink directSink = null;
         HttpContent directChunk = null;
         Runnable callback = null;
+        List<InspectWaiter> completedWaiters = null;
+        byte[] completedSnapshot = null;
+        List<InspectWaiter> overflowedWaiters = null;
+        int overflowActual = 0;
+        List<InspectWaiter> abortedWaiters = null;
         boolean ok = true;
         synchronized (this) {
             if (aborted || lastSeen) {
@@ -161,6 +194,10 @@ public final class InboundBodyPipe {
                     directChunk = LastHttpContent.EMPTY_LAST_CONTENT;
                 } else {
                     handleEmptyLastBufferedLocked();
+                    if (sink == null && !attached && inspectWaiters != null && !inspectWaiters.isEmpty()) {
+                        completedSnapshot = copyPendingBytesLocked();
+                        completedWaiters = drainInspectWaitersLocked();
+                    }
                     if (sink != null && !draining
                             && (emptyLastPending || (pending != null && !pending.isEmpty()))) {
                         draining = true;
@@ -172,6 +209,7 @@ public final class InboundBodyPipe {
                 if (size > maxBytes - received) {
                     content.release();
                     overflow = true;
+                    abortedWaiters = drainInspectWaitersLocked();
                     callback = markAborted();
                     ok = false;
                 } else {
@@ -186,6 +224,14 @@ public final class InboundBodyPipe {
                         directChunk = content;
                     } else {
                         pendingQueue().add(content);
+                        if (sink == null && !attached && inspectWaiters != null && !inspectWaiters.isEmpty()) {
+                            overflowedWaiters = drainOverflowedWaitersLocked(received);
+                            overflowActual = received;
+                            if (isLast && !inspectWaiters.isEmpty()) {
+                                completedSnapshot = copyPendingBytesLocked();
+                                completedWaiters = drainInspectWaitersLocked();
+                            }
+                        }
                         if (isLast && bytesFuture != null && sink == null && !attached) {
                             completeBytes();
                         } else if (sink != null && !draining) {
@@ -195,6 +241,15 @@ public final class InboundBodyPipe {
                     }
                 }
             }
+        }
+        if (overflowedWaiters != null) {
+            failOverflowedWaiters(overflowedWaiters, overflowActual);
+        }
+        if (completedWaiters != null) {
+            completeInspectWaiters(completedWaiters, completedSnapshot);
+        }
+        if (abortedWaiters != null) {
+            failAbortedWaiters(abortedWaiters);
         }
         if (directSink != null) {
             drainOutsideLock(directSink, directChunk);
@@ -257,13 +312,76 @@ public final class InboundBodyPipe {
         }
     }
 
+    /**
+     * 非破坏性有界收集完整请求体（支持 EventLoop 与 bizGroup 任意线程）：
+     * 保留缓冲分片供后续插件与下游出站代理继续消费，超过 {@code limitBytes} 时返回 {@link BodyLimitExceededException}。
+     */
+    public CompletableFuture<byte[]> inspectBytes(int limitBytes) {
+        if (emptyCompleted && !aborted && !attached) {
+            return EMPTY_BYTES_FUTURE;
+        }
+        synchronized (this) {
+            if (aborted) {
+                return CompletableFuture.failedFuture(new IllegalStateException("inbound body aborted"));
+            }
+            if (attached || sink != null) {
+                return CompletableFuture.failedFuture(new IllegalStateException("inbound body already attached"));
+            }
+            if (received > limitBytes) {
+                return CompletableFuture.failedFuture(new BodyLimitExceededException(limitBytes, received));
+            }
+            if (lastSeen) {
+                return CompletableFuture.completedFuture(copyPendingBytesLocked());
+            }
+            CompletableFuture<byte[]> future = new CompletableFuture<>();
+            if (inspectWaiters == null) {
+                inspectWaiters = new ArrayList<>(2);
+            }
+            inspectWaiters.add(new InspectWaiter(limitBytes, future));
+            return future;
+        }
+    }
+
+    /**
+     * 以改写后的完整字节数组替换尚未流向出站的请求体（如 {@code grpc-transcode} 封装 5 字节 gRPC 帧）。
+     */
+    public void replaceBody(byte[] newBytes) {
+        List<InspectWaiter> completedWaiters = null;
+        byte[] safe = newBytes == null ? EMPTY_BYTES : newBytes;
+        synchronized (this) {
+            if (aborted || attached || sink != null) {
+                return;
+            }
+            releasePending();
+            received = safe.length;
+            lastSeen = true;
+            emptyCompleted = safe.length == 0;
+            emptyLastPending = safe.length == 0;
+            if (safe.length > 0) {
+                pendingQueue().add(new DefaultLastHttpContent(
+                        Unpooled.wrappedBuffer(safe), EmptyHttpHeaders.INSTANCE));
+            }
+            if (inspectWaiters != null && !inspectWaiters.isEmpty()) {
+                completedWaiters = drainInspectWaitersLocked();
+            }
+        }
+        if (completedWaiters != null) {
+            completeInspectWaiters(completedWaiters, safe);
+        }
+    }
+
     public void abort() {
         if (aborted) {
             return;
         }
         Runnable callback;
+        List<InspectWaiter> waiters;
         synchronized (this) {
+            waiters = drainInspectWaitersLocked();
             callback = markAborted();
+        }
+        if (waiters != null) {
+            failAbortedWaiters(waiters);
         }
         fireAborted(callback);
     }
@@ -390,6 +508,79 @@ public final class InboundBodyPipe {
             chunk.release();
         }
         bytesFuture.complete(out);
+    }
+
+    private byte[] copyPendingBytesLocked() {
+        if (pending == null || pending.isEmpty()) {
+            return EMPTY_BYTES;
+        }
+        int total = 0;
+        for (HttpContent chunk : pending) {
+            total += chunk.content().readableBytes();
+        }
+        if (total == 0) {
+            return EMPTY_BYTES;
+        }
+        byte[] out = new byte[total];
+        int pos = 0;
+        for (HttpContent chunk : pending) {
+            ByteBuf buf = chunk.content();
+            int n = buf.readableBytes();
+            if (n > 0) {
+                buf.getBytes(buf.readerIndex(), out, pos, n);
+                pos += n;
+            }
+        }
+        return out;
+    }
+
+    private List<InspectWaiter> drainInspectWaitersLocked() {
+        if (inspectWaiters == null || inspectWaiters.isEmpty()) {
+            return null;
+        }
+        List<InspectWaiter> drained = inspectWaiters;
+        inspectWaiters = null;
+        return drained;
+    }
+
+    private List<InspectWaiter> drainOverflowedWaitersLocked(int actualBytes) {
+        if (inspectWaiters == null || inspectWaiters.isEmpty()) {
+            return null;
+        }
+        List<InspectWaiter> overflowed = null;
+        Iterator<InspectWaiter> it = inspectWaiters.iterator();
+        while (it.hasNext()) {
+            InspectWaiter waiter = it.next();
+            if (actualBytes > waiter.limitBytes()) {
+                if (overflowed == null) {
+                    overflowed = new ArrayList<>(2);
+                }
+                overflowed.add(waiter);
+                it.remove();
+            }
+        }
+        return overflowed;
+    }
+
+    private static void completeInspectWaiters(List<InspectWaiter> waiters, byte[] snapshot) {
+        for (int i = 0; i < waiters.size(); i++) {
+            waiters.get(i).future().complete(snapshot);
+        }
+    }
+
+    private static void failOverflowedWaiters(List<InspectWaiter> waiters, int actualBytes) {
+        for (int i = 0; i < waiters.size(); i++) {
+            InspectWaiter waiter = waiters.get(i);
+            waiter.future().completeExceptionally(
+                    new BodyLimitExceededException(waiter.limitBytes(), actualBytes));
+        }
+    }
+
+    private static void failAbortedWaiters(List<InspectWaiter> waiters) {
+        IllegalStateException err = new IllegalStateException("inbound body aborted");
+        for (int i = 0; i < waiters.size(); i++) {
+            waiters.get(i).future().completeExceptionally(err);
+        }
     }
 
     private void releasePending() {

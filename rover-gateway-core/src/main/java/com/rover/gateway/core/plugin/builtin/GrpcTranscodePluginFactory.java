@@ -10,16 +10,15 @@ import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.common.spi.plugin.RoutePluginFactory;
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.filter.GatewayRequestContext;
+import com.rover.gateway.core.proxy.InboundBodyPipe;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
-import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
@@ -44,6 +43,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /**
  * 内置 HTTP/JSON ↔ gRPC 透明转码插件（{@code grpc-transcode}）：
@@ -293,11 +293,9 @@ public final class GrpcTranscodePluginFactory implements RoutePluginFactory {
                 boolean hasStreamingBody = declaredLen > 0L
                         || request.headers().contains(HttpHeaderNames.TRANSFER_ENCODING);
                 if (hasStreamingBody) {
-                    ChannelHandlerContext channelCtx = gw.getChannelContext();
-                    if (channelCtx != null && !channelCtx.isRemoved()
-                            && channelCtx.channel() != null && channelCtx.channel().isActive()
-                            && channelCtx.executor().inEventLoop()) {
-                        return interceptAndFrameStreamingBody(gw, channelCtx, originalUri, chain);
+                    InboundBodyPipe bodyPipe = gw.getBodyPipe();
+                    if (bodyPipe != null) {
+                        return inspectAndFrameStreamingBody(gw, bodyPipe, originalUri, chain);
                     }
                 }
 
@@ -339,8 +337,7 @@ public final class GrpcTranscodePluginFactory implements RoutePluginFactory {
             if (timeoutMs != null) {
                 headers.set(HEADER_GRPC_TIMEOUT, timeoutMs + "m");
             }
-            gw.getBodyPipe().offer(new DefaultLastHttpContent(
-                    Unpooled.wrappedBuffer(framed), EmptyHttpHeaders.INSTANCE));
+            gw.getBodyPipe().replaceBody(framed);
         }
 
         private void installResponseDecoder(GatewayRequestContext gw) {
@@ -361,20 +358,25 @@ public final class GrpcTranscodePluginFactory implements RoutePluginFactory {
             }
         }
 
-        private CompletableFuture<Void> interceptAndFrameStreamingBody(
-                GatewayRequestContext gw, ChannelHandlerContext channelCtx, String originalUri, FilterChain chain) {
-            CompletableFuture<Void> result = new CompletableFuture<>();
-            ChannelPipeline pipeline = channelCtx.pipeline();
-            RequestFramerHandler framer = new RequestFramerHandler(gw, originalUri, chain, result);
-            try {
-                if (pipeline.get(REQ_FRAMER_HANDLER_NAME) != null) {
-                    pipeline.remove(REQ_FRAMER_HANDLER_NAME);
+        private CompletableFuture<Void> inspectAndFrameStreamingBody(
+                GatewayRequestContext gw, InboundBodyPipe bodyPipe, String originalUri, FilterChain chain) {
+            return bodyPipe.inspectBytes(maxBodyBytes).handle((rawBytes, error) -> {
+                if (error != null) {
+                    Throwable cause = error instanceof CompletionException && error.getCause() != null
+                            ? error.getCause() : error;
+                    if (cause instanceof InboundBodyPipe.BodyLimitExceededException) {
+                        writeJsonError(gw, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE.code(),
+                                "request_too_large", "Request body exceeds maxBodyBytes " + maxBodyBytes);
+                    }
+                    return CompletableFuture.<Void>completedFuture(null);
                 }
-                pipeline.addBefore(channelCtx.name(), REQ_FRAMER_HANDLER_NAME, framer);
-            } catch (NoSuchElementException ex) {
-                result.completeExceptionally(ex);
-            }
-            return result;
+                byte[] payload = (rawBytes != null && rawBytes.length > 0)
+                        ? rawBytes
+                        : queryParamsToJsonBytes(originalUri);
+                applyFramedRequest(gw, payload);
+                installResponseDecoder(gw);
+                return chain.doFilter(gw);
+            }).thenCompose(stage -> stage);
         }
 
         private static byte[] readBytesNonMutating(ByteBuf buf) {
@@ -389,93 +391,6 @@ public final class GrpcTranscodePluginFactory implements RoutePluginFactory {
             body.put("error", error);
             body.put("message", message);
             ctx.writeResponse(status, JSON_CONTENT_TYPE, Map.of(), JsonCodec.toJson(body));
-        }
-
-        /** 一次性有界入站体收集器：用于 HTTP/1.1 流式 POST JSON 请求封装 gRPC 帧。 */
-        private final class RequestFramerHandler extends ChannelInboundHandlerAdapter {
-
-            private final GatewayRequestContext gw;
-            private final String originalUri;
-            private final FilterChain chain;
-            private final CompletableFuture<Void> result;
-            private final ByteArrayOutputStream buffer = new ByteArrayOutputStream(256);
-            private boolean overflow;
-            private boolean finished;
-
-            RequestFramerHandler(
-                    GatewayRequestContext gw, String originalUri, FilterChain chain, CompletableFuture<Void> result) {
-                this.gw = gw;
-                this.originalUri = originalUri;
-                this.chain = chain;
-                this.result = result;
-            }
-
-            @Override
-            public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-                if (finished || !(msg instanceof HttpContent content)) {
-                    ctx.fireChannelRead(msg);
-                    return;
-                }
-                boolean isLast = content instanceof LastHttpContent;
-                try {
-                    ByteBuf data = content.content();
-                    int readable = data.readableBytes();
-                    if (!overflow && buffer.size() + readable > maxBodyBytes) {
-                        overflow = true;
-                        buffer.reset();
-                    } else if (!overflow && readable > 0) {
-                        byte[] chunk = new byte[readable];
-                        data.getBytes(data.readerIndex(), chunk);
-                        buffer.write(chunk, 0, chunk.length);
-                    }
-                } finally {
-                    ReferenceCountUtil.safeRelease(content);
-                }
-                if (!isLast) {
-                    return;
-                }
-                finished = true;
-                removeHandler(ctx, this);
-                if (overflow) {
-                    writeJsonError(gw, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE.code(),
-                            "request_too_large", "Request body exceeds maxBodyBytes " + maxBodyBytes);
-                    result.complete(null);
-                    return;
-                }
-                byte[] rawBody = buffer.size() > 0 ? buffer.toByteArray() : queryParamsToJsonBytes(originalUri);
-                applyFramedRequest(gw, rawBody);
-                installResponseDecoder(gw);
-                forwardAndComplete(gw, chain, result);
-            }
-
-            @Override
-            public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-                if (!finished) {
-                    finished = true;
-                    result.complete(null);
-                }
-                super.channelInactive(ctx);
-            }
-        }
-    }
-
-    private static void forwardAndComplete(
-            GatewayRequestContext gw, FilterChain chain, CompletableFuture<Void> result) {
-        try {
-            CompletableFuture<Void> next = chain.doFilter(gw);
-            if (next == null || (next.isDone() && !next.isCompletedExceptionally())) {
-                result.complete(null);
-                return;
-            }
-            next.whenComplete((ignored, err) -> {
-                if (err != null) {
-                    result.completeExceptionally(err);
-                } else {
-                    result.complete(null);
-                }
-            });
-        } catch (Throwable ex) {
-            result.completeExceptionally(ex);
         }
     }
 

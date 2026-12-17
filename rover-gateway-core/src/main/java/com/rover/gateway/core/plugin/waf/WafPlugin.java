@@ -5,10 +5,13 @@ import com.rover.common.spi.filter.RequestContext;
 import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.filter.GatewayRequestContext;
+import com.rover.gateway.core.proxy.InboundBodyPipe;
 import io.netty.buffer.ByteBuf;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.handler.codec.http.HttpRequest;
+import io.netty.handler.codec.http.HttpUtil;
 import io.netty.util.AsciiString;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
@@ -16,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -148,12 +152,22 @@ public final class WafPlugin implements RoutePlugin {
             }
         }
 
-        if (inspectBody
-                && context instanceof GatewayRequestContext gatewayContext
-                && gatewayContext.getRequest() instanceof FullHttpRequest fullRequest) {
-            WafRule bodyHit = scanBoundedFullBody(fullRequest);
-            if (bodyHit != null) {
-                return handleHit(context, chain, bodyHit, FIELD_BODY);
+        if (inspectBody && context instanceof GatewayRequestContext gatewayContext) {
+            HttpRequest request = gatewayContext.getRequest();
+            if (request instanceof FullHttpRequest fullRequest) {
+                WafRule bodyHit = scanBoundedFullBody(fullRequest);
+                if (bodyHit != null) {
+                    return handleHit(context, chain, bodyHit, FIELD_BODY);
+                }
+            } else if (request != null) {
+                long declaredLength = HttpUtil.getContentLength(request, -1L);
+                boolean hasBody = declaredLength > 0L
+                        || request.headers().contains(HttpHeaderNames.TRANSFER_ENCODING);
+                InboundBodyPipe bodyPipe = gatewayContext.getBodyPipe();
+                if (hasBody && declaredLength <= maxBodyInspectBytes && bodyPipe != null) {
+                    String contentType = request.headers().get(HttpHeaderNames.CONTENT_TYPE);
+                    return inspectStreamingBody(context, chain, bodyPipe, contentType);
+                }
             }
         }
 
@@ -196,6 +210,32 @@ public final class WafPlugin implements RoutePlugin {
         }
         String decoded = content.toString(readerIdx, readable, StandardCharsets.UTF_8);
         return matcher.findFirst(decoded, 0, decoded.length(), maxBodyInspectBytes, true, plusAsSpace);
+    }
+
+    private CompletableFuture<Void> inspectStreamingBody(
+            RequestContext context, FilterChain chain, InboundBodyPipe bodyPipe, String contentType) {
+        return bodyPipe.inspectBytes(maxBodyInspectBytes).handle((rawBytes, error) -> {
+            if (error != null) {
+                Throwable cause = error instanceof CompletionException && error.getCause() != null
+                        ? error.getCause() : error;
+                if (cause instanceof InboundBodyPipe.BodyLimitExceededException) {
+                    // 超出有界检查上限的大分块上传跳过正文扫描，避免阻断合法大文件传输。
+                    return chain.doFilter(context);
+                }
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            if (rawBytes != null && rawBytes.length > 0) {
+                boolean plusAsSpace = contentType != null
+                        && contentType.toLowerCase(Locale.ROOT).startsWith(FORM_URLENCODED);
+                String decoded = new String(rawBytes, StandardCharsets.UTF_8);
+                WafRule bodyHit = matcher.findFirst(
+                        decoded, 0, decoded.length(), maxBodyInspectBytes, true, plusAsSpace);
+                if (bodyHit != null) {
+                    return handleHit(context, chain, bodyHit, FIELD_BODY);
+                }
+            }
+            return chain.doFilter(context);
+        }).thenCompose(stage -> stage);
     }
 
     private static boolean isAllAscii(ByteBuf buf, int offset, int length) {
