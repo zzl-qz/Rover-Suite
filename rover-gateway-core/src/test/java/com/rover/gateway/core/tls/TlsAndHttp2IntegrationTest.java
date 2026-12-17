@@ -295,7 +295,6 @@ class TlsAndHttp2IntegrationTest {
         EventLoopGroup boss = new NioEventLoopGroup(1);
         EventLoopGroup worker = new NioEventLoopGroup(1);
         Channel wsServerChannel = null;
-        int gwPort = freePort();
         GatewayHttpServer gateway = null;
         try {
             SslContext wsSsl = TlsContextFactory.buildServerContext(
@@ -323,6 +322,7 @@ class TlsAndHttp2IntegrationTest {
                     .sync()
                     .channel();
             int wsPort = ((InetSocketAddress) wsServerChannel.localAddress()).getPort();
+            int gwPort = freePort();
 
             gateway = buildGateway(
                     gwPort,

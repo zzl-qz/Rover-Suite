@@ -28,6 +28,7 @@ public final class PollingConfigSyncBus extends AbstractConfigSyncBus {
     private final AtomicLong pollCount = new AtomicLong();
     private final AtomicReference<ScheduledExecutorService> schedulerRef = new AtomicReference<>();
     private final AtomicReference<ScheduledFuture<?>> taskRef = new AtomicReference<>();
+    private volatile Thread workerThread;
 
     public PollingConfigSyncBus(LongSupplier revisionSupplier, ConfigSyncSettings settings) {
         this(revisionSupplier, ConfigSyncEvent.TOPIC_ROUTES, settings);
@@ -53,6 +54,7 @@ public final class PollingConfigSyncBus extends AbstractConfigSyncBus {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "rover-polling-sync-" + nodeId());
             thread.setDaemon(true);
+            workerThread = thread;
             return thread;
         });
         schedulerRef.set(scheduler);
@@ -129,6 +131,13 @@ public final class PollingConfigSyncBus extends AbstractConfigSyncBus {
         ScheduledExecutorService scheduler = schedulerRef.getAndSet(null);
         if (scheduler != null) {
             scheduler.shutdownNow();
+            if (Thread.currentThread() != workerThread) {
+                try {
+                    scheduler.awaitTermination(2L, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
         clearListeners();
     }
