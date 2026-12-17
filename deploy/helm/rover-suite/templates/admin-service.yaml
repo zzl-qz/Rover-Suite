@@ -1,0 +1,23 @@
+{{- if .Values.admin.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rover-suite.admin.fullname" . }}
+  labels:
+    {{- include "rover-suite.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+spec:
+  type: {{ .Values.admin.service.type }}
+  selector:
+    {{- include "rover-suite.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+  ports:
+    - name: http
+      port: {{ .Values.admin.port }}
+      targetPort: http
+      protocol: TCP
+    - name: management
+      port: {{ .Values.admin.managementPort }}
+      targetPort: management
+      protocol: TCP
+{{- end }}

@@ -1,0 +1,192 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rover-suite.fullname" . }}-config
+  labels:
+    {{- include "rover-suite.labels" . | nindent 4 }}
+data:
+  rover-gateway.yml: |
+    rover:
+      gateway:
+        port: {{ .Values.gateway.port }}
+        adminEnabled: {{ .Values.gateway.adminEnabled }}
+        adminToken: "${ROVER_ADMIN_TOKEN}"
+        server:
+          bindHost: {{ .Values.gateway.server.bindHost | quote }}
+          ioTransport: {{ .Values.gateway.server.ioTransport | quote }}
+          workerThreads: {{ .Values.gateway.server.workerThreads }}
+          reusePort: {{ .Values.gateway.server.reusePort }}
+          maxInflight: {{ .Values.gateway.server.maxInflight }}
+          maxContentLengthBytes: {{ .Values.gateway.server.maxContentLengthBytes }}
+          dispatchOnEventLoop: {{ .Values.gateway.server.dispatchOnEventLoop }}
+          idleTimeoutSeconds: {{ .Values.gateway.server.idleTimeoutSeconds }}
+          requestIdleTimeoutSeconds: {{ .Values.gateway.server.requestIdleTimeoutSeconds }}
+          {{- if .Values.gateway.server.trustedProxies }}
+          trustedProxies:
+            {{- toYaml .Values.gateway.server.trustedProxies | nindent 12 }}
+          {{- end }}
+        proxy:
+          outbound: {{ .Values.gateway.proxy.outbound | quote }}
+          connectTimeoutMillis: {{ .Values.gateway.proxy.connectTimeoutMillis }}
+          requestTimeoutMillis: {{ .Values.gateway.proxy.requestTimeoutMillis }}
+          maxConnectionsPerEventLoop: {{ .Values.gateway.proxy.maxConnectionsPerEventLoop }}
+          maxPendingAcquires: {{ .Values.gateway.proxy.maxPendingAcquires }}
+          idleTimeoutSeconds: {{ .Values.gateway.proxy.idleTimeoutSeconds }}
+        tls:
+          enabled: {{ .Values.gateway.tls.enabled }}
+          {{- if .Values.gateway.tls.enabled }}
+          certPath: "/etc/rover/certs/{{ .Values.gateway.tls.certFile }}"
+          keyPath: "/etc/rover/certs/{{ .Values.gateway.tls.keyFile }}"
+          http2Enabled: {{ .Values.gateway.tls.http2Enabled }}
+          protocols:
+            {{- toYaml .Values.gateway.tls.protocols | nindent 12 }}
+          clientAuth: {{ .Values.gateway.tls.clientAuth | quote }}
+          {{- if .Values.gateway.tls.trustCertSecretName }}
+          trustCertPath: "/etc/rover/trust/{{ .Values.gateway.tls.trustCertFile }}"
+          {{- end }}
+          forwardClientCertHeaders: {{ .Values.gateway.tls.forwardClientCertHeaders }}
+          {{- end }}
+          outboundInsecureSkipVerify: {{ .Values.gateway.tls.outboundInsecureSkipVerify }}
+          {{- if .Values.gateway.tls.outboundTrustCertSecretName }}
+          outboundTrustCertPath: "/etc/rover/outbound-trust/{{ .Values.gateway.tls.outboundTrustCertFile }}"
+          {{- end }}
+          {{- if .Values.gateway.tls.outboundClientSecretName }}
+          outboundCertPath: "/etc/rover/outbound-client/{{ .Values.gateway.tls.outboundCertFile }}"
+          outboundKeyPath: "/etc/rover/outbound-client/{{ .Values.gateway.tls.outboundKeyFile }}"
+          {{- end }}
+        healthCheck:
+          enabled: {{ .Values.gateway.healthCheck.enabled }}
+          type: {{ .Values.gateway.healthCheck.type | quote }}
+          httpPath: {{ .Values.gateway.healthCheck.httpPath | quote }}
+          intervalMillis: {{ .Values.gateway.healthCheck.intervalMillis }}
+          timeoutMillis: {{ .Values.gateway.healthCheck.timeoutMillis }}
+          unhealthyThreshold: {{ .Values.gateway.healthCheck.unhealthyThreshold }}
+          healthyThreshold: {{ .Values.gateway.healthCheck.healthyThreshold }}
+        otlp:
+          enabled: {{ .Values.gateway.otlp.enabled }}
+          endpoint: {{ .Values.gateway.otlp.endpoint | quote }}
+          serviceName: {{ .Values.gateway.otlp.serviceName | quote }}
+          batchSize: {{ .Values.gateway.otlp.batchSize }}
+          flushIntervalMillis: {{ .Values.gateway.otlp.flushIntervalMillis }}
+        metrics:
+          enabled: {{ .Values.gateway.metrics.enabled }}
+          windowSeconds: {{ .Values.gateway.metrics.windowSeconds }}
+        discovery:
+          {{- if .Values.nameserver.enabled }}
+          type: nameserver
+          nameserver:
+            address: "{{ include "rover-suite.nameserver.fullname" . }}:{{ .Values.nameserver.port }}"
+            token: "${ROVER_PROTOCOL_TOKEN}"
+            reconcileIntervalMs: 30000
+          {{- else }}
+          type: static
+          {{- end }}
+        storage:
+          type: {{ .Values.gateway.storage.type | quote }}
+          {{- if eq .Values.gateway.storage.type "sqlite" }}
+          path: {{ .Values.gateway.storage.sqlite.path | quote }}
+          {{- else }}
+          url: {{ .Values.gateway.storage.external.url | quote }}
+          username: {{ .Values.gateway.storage.external.username | quote }}
+          password: "${ROVER_GATEWAY_DB_PASSWORD}"
+          maxPoolSize: {{ .Values.gateway.storage.external.maxPoolSize }}
+          {{- end }}
+        {{- if .Values.gateway.redis.enabled }}
+        redis:
+          enabled: true
+          host: {{ .Values.gateway.redis.host | quote }}
+          port: {{ .Values.gateway.redis.port }}
+          database: {{ .Values.gateway.redis.database }}
+          {{- if .Values.gateway.redis.username }}
+          username: {{ .Values.gateway.redis.username | quote }}
+          {{- end }}
+          password: "${ROVER_REDIS_PASSWORD}"
+          timeoutMs: {{ .Values.gateway.redis.timeoutMs }}
+          poolSize: {{ .Values.gateway.redis.poolSize }}
+          clusterSyncChannel: {{ .Values.gateway.redis.clusterSyncChannel | quote }}
+        pluginConfigs:
+          cluster-rate-limit:
+            rate-limit:
+              policy: redis
+              algorithm: sliding_window
+              key: ip
+              limit: 1000
+              windowSeconds: 60
+              redisHost: {{ .Values.gateway.redis.host | quote }}
+              redisPort: {{ .Values.gateway.redis.port }}
+              redisDatabase: {{ .Values.gateway.redis.database }}
+              {{- if .Values.gateway.redis.username }}
+              redisUsername: {{ .Values.gateway.redis.username | quote }}
+              {{- end }}
+              redisPassword: "${ROVER_REDIS_PASSWORD}"
+              redisTimeoutMs: {{ .Values.gateway.redis.timeoutMs }}
+              redisPoolSize: {{ .Values.gateway.redis.poolSize }}
+              redisKeyPrefix: {{ .Values.gateway.redis.keyPrefix | quote }}
+        {{- end }}
+        {{- if .Values.gateway.k8sSync.enabled }}
+        k8sSync:
+          enabled: true
+          namespace: {{ .Values.gateway.k8sSync.namespace | quote }}
+          ingressClassName: {{ .Values.gateway.k8sSync.ingressClassName | quote }}
+          {{- if .Values.gateway.k8sSync.gatewayName }}
+          gatewayName: {{ .Values.gateway.k8sSync.gatewayName | quote }}
+          {{- end }}
+          watchIngress: {{ .Values.gateway.k8sSync.watchIngress }}
+          watchHttpRoute: {{ .Values.gateway.k8sSync.watchHttpRoute }}
+          clusterDomain: {{ .Values.gateway.k8sSync.clusterDomain | quote }}
+        {{- end }}
+        routes:
+          {{- if .Values.gateway.extraRoutes }}
+          {{- toYaml .Values.gateway.extraRoutes | nindent 10 }}
+          {{- else }}
+          []
+          {{- end }}
+
+  rover-nameserver.yml: |
+    rover:
+      nameserver:
+        port: {{ .Values.nameserver.port }}
+        bindHost: "0.0.0.0"
+        managePort: {{ .Values.nameserver.managePort }}
+        manageBindHost: "0.0.0.0"
+        token: "${ROVER_PROTOCOL_TOKEN}"
+        adminToken: "${ROVER_ADMIN_TOKEN}"
+        clientApiEnabled: {{ .Values.nameserver.clientApiEnabled }}
+        pushEnabled: {{ .Values.nameserver.pushEnabled }}
+        heartbeatTimeoutMillis: {{ .Values.nameserver.heartbeatTimeoutMillis }}
+        healthCheckIntervalMillis: {{ .Values.nameserver.healthCheckIntervalMillis }}
+        instanceExpireMillis: {{ .Values.nameserver.instanceExpireMillis }}
+
+  application.yml: |
+    server:
+      port: {{ .Values.admin.port }}
+    spring:
+      application:
+        name: rover-admin
+    rover:
+      admin:
+        gateway-url: "{{ if .Values.gateway.tls.enabled }}https{{ else }}http{{ end }}://{{ include "rover-suite.gateway.fullname" . }}:{{ if .Values.gateway.tls.enabled }}{{ .Values.gateway.service.httpsPort }}{{ else }}{{ .Values.gateway.service.port }}{{ end }}"
+        nameserver-manage-url: "http://{{ include "rover-suite.nameserver.fullname" . }}:{{ .Values.nameserver.managePort }}"
+        admin-token: "${ROVER_ADMIN_TOKEN}"
+        storage:
+          type: {{ .Values.admin.storage.type | quote }}
+          {{- if eq .Values.admin.storage.type "sqlite" }}
+          path: {{ .Values.admin.storage.sqlite.path | quote }}
+          {{- else }}
+          url: {{ .Values.admin.storage.external.url | quote }}
+          username: {{ .Values.admin.storage.external.username | quote }}
+          password: "${ROVER_ADMIN_DB_PASSWORD}"
+          max-pool-size: {{ .Values.admin.storage.external.maxPoolSize }}
+          {{- end }}
+    management:
+      server:
+        address: "0.0.0.0"
+        port: {{ .Values.admin.managementPort }}
+      endpoints:
+        web:
+          exposure:
+            include: health,info,prometheus
+      metrics:
+        export:
+          prometheus:
+            enabled: true

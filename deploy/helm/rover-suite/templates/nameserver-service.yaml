@@ -1,0 +1,23 @@
+{{- if .Values.nameserver.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rover-suite.nameserver.fullname" . }}
+  labels:
+    {{- include "rover-suite.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nameserver
+spec:
+  type: {{ .Values.nameserver.service.type }}
+  selector:
+    {{- include "rover-suite.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: nameserver
+  ports:
+    - name: protocol
+      port: {{ .Values.nameserver.port }}
+      targetPort: protocol
+      protocol: TCP
+    - name: manage
+      port: {{ .Values.nameserver.managePort }}
+      targetPort: manage
+      protocol: TCP
+{{- end }}

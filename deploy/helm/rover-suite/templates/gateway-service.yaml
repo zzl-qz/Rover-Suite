@@ -1,0 +1,23 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rover-suite.gateway.fullname" . }}
+  labels:
+    {{- include "rover-suite.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+  {{- with .Values.gateway.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.gateway.service.type }}
+  selector:
+    {{- include "rover-suite.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+  ports:
+    - name: {{ if .Values.gateway.tls.enabled }}https{{ else }}http{{ end }}
+      port: {{ if .Values.gateway.tls.enabled }}{{ .Values.gateway.service.httpsPort }}{{ else }}{{ .Values.gateway.service.port }}{{ end }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

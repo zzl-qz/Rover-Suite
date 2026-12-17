@@ -1,0 +1,353 @@
+# Default production-ready values for rover-suite.
+# Override secrets, external DB credentials, and image repositories before deploying.
+
+global:
+  imagePullSecrets: []
+  # Enable strict security checks (disallows blank tokens / weak defaults at startup)
+  strictSecurity: true
+  # Shared tokens across Gateway, Nameserver, and Admin.
+  # For production, prefer referencing an existing Kubernetes Secret via existingSecretName.
+  auth:
+    existingSecretName: ""
+    adminTokenKey: "admin-token"
+    protocolTokenKey: "protocol-token"
+    adminToken: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
+    protocolToken: "REPLACE_WITH_LONG_PROTOCOL_TOKEN"
+
+# ---------------------------------------------------------------------------
+# Rover Gateway (Data Plane)
+# ---------------------------------------------------------------------------
+gateway:
+  enabled: true
+  replicaCount: 2
+
+  image:
+    repository: ghcr.io/rover-suite/rover-gateway
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+
+  port: 8080
+  adminEnabled: true
+
+  service:
+    type: LoadBalancer
+    port: 80
+    httpsPort: 443
+    annotations: {}
+
+  server:
+    bindHost: "0.0.0.0"
+    # auto (Linux Epoll + BoringSSL), epoll, nio
+    ioTransport: "auto"
+    # 0 = auto min(max(2, CPU), 16)
+    workerThreads: 0
+    # Linux SO_REUSEPORT multi-acceptor optimization
+    reusePort: true
+    # 0 = auto max(64, CPU * 8)
+    maxInflight: 0
+    maxContentLengthBytes: 1048576
+    dispatchOnEventLoop: false
+    idleTimeoutSeconds: 60
+    requestIdleTimeoutSeconds: 30
+    trustedProxies: []
+
+  proxy:
+    outbound: "netty"
+    connectTimeoutMillis: 3000
+    requestTimeoutMillis: 30000
+    maxConnectionsPerEventLoop: 64
+    maxPendingAcquires: 256
+    idleTimeoutSeconds: 60
+
+  # Inbound TLS / HTTP/2 ALPN / mTLS & Outbound mTLS
+  tls:
+    enabled: false
+    # Kubernetes TLS Secret containing tls.crt and tls.key
+    secretName: ""
+    certFile: "tls.crt"
+    keyFile: "tls.key"
+    http2Enabled: true
+    protocols:
+      - TLSv1.3
+      - TLSv1.2
+    # Inbound mTLS clientAuth: NONE | OPTIONAL | REQUIRE
+    clientAuth: "NONE"
+    # Optional Secret containing ca.crt for verifying client certificates (inbound mTLS)
+    trustCertSecretName: ""
+    trustCertFile: "ca.crt"
+    forwardClientCertHeaders: true
+    # Optional Secret containing outbound CA & client cert/key for upstream mTLS
+    outboundTrustCertSecretName: ""
+    outboundTrustCertFile: "ca.crt"
+    outboundClientSecretName: ""
+    outboundCertFile: "tls.crt"
+    outboundKeyFile: "tls.key"
+    outboundInsecureSkipVerify: false
+
+  # Persistent storage for route overlays, operations, and instance isolations.
+  # Use sqlite (with PVC, single-replica) or mysql/postgresql (recommended for multi-replica HA).
+  storage:
+    # sqlite | mysql | postgresql
+    type: "sqlite"
+    sqlite:
+      path: "/app/data/rover-gateway.db"
+      persistence:
+        enabled: true
+        existingClaim: ""
+        storageClassName: ""
+        accessMode: ReadWriteOnce
+        size: 1Gi
+    external:
+      # Example MySQL: jdbc:mysql://mysql.db.svc.cluster.local:3306/rover_gateway?useSSL=true&serverTimezone=UTC
+      # Example PG:    jdbc:postgresql://postgres.db.svc.cluster.local:5432/rover_gateway
+      url: ""
+      username: "rover"
+      password: ""
+      existingSecretName: ""
+      passwordKey: "db-password"
+      maxPoolSize: 10
+
+  # Redis cluster sync & distributed cluster rate limiting (zero-dep Netty RESP client)
+  redis:
+    enabled: false
+    host: "redis-master.redis.svc.cluster.local"
+    port: 6379
+    database: 0
+    username: ""
+    password: ""
+    existingSecretName: ""
+    passwordKey: "redis-password"
+    timeoutMs: 1500
+    poolSize: 8
+    keyPrefix: "rover:rl:"
+    clusterSyncChannel: "rover:cluster:sync"
+
+  # Kubernetes Ingress & Gateway API HTTPRoute dynamic sync adapter (RBAC + config)
+  k8sSync:
+    enabled: false
+    namespace: "*"
+    ingressClassName: "rover"
+    gatewayName: ""
+    watchIngress: true
+    watchHttpRoute: true
+    clusterDomain: "cluster.local"
+
+  # Active upstream health checks
+  healthCheck:
+    enabled: false
+    type: "tcp"
+    httpPath: "/health"
+    intervalMillis: 5000
+    timeoutMillis: 1500
+    unhealthyThreshold: 3
+    healthyThreshold: 2
+
+  # Lightweight OTLP/HTTP JSON trace export
+  otlp:
+    enabled: false
+    endpoint: "http://otel-collector.observability.svc.cluster.local:4318/v1/traces"
+    serviceName: "rover-gateway"
+    batchSize: 128
+    flushIntervalMillis: 2000
+
+  # JVM memory & GC tuning
+  jvm:
+    # g1 (JDK 17+ default) | zgc-generational (requires JDK 21+ runtime image) | zgc (JDK 17 ZGC)
+    gcMode: "g1"
+    xms: "512m"
+    xmx: "1024m"
+    maxDirectMemorySize: "512m"
+    extraOpts: ""
+
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "768Mi"
+    limits:
+      cpu: "2000m"
+      memory: "2Gi"
+
+  # Probes: /healthz (liveness/startup) and /readyz (readiness + graceful drain 503)
+  probes:
+    startup:
+      path: "/healthz"
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      failureThreshold: 12
+    liveness:
+      path: "/healthz"
+      initialDelaySeconds: 15
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      path: "/readyz"
+      initialDelaySeconds: 10
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+  terminationGracePeriodSeconds: 35
+  preStopSleepSeconds: 5
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+    # maxUnavailable: ""
+
+  metrics:
+    enabled: true
+    windowSeconds: 300
+    scrapeAnnotations: true
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  extraRoutes: []
+
+# ---------------------------------------------------------------------------
+# Rover Nameserver (Service Discovery & Registry)
+# ---------------------------------------------------------------------------
+nameserver:
+  enabled: true
+  replicaCount: 1
+
+  image:
+    repository: ghcr.io/rover-suite/rover-nameserver
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+
+  port: 8888
+  managePort: 8889
+  clientApiEnabled: false
+  pushEnabled: true
+  heartbeatTimeoutMillis: 15000
+  healthCheckIntervalMillis: 5000
+  instanceExpireMillis: 30000
+
+  service:
+    type: ClusterIP
+
+  jvm:
+    xms: "256m"
+    xmx: "512m"
+    extraOpts: ""
+
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "384Mi"
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# ---------------------------------------------------------------------------
+# Rover Admin (Control Plane & Operations Console)
+# ---------------------------------------------------------------------------
+admin:
+  enabled: true
+  replicaCount: 1
+
+  image:
+    repository: ghcr.io/rover-suite/rover-admin
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+
+  port: 9090
+  managementPort: 9091
+
+  service:
+    type: ClusterIP
+
+  storage:
+    # sqlite | mysql | postgresql
+    type: "sqlite"
+    sqlite:
+      path: "/app/data/rover-admin"
+      persistence:
+        enabled: true
+        existingClaim: ""
+        storageClassName: ""
+        accessMode: ReadWriteOnce
+        size: 2Gi
+    external:
+      url: ""
+      username: "rover"
+      password: ""
+      existingSecretName: ""
+      passwordKey: "db-password"
+      maxPoolSize: 10
+
+  jvm:
+    xms: "256m"
+    xmx: "512m"
+    extraOpts: ""
+
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

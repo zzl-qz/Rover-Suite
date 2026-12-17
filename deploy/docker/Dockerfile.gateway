@@ -1,11 +1,68 @@
-FROM maven:3.9-eclipse-temurin-17 AS build
-WORKDIR /src
-COPY . .
-RUN mvn -pl rover-gateway-bootstrap -am -DskipTests package
+# syntax=docker/dockerfile:1.7
+# Multi-architecture production Dockerfile for Rover Gateway (linux/amd64 + linux/arm64)
+#
+# Build examples:
+#   # Default JDK 17 JRE (G1GC + native Netty Epoll + BoringSSL):
+#   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile.gateway -t rover-gateway:latest .
+#
+#   # Optional Generational ZGC on JDK 21 JRE (Java 17 bytecode runs natively on JRE 21):
+#   docker buildx build --platform linux/amd64,linux/arm64 \
+#     --build-arg RUNTIME_IMAGE=eclipse-temurin:21-jre-jammy \
+#     -f deploy/docker/Dockerfile.gateway -t rover-gateway:zgc .
+#   docker run -e JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -XX:+UseZGC -XX:+ZGenerational -Dio.netty.tryReflectionSetAccessible=true" rover-gateway:zgc
 
-FROM eclipse-temurin:17-jre
+ARG RUNTIME_IMAGE=eclipse-temurin:17-jre-jammy
+
+FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-17 AS build
+WORKDIR /src
+
+# Copy full workspace and package shaded rover-gateway-bootstrap/target/app.jar
+# (retains META-INF/native/* for both linux-x86_64 and linux-aarch_64 Epoll & BoringSSL).
+COPY . .
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -B -pl rover-gateway-bootstrap -am -DskipTests package
+
+FROM ${RUNTIME_IMAGE} AS runtime
+ARG TARGETARCH
+LABEL org.opencontainers.image.title="Rover Gateway" \
+      org.opencontainers.image.description="High-performance Netty API Gateway with native Epoll and BoringSSL" \
+      org.opencontainers.image.source="https://github.com/rover-suite/rover-suite"
+
+# glibc-based Ubuntu Jammy runtime with minimal dependencies for BoringSSL native libs, TLS truststore, and HEALTHCHECK
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libstdc++6 \
+        tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 1000 rover \
+    && useradd --system --uid 1000 --gid rover --home-dir /app --shell /usr/sbin/nologin rover
+
 WORKDIR /app
-COPY --from=build /src/rover-gateway-bootstrap/target/app.jar app.jar
-COPY deploy/docker/config/rover-gateway.yml config/rover-gateway.yml
-EXPOSE 80
-ENTRYPOINT ["java", "-jar", "app.jar"]
+
+# Prepare runtime directories writable by non-root user (compatible with readOnlyRootFilesystem + /tmp emptyDir)
+RUN mkdir -p /app/config /app/data /app/logs /app/plugins \
+    && chown -R rover:rover /app
+
+COPY --from=build --chown=rover:rover /src/rover-gateway-bootstrap/target/app.jar /app/app.jar
+COPY --chown=rover:rover deploy/docker/config/rover-gateway.yml /app/config/rover-gateway.yml
+
+# Default G1GC container-tuned JVM flags.
+# To enable ZGC on JDK 17: override JAVA_OPTS with "-XX:+UseZGC".
+# To enable Generational ZGC on JDK 21+: build with RUNTIME_IMAGE=eclipse-temurin:21-jre-jammy
+# and override JAVA_OPTS with "-XX:+UseZGC -XX:+ZGenerational".
+ENV ROVER_GATEWAY_PORT=80 \
+    ROVER_GATEWAY_TLS_ENABLED=false \
+    JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:+ExitOnOutOfMemoryError -Dio.netty.tryReflectionSetAccessible=true -Djava.io.tmpdir=/tmp" \
+    EXTRA_JAVA_OPTS=""
+
+USER 1000:1000
+
+EXPOSE 80 443 8080
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
+    CMD sh -c 'if [ "${ROVER_GATEWAY_TLS_ENABLED}" = "true" ]; then curl -kfsS "https://127.0.0.1:${ROVER_GATEWAY_PORT}/healthz" >/dev/null; else curl -fsS "http://127.0.0.1:${ROVER_GATEWAY_PORT}/healthz" >/dev/null; fi'
+
+# Use exec so Java runs as PID 1 and receives SIGTERM directly for graceful /readyz drain
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS $EXTRA_JAVA_OPTS -jar /app/app.jar \"$@\"", "--"]

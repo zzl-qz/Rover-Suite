@@ -1,0 +1,121 @@
+{{- if .Values.admin.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rover-suite.admin.fullname" . }}
+  labels:
+    {{- include "rover-suite.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+spec:
+  replicas: {{ .Values.admin.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "rover-suite.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: admin
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      labels:
+        {{- include "rover-suite.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: admin
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.admin.podSecurityContext | nindent 8 }}
+      containers:
+        - name: admin
+          image: "{{ .Values.admin.image.repository }}:{{ .Values.admin.image.tag }}"
+          imagePullPolicy: {{ .Values.admin.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.admin.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.admin.port }}
+              protocol: TCP
+            - name: management
+              containerPort: {{ .Values.admin.managementPort }}
+              protocol: TCP
+          env:
+            - name: ROVER_STRICT_SECURITY
+              value: {{ .Values.global.strictSecurity | quote }}
+            - name: JAVA_OPTS
+              value: "-XX:+UseContainerSupport -Xms{{ .Values.admin.jvm.xms }} -Xmx{{ .Values.admin.jvm.xmx }} -XX:+UseG1GC -Djava.io.tmpdir=/tmp {{ .Values.admin.jvm.extraOpts }}"
+            - name: ROVER_ADMIN_TOKEN
+              {{- if .Values.global.auth.existingSecretName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.global.auth.existingSecretName }}
+                  key: {{ .Values.global.auth.adminTokenKey }}
+              {{- else }}
+              value: {{ .Values.global.auth.adminToken | quote }}
+              {{- end }}
+            {{- if ne .Values.admin.storage.type "sqlite" }}
+            - name: ROVER_ADMIN_DB_PASSWORD
+              {{- if .Values.admin.storage.external.existingSecretName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.admin.storage.external.existingSecretName }}
+                  key: {{ .Values.admin.storage.external.passwordKey }}
+              {{- else }}
+              value: {{ .Values.admin.storage.external.password | quote }}
+              {{- end }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: management
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: management
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.admin.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /app/config/application.yml
+              subPath: application.yml
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq .Values.admin.storage.type "sqlite" }}
+            - name: data
+              mountPath: /app/data
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "rover-suite.fullname" . }}-config
+        - name: tmp
+          emptyDir: {}
+        {{- if eq .Values.admin.storage.type "sqlite" }}
+        - name: data
+          {{- if .Values.admin.storage.sqlite.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" (include "rover-suite.admin.fullname" .)) .Values.admin.storage.sqlite.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+      {{- with .Values.admin.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.admin.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.admin.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

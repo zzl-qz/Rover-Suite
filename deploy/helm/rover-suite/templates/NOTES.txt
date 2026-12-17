@@ -1,0 +1,19 @@
+Rover-Suite has been deployed to namespace "{{ .Release.Namespace }}".
+
+1. Gateway Service:
+   kubectl -n {{ .Release.Namespace }} get svc {{ include "rover-suite.gateway.fullname" . }}
+
+2. Verify Gateway health & readiness probes:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rover-suite.gateway.fullname" . }} 8080:{{ if .Values.gateway.tls.enabled }}{{ .Values.gateway.service.httpsPort }}{{ else }}{{ .Values.gateway.service.port }}{{ end }}
+   curl -i http://127.0.0.1:8080/healthz
+   curl -i http://127.0.0.1:8080/readyz
+
+3. Access Admin Console (internal ClusterIP by default):
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rover-suite.admin.fullname" . }} 9090:{{ .Values.admin.port }}
+   Open http://127.0.0.1:9090
+
+{{- if and (eq .Values.gateway.storage.type "sqlite") (or .Values.gateway.autoscaling.enabled (gt (int .Values.gateway.replicaCount) 1)) }}
+
+WARNING: Gateway is configured with SQLite storage while replicaCount > 1 or HPA is enabled.
+For multi-replica production HA, switch gateway.storage.type to "mysql" or "postgresql".
+{{- end }}

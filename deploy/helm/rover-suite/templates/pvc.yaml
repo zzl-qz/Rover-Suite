@@ -1,0 +1,37 @@
+{{- if and .Values.gateway.enabled (eq .Values.gateway.storage.type "sqlite") .Values.gateway.storage.sqlite.persistence.enabled (not .Values.gateway.storage.sqlite.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rover-suite.gateway.fullname" . }}-data
+  labels:
+    {{- include "rover-suite.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  accessModes:
+    - {{ .Values.gateway.storage.sqlite.persistence.accessMode }}
+  {{- if .Values.gateway.storage.sqlite.persistence.storageClassName }}
+  storageClassName: {{ .Values.gateway.storage.sqlite.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.gateway.storage.sqlite.persistence.size }}
+{{- end }}
+---
+{{- if and .Values.admin.enabled (eq .Values.admin.storage.type "sqlite") .Values.admin.storage.sqlite.persistence.enabled (not .Values.admin.storage.sqlite.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rover-suite.admin.fullname" . }}-data
+  labels:
+    {{- include "rover-suite.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+spec:
+  accessModes:
+    - {{ .Values.admin.storage.sqlite.persistence.accessMode }}
+  {{- if .Values.admin.storage.sqlite.persistence.storageClassName }}
+  storageClassName: {{ .Values.admin.storage.sqlite.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.admin.storage.sqlite.persistence.size }}
+{{- end }}

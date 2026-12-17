@@ -1,0 +1,104 @@
+{{- if .Values.nameserver.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rover-suite.nameserver.fullname" . }}
+  labels:
+    {{- include "rover-suite.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nameserver
+spec:
+  replicas: {{ .Values.nameserver.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "rover-suite.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: nameserver
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      labels:
+        {{- include "rover-suite.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: nameserver
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.nameserver.podSecurityContext | nindent 8 }}
+      containers:
+        - name: nameserver
+          image: "{{ .Values.nameserver.image.repository }}:{{ .Values.nameserver.image.tag }}"
+          imagePullPolicy: {{ .Values.nameserver.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.nameserver.securityContext | nindent 12 }}
+          ports:
+            - name: protocol
+              containerPort: {{ .Values.nameserver.port }}
+              protocol: TCP
+            - name: manage
+              containerPort: {{ .Values.nameserver.managePort }}
+              protocol: TCP
+          env:
+            - name: ROVER_STRICT_SECURITY
+              value: {{ .Values.global.strictSecurity | quote }}
+            - name: JAVA_OPTS
+              value: "-XX:+UseContainerSupport -Xms{{ .Values.nameserver.jvm.xms }} -Xmx{{ .Values.nameserver.jvm.xmx }} -XX:+UseG1GC -Djava.io.tmpdir=/tmp {{ .Values.nameserver.jvm.extraOpts }}"
+            - name: ROVER_ADMIN_TOKEN
+              {{- if .Values.global.auth.existingSecretName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.global.auth.existingSecretName }}
+                  key: {{ .Values.global.auth.adminTokenKey }}
+              {{- else }}
+              value: {{ .Values.global.auth.adminToken | quote }}
+              {{- end }}
+            - name: ROVER_PROTOCOL_TOKEN
+              {{- if .Values.global.auth.existingSecretName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.global.auth.existingSecretName }}
+                  key: {{ .Values.global.auth.protocolTokenKey }}
+              {{- else }}
+              value: {{ .Values.global.auth.protocolToken | quote }}
+              {{- end }}
+          livenessProbe:
+            tcpSocket:
+              port: protocol
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            tcpSocket:
+              port: manage
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.nameserver.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /app/config/rover-nameserver.yml
+              subPath: rover-nameserver.yml
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "rover-suite.fullname" . }}-config
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nameserver.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nameserver.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nameserver.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

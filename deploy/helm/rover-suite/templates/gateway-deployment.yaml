@@ -1,0 +1,221 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rover-suite.gateway.fullname" . }}
+  labels:
+    {{- include "rover-suite.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  {{- if not .Values.gateway.autoscaling.enabled }}
+  replicas: {{ .Values.gateway.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "rover-suite.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: gateway
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and .Values.gateway.metrics.enabled .Values.gateway.metrics.scrapeAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/_manage/prometheus"
+        prometheus.io/port: {{ .Values.gateway.port | quote }}
+        {{- end }}
+        {{- with .Values.gateway.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "rover-suite.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: gateway
+    spec:
+      serviceAccountName: {{ include "rover-suite.gateway.serviceAccountName" . }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.gateway.podSecurityContext | nindent 8 }}
+      containers:
+        - name: gateway
+          image: "{{ .Values.gateway.image.repository }}:{{ .Values.gateway.image.tag }}"
+          imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.gateway.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.gateway.port }}
+              protocol: TCP
+          env:
+            - name: ROVER_GATEWAY_PORT
+              value: {{ .Values.gateway.port | quote }}
+            - name: ROVER_STRICT_SECURITY
+              value: {{ .Values.global.strictSecurity | quote }}
+            - name: JAVA_OPTS
+              value: {{ include "rover-suite.gateway.javaOpts" . | quote }}
+            - name: ROVER_ADMIN_TOKEN
+              {{- if .Values.global.auth.existingSecretName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.global.auth.existingSecretName }}
+                  key: {{ .Values.global.auth.adminTokenKey }}
+              {{- else }}
+              value: {{ .Values.global.auth.adminToken | quote }}
+              {{- end }}
+            - name: ROVER_PROTOCOL_TOKEN
+              {{- if .Values.global.auth.existingSecretName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.global.auth.existingSecretName }}
+                  key: {{ .Values.global.auth.protocolTokenKey }}
+              {{- else }}
+              value: {{ .Values.global.auth.protocolToken | quote }}
+              {{- end }}
+            {{- if ne .Values.gateway.storage.type "sqlite" }}
+            - name: ROVER_GATEWAY_DB_PASSWORD
+              {{- if .Values.gateway.storage.external.existingSecretName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.storage.external.existingSecretName }}
+                  key: {{ .Values.gateway.storage.external.passwordKey }}
+              {{- else }}
+              value: {{ .Values.gateway.storage.external.password | quote }}
+              {{- end }}
+            {{- end }}
+            {{- if .Values.gateway.redis.enabled }}
+            - name: ROVER_REDIS_PASSWORD
+              {{- if .Values.gateway.redis.existingSecretName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.redis.existingSecretName }}
+                  key: {{ .Values.gateway.redis.passwordKey }}
+              {{- else }}
+              value: {{ .Values.gateway.redis.password | quote }}
+              {{- end }}
+            {{- end }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep {{ .Values.gateway.preStopSleepSeconds }}"]
+          startupProbe:
+            httpGet:
+              path: {{ .Values.gateway.probes.startup.path }}
+              port: http
+              scheme: {{ include "rover-suite.gateway.probeScheme" . }}
+            initialDelaySeconds: {{ .Values.gateway.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ .Values.gateway.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.gateway.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.gateway.probes.liveness.path }}
+              port: http
+              scheme: {{ include "rover-suite.gateway.probeScheme" . }}
+            initialDelaySeconds: {{ .Values.gateway.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.gateway.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.gateway.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.gateway.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.gateway.probes.readiness.path }}
+              port: http
+              scheme: {{ include "rover-suite.gateway.probeScheme" . }}
+            initialDelaySeconds: {{ .Values.gateway.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.gateway.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.gateway.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.gateway.probes.readiness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /app/config/rover-gateway.yml
+              subPath: rover-gateway.yml
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
+            {{- if eq .Values.gateway.storage.type "sqlite" }}
+            - name: data
+              mountPath: /app/data
+            {{- end }}
+            {{- if and .Values.gateway.tls.enabled .Values.gateway.tls.secretName }}
+            - name: tls-certs
+              mountPath: /etc/rover/certs
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateway.tls.trustCertSecretName }}
+            - name: tls-trust
+              mountPath: /etc/rover/trust
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateway.tls.outboundTrustCertSecretName }}
+            - name: tls-outbound-trust
+              mountPath: /etc/rover/outbound-trust
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateway.tls.outboundClientSecretName }}
+            - name: tls-outbound-client
+              mountPath: /etc/rover/outbound-client
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "rover-suite.fullname" . }}-config
+        - name: tmp
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+        {{- if eq .Values.gateway.storage.type "sqlite" }}
+        - name: data
+          {{- if .Values.gateway.storage.sqlite.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" (include "rover-suite.gateway.fullname" .)) .Values.gateway.storage.sqlite.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+        {{- if and .Values.gateway.tls.enabled .Values.gateway.tls.secretName }}
+        - name: tls-certs
+          secret:
+            secretName: {{ .Values.gateway.tls.secretName }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if .Values.gateway.tls.trustCertSecretName }}
+        - name: tls-trust
+          secret:
+            secretName: {{ .Values.gateway.tls.trustCertSecretName }}
+            defaultMode: 0444
+        {{- end }}
+        {{- if .Values.gateway.tls.outboundTrustCertSecretName }}
+        - name: tls-outbound-trust
+          secret:
+            secretName: {{ .Values.gateway.tls.outboundTrustCertSecretName }}
+            defaultMode: 0444
+        {{- end }}
+        {{- if .Values.gateway.tls.outboundClientSecretName }}
+        - name: tls-outbound-client
+          secret:
+            secretName: {{ .Values.gateway.tls.outboundClientSecretName }}
+            defaultMode: 0400
+        {{- end }}
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

@@ -1,0 +1,166 @@
+# Prometheus Alerting Rules for Rover Gateway
+# Aligned strictly with real metrics exported by MetricsExporter (/_manage/prometheus).
+groups:
+  - name: rover-gateway-availability
+    interval: 30s
+    rules:
+      - alert: RoverGatewayInstanceDown
+        expr: up{job=~".*rover-gateway.*"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway instance {{ $labels.instance }} is down"
+          description: "Prometheus failed to scrape {{ $labels.instance }} for more than 1 minute. Verify pod health (/healthz, /readyz) and container logs."
+
+      - alert: RoverGatewayDiscoveryDisconnected
+        expr: rover_gateway_discovery_connected == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway {{ $labels.instance }} disconnected from service discovery"
+          description: "Service discovery has been disconnected for 2 minutes. Upstream topology updates are stalled; inspect Nameserver/Nacos connectivity."
+
+  - name: rover-gateway-traffic-errors
+    interval: 30s
+    rules:
+      - alert: RoverGatewayHigh5xxErrorRate
+        expr: |
+          (
+            sum by (instance) (rate(rover_gateway_requests_total{status="5xx"}[5m]))
+            /
+            clamp_min(sum by (instance) (rate(rover_gateway_requests_total{status="all"}[5m])), 1e-6)
+          ) > 0.01
+          and sum by (instance) (rate(rover_gateway_requests_total{status="all"}[5m])) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway {{ $labels.instance }} 5xx error rate > 1%"
+          description: "5xx ratio is {{ $value | humanizePercentage }} over the last 5m. Inspect upstream health and /_manage/traces?error=true."
+
+      - alert: RoverGatewayCritical5xxErrorRate
+        expr: |
+          (
+            sum by (instance) (rate(rover_gateway_requests_total{status="5xx"}[5m]))
+            /
+            clamp_min(sum by (instance) (rate(rover_gateway_requests_total{status="all"}[5m])), 1e-6)
+          ) > 0.05
+          and sum by (instance) (rate(rover_gateway_requests_total{status="all"}[5m])) > 5
+        for: 1m
+        labels:
+          severity: critical
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway {{ $labels.instance }} 5xx error rate > 5%"
+          description: "Critical 5xx ratio ({{ $value | humanizePercentage }}) sustained for 1 minute on {{ $labels.instance }}."
+
+      - alert: RoverGatewayRouteHighErrorRate
+        expr: rover_gateway_route_error_rate > 0.05 and rover_gateway_route_window_requests > 20
+        for: 2m
+        labels:
+          severity: warning
+          component: rover-gateway
+        annotations:
+          summary: "Route {{ $labels.route }} error rate > 5% on {{ $labels.instance }}"
+          description: "Route {{ $labels.route }} has {{ $value | humanizePercentage }} 5xx rate in the active metrics window. Query /_manage/metrics/routes?routeId={{ $labels.route }}."
+
+      - alert: RoverGatewayUpstreamConnectFailures
+        expr: rate(rover_gateway_errors_total{type="upstream_connect_fail"}[5m]) > 1
+        for: 2m
+        labels:
+          severity: warning
+          component: rover-gateway
+        annotations:
+          summary: "Upstream TCP/TLS connect failures spiking on {{ $labels.instance }}"
+          description: "Gateway is experiencing {{ $value | printf \"%.2f\" }} upstream connect failures/sec over 5m. Check backend pod readiness and network policies."
+
+      - alert: RoverGatewayProxyTimeoutSpike
+        expr: rate(rover_gateway_errors_total{type="proxy_timeout"}[5m]) > 1
+        for: 2m
+        labels:
+          severity: warning
+          component: rover-gateway
+        annotations:
+          summary: "Upstream proxy timeouts spiking on {{ $labels.instance }}"
+          description: "Gateway recorded {{ $value | printf \"%.2f\" }} proxy timeouts/sec over 5m. Inspect slow upstream endpoints and requestTimeoutMillis."
+
+  - name: rover-gateway-latency-saturation
+    interval: 30s
+    rules:
+      - alert: RoverGatewayHighP99Latency
+        expr: rover_gateway_request_duration_ms{stat="p99"} > 500
+        for: 3m
+        labels:
+          severity: warning
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway {{ $labels.instance }} P99 latency > 500ms"
+          description: "Current P99 request duration is {{ $value | printf \"%.1f\" }}ms (threshold 500ms). Check upstream latency, GC pauses, and EventLoop saturation."
+
+      - alert: RoverGatewayCriticalP99Latency
+        expr: rover_gateway_request_duration_ms{stat="p99"} > 1500
+        for: 2m
+        labels:
+          severity: critical
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway {{ $labels.instance }} P99 latency > 1500ms"
+          description: "Critical P99 latency ({{ $value | printf \"%.1f\" }}ms) sustained for 2 minutes on {{ $labels.instance }}."
+
+      - alert: RoverGatewayInflightSaturationRejects
+        expr: increase(rover_gateway_rejects_total{reason="inflight_limit"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway {{ $labels.instance }} rejecting traffic with 503 (inflight_limit)"
+          description: "{{ $value | printf \"%.0f\" }} requests rejected due to in-flight saturation in the last 5m. Scale out Gateway replicas (HPA) or tune server.maxInflight."
+
+      - alert: RoverGatewayNoUpstreamRejects
+        expr: increase(rover_gateway_rejects_total{reason="no_upstream"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway {{ $labels.instance }} has routes with no healthy upstream"
+          description: "{{ $value | printf \"%.0f\" }} requests returned 503 (no_upstream) in 5m. Verify registered service instances and active health checks."
+
+      - alert: RoverGatewayCircuitBreakerOpen
+        expr: increase(rover_gateway_rejects_total{reason="circuit_open"}[5m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: rover-gateway
+        annotations:
+          summary: "Circuit breaker open rejections on {{ $labels.instance }}"
+          description: "{{ $value | printf \"%.0f\" }} requests short-circuited by open circuit breakers in 5m."
+
+  - name: rover-gateway-jvm
+    interval: 30s
+    rules:
+      - alert: RoverGatewayJvmHeapHigh
+        expr: rover_jvm_heap_used_percent > 85
+        for: 5m
+        labels:
+          severity: warning
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway {{ $labels.instance }} JVM heap usage > 85%"
+          description: "JVM heap usage is {{ $value | printf \"%.1f\" }}% for 5 minutes. Review memory limits, Xmx, or active connection/cache growth."
+
+      - alert: RoverGatewayJvmGcPauseHigh
+        expr: rate(rover_jvm_gc_time_millis_total[5m]) > 200
+        for: 3m
+        labels:
+          severity: warning
+          component: rover-gateway
+        annotations:
+          summary: "Rover Gateway {{ $labels.instance }} spending > 20% time in GC"
+          description: "GC pause time is {{ $value | printf \"%.1f\" }} ms/s over 5m. Consider increasing heap headroom or switching to Generational ZGC."
