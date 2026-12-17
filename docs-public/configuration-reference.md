@@ -1,24 +1,28 @@
 # Configuration Reference
 
-External files under `config/` take precedence over classpath defaults. Startup
-configuration normally requires a restart. Admin runtime changes are written to
-the corresponding `*-runtime.overlay.json`; the component decides whether they
-can be applied immediately. The authoritative list of current values, defaults,
-and `hotReloadable` flags is returned by `GET /api/configs`.
+External files under `config/` take precedence over classpath defaults. Startup configuration normally requires a restart. Admin runtime changes are written to the corresponding `*-runtime.overlay.json`; the component decides whether they can be applied immediately. The authoritative list of current values, defaults, and `hotReloadable` flags is returned by `GET /api/configs`.
 
-## Process-level security (not YAML)
+## Process-level security, logging, and health probes (not YAML)
 
 | Switch | Meaning |
 | --- | --- |
-| Env `ROVER_STRICT_SECURITY=true` | Blank `adminToken` / Nameserver protocol `token` **refuse to start** |
+| Env `ROVER_STRICT_SECURITY=true` | Blank `adminToken` / Nameserver protocol `token` **refuse to start** (unset locally → WARN only) |
 | JVM `-Drover.strictSecurity=true` | Same |
+| JVM `-Drover.log.level=INFO` | Root log level for Gateway / Nameserver built-in `logback.xml`; defaults to `INFO` (`io.netty` and `com.zaxxer.hikari` pinned to `WARN`). Raise to `DEBUG` only while troubleshooting |
 
-See [`deploy/production/`](../deploy/production/) for copy-ready templates.
+Health probes:
 
-Health probe: `GET /_manage/health` → `{"status":"UP","component":"..."}`
-(same admin-token rules as other manage APIs).
+| Endpoint | Auth | Purpose & response |
+| --- | --- | --- |
+| `GET /healthz` (Gateway) | Unauthenticated | Kubernetes `livenessProbe`: `200 {"status":"UP"}` while live, `503 {"status":"DOWN"}` on shutdown terminal state; does not consume business in-flight permits |
+| `GET /readyz` (Gateway) | Unauthenticated | Kubernetes `readinessProbe`: `200 {"status":"READY"}` when accepting traffic, immediately flips to `503 {"status":"DRAINING"}` on graceful drain; does not consume business in-flight permits |
+| `GET /_manage/health` (Gateway / Nameserver) | Management token | Management-plane probe: `{"status":"UP","component":"..."}` (uses the same `X-Rover-Admin-Token` rule as other `/_manage/**` APIs) |
+
+See [`deploy/production/`](../deploy/production/) for copy-ready production templates.
 
 ## Admin startup configuration
+
+Agent external telemetry uses `rover.agent.telemetry.sources` (empty by default) and `rover.agent.telemetry.limits` (restart to apply); see [telemetry connector notes](agent-telemetry-connectors.zh-CN.md) and [`agent-telemetry.example.yml`](../deploy/production/agent-telemetry.example.yml). Model task isolation uses `rover.agent.llm.isolation.failure-threshold` (`3`), `cooldown-seconds` (`30`), and `max-concurrent` (`4`); see [model resilience notes](agent-model-resilience.zh-CN.md).
 
 | Key | Default | Description | Apply |
 | --- | --- | --- | --- |
@@ -26,226 +30,308 @@ Health probe: `GET /_manage/health` → `{"status":"UP","component":"..."}`
 | `rover.admin.gateway-url` | `http://127.0.0.1:80` | Gateway management base URL | Restart |
 | `rover.admin.nameserver-manage-url` | `http://127.0.0.1:8889` | Nameserver management base URL | Restart |
 | `rover.admin.admin-token` | empty | `X-Rover-Admin-Token` sent to downstream components; unrelated to console sign-in | Restart |
-| Console account | `admin` / `admin` | One shared account in the record store table `admin_user`. Seeded only when that table is empty | First startup |
-| `rover.admin.log-store-path` | `./rover-logs/rover` | Location of the local H2 record store (real file `<path>.mv.db`); missing directories are created. One store holds four things: recorded operational evidence (`records`, read back through the `queryLogs` tool), the agent's session/investigation aggregate (`agent_session` / `agent_message` / `agent_incident` / `agent_task` / `agent_step` / `agent_evidence`), safe resume points (`agent_checkpoint`, one per completed tool and per stage boundary), and resource notes (`resource_note`). The three agent groups migrate through `agent_schema_migrations`. Blank falls back to in-memory agent state, lost on restart | Restart |
+| `rover.admin.bootstrap-password` | empty | Initial password for the seeded `admin` console account on first database creation (env `ROVER_ADMIN_BOOTSTRAP_PASSWORD`). When blank in non-production mode, seeds `admin` / `admin` and displays a warning banner in the UI; forbidden when `rover.agent.production-mode=true` (must be set explicitly). Never overwrites existing users; passwords can be rotated anytime via the console or `POST /api/auth/password` | First DB init |
+| `rover.admin.storage.type` | `sqlite` | Persistence backend: `sqlite` (default embedded single-file WAL, zero setup), `mysql`, `postgresql` (alias `pg`), or `h2` (legacy compatibility); env `ROVER_ADMIN_STORAGE_TYPE` | Restart |
+| `rover.admin.storage.path` | empty (inherits `log-store-path`) | Embedded DB file path (`sqlite` / `h2`); falls back to `rover.admin.log-store-path` when blank (SQLite appends `.db`, default `./rover-logs/rover.db`); env `ROVER_ADMIN_STORAGE_PATH` | Restart |
+| `rover.admin.storage.url` | empty | Full JDBC URL for external `mysql` / `postgresql` databases (enables multi-node shared storage); env `ROVER_ADMIN_STORAGE_URL` | Restart |
+| `rover.admin.storage.username` | empty | External DB username (defaults to `sa` for H2); env `ROVER_ADMIN_STORAGE_USERNAME` | Restart |
+| `rover.admin.storage.password` | empty | External DB password; env `ROVER_ADMIN_STORAGE_PASSWORD` | Restart |
+| `rover.admin.storage.max-pool-size` | `0` (auto) | Connection pool size; `<=0` selects defaults (`4` for embedded, `10` for MySQL/PostgreSQL); env `ROVER_ADMIN_STORAGE_MAX_POOL_SIZE` | Restart |
+| `rover.admin.log-store-path` | `./rover-logs/rover` | Legacy compatibility path used when both `storage.path` and `storage.url` are blank (default SQLite file `./rover-logs/rover.db`; H2 file `<path>.mv.db`); env `ROVER_ADMIN_LOG_STORE_PATH`. One database holds operational evidence (`records`), console accounts (`admin_user`), Agent sessions/investigations, checkpoints (`agent_checkpoint`), and resource notes (`resource_note`) | Restart |
 | `rover.admin.log-retention-days` | `30` | Retention for diagnostic evidence (config change / rollback / error / instance health flip); purged when older | Restart |
-| `rover.admin.log-telemetry-retention-days` | `3` | Retention for high-volume telemetry (metric samples / slow and 5xx traces). Shorter on purpose so the store does not bloat | Restart |
-| `rover.admin.log-collect-interval-seconds` | `30` | Telemetry collection interval: how often Gateway / Nameserver status, metrics, instances and traces are sampled into the record store (minimum 5; the first round is delayed by one cycle) | Restart |
-| `rover.admin.log-queue-capacity` | `8192` | Normal (telemetry) queue capacity; best-effort — writes are dropped when full and never make a business request wait | Restart |
-| `rover.admin.log-critical-capacity` | `16384` | Critical (diagnostic evidence) queue capacity; full queue waits briefly instead of dropping records | Restart |
-| `rover.admin.model.config-file` | empty = `config/admin-model.properties` under the working directory | Model config file path (UTF-8 properties, holds the `api-key-enc` ciphertext); an empty config is created on startup when the file is missing, and the whole `config/` directory is gitignored; env `ROVER_ADMIN_MODEL_CONFIG_FILE` | Restart |
-| `rover.admin.model.master-key` | empty | Base64 that decodes to 32 bytes is used directly as the AES key; otherwise a password is run through PBKDF2-HMAC-SHA256 (65536 rounds); env `ROVER_ADMIN_MASTER_KEY` | Restart |
-| `rover.admin.model.master-key-file` | empty = `master.key` next to the config file | Master key file; a 32-byte random master key is generated and persisted on first encryption; env `ROVER_ADMIN_MASTER_KEY_FILE` | Restart |
+| `rover.admin.log-telemetry-retention-days` | `3` | Retention for high-volume telemetry (metric samples / slow and 5xx traces) | Restart |
+| `rover.admin.log-collect-interval-seconds` | `30` | Telemetry collection interval in seconds (minimum 5; first round delayed by one cycle) | Restart |
+| `rover.admin.log-queue-capacity` | `8192` | Normal (telemetry) queue capacity; best-effort — dropped when full, never blocks requests | Restart |
+| `rover.admin.log-critical-capacity` | `16384` | Critical (diagnostic evidence) queue capacity; waits briefly when full instead of dropping | Restart |
+| `rover.admin.model.config-file` | empty = `config/admin-model.properties` | Model config file path (UTF-8 properties holding `api-key-enc` ciphertext); auto-created when missing, `config/` is gitignored; env `ROVER_ADMIN_MODEL_CONFIG_FILE` | Restart |
+| `rover.admin.model.master-key` | empty | Base64 decoding to 32 bytes is used directly as the AES key; otherwise derived via PBKDF2-HMAC-SHA256 (65536 rounds); env `ROVER_ADMIN_MASTER_KEY` | Restart |
+| `rover.admin.model.master-key-file` | empty = `master.key` next to config file | Master key file; a 32-byte random master key is generated and persisted on first encryption; env `ROVER_ADMIN_MASTER_KEY_FILE` | Restart |
 | `server.servlet.session.timeout` | `30m` | Console session timeout | Restart |
 | `server.servlet.session.cookie.name` | `ROVERADMIN_SESSION` | Session cookie name | Restart |
 | `server.servlet.session.cookie.http-only` | `true` | Session cookie is HTTP-only | Restart |
-| `server.servlet.session.cookie.same-site` | `Strict` | Session cookie SameSite policy | Restart |
+| `server.servlet.session.cookie.same-site` | `strict` | Session cookie SameSite policy | Restart |
+| `management.server.address` | `127.0.0.1` | Dedicated Actuator bind address (env `ROVER_ADMIN_MANAGEMENT_ADDRESS`) so `/actuator/**` stays off port `9090` | Restart |
+| `management.server.port` | `9091` | Dedicated Actuator management port (env `ROVER_ADMIN_MANAGEMENT_PORT`) | Restart |
 
-`rover.admin.admin-token` is only sent as `X-Rover-Admin-Token` when Admin calls
-Gateway/Nameserver; it is unrelated to console sign-in.
+`rover.admin.admin-token` is only sent as `X-Rover-Admin-Token` when Admin calls Gateway/Nameserver; it is unrelated to console sign-in.
 
-Console pages and all of `/api/*` require sign-in: pages redirect to `/login.html`
-and `/api/*` returns `401`. The account lives in the record store's `admin_user`
-table. The default username and password are both `admin`, and everyone shares that
-one account. The session cookie is `ROVERADMIN_SESSION` (HttpOnly, SameSite=Strict)
-with a timeout taken from `server.servlet.session.timeout`.
+Console pages and all `/api/*` endpoints require sign-in: unauthenticated page requests redirect (`302`) to `/login.html` and `/api/*` returns `401`. Accounts live in the `admin_user` table. If `ROVER_ADMIN_BOOTSTRAP_PASSWORD` is not set during first DB initialization, `admin` / `admin` is seeded (disallowed under `rover.agent.production-mode=true`). Sign-in includes built-in brute-force rate limiting per `(client IP + username)` (10 failures within 5 minutes locks further attempts), and password changes via the UI or `POST /api/auth/password` rotate the session ID automatically. The session cookie is `ROVERADMIN_SESSION` (`HttpOnly`, `SameSite=Strict`).
 
 ### Master key isolation and the startup warning
 
-How strong `api-key-enc` really is depends on whether the master key is stored apart from the configuration:
-by default `master.key` sits next to `admin-model.properties`, so copying the directory also copies the key —
-equivalent to no encryption. In that case startup logs one `[SECURITY WARNING]` (it neither blocks startup nor
-removes the auto-generation mechanism). For production, do one of two things: set the `ROVER_ADMIN_MASTER_KEY`
-environment variable (or `rover.admin.model.master-key`), or point `rover.admin.model.master-key-file` at a
-separate directory or mounted volume. Keys, plaintext passwords, and ciphertext never appear in logs or responses.
+How strong `api-key-enc` really is depends on whether the master key is stored apart from the configuration: by default `master.key` sits next to `admin-model.properties`, so copying the directory also copies the key — equivalent to no encryption. In that case startup logs one `[SECURITY WARNING]` (it does not block startup). For production, either set `ROVER_ADMIN_MASTER_KEY` (or `rover.admin.model.master-key`), or point `rover.admin.model.master-key-file` at a separate directory or mounted volume. Keys, plaintext passwords, and ciphertext never appear in logs or responses.
 
-### Record store (`rover.admin.log-*`)
+### Persistence & record store (`rover.admin.storage.*` & `rover.admin.log-*`)
 
-The six keys above configure the local H2 record store inside the Admin process: config changes / rollbacks / failed
-writes, component and instance health flips, per-cycle aggregated metric samples, and slow or 5xx traces all land there,
-whether or not anyone asks a question. Writes are asynchronous and dual-queued (diagnostic evidence first, telemetry
-best-effort), and a purge task runs every 60 minutes with one retention window per category. **This data is local**
-(`rover-logs/` is gitignored): wipe the directory or move hosts and it is gone, and replicated Admin instances each write
-their own history — it is not a cross-host audit source. What gets written and how the Agent reads it is documented in
-[Rover Ops Agent §6.3](./ops-agent.md#63-record-store-and-telemetry-collection).
+Admin stores operational evidence, telemetry samples, console accounts, security policies, and Agent sessions/tasks/checkpoints in one database engine:
+
+- **Default SQLite WAL (`storage.type=sqlite`)**: initializes `./rover-logs/rover.db` automatically (`journal_mode=WAL`, `synchronous=FULL`, `busy_timeout=5000`) with zero external setup — ideal for single-node Admin. Because `rover-logs/` is local (and gitignored), stop Admin or use SQLite online backup before copying the database file.
+- **Centralized MySQL / PostgreSQL (`storage.type=mysql|postgresql`)**: configure `url`, `username`, and `password` to use HikariCP with automatic schema initialization and share state across multiple Admin replicas.
+- **Legacy H2 (`storage.type=h2`)**: retained for compatibility with existing `<path>.mv.db` files.
+
+Writes are asynchronous and dual-queued (diagnostic evidence first, telemetry best-effort), and a purge task runs every 60 minutes per retention window. See [Rover Ops Agent §6.3](./ops-agent.md#63-record-store-and-telemetry-collection) for what gets written and how the Agent queries it.
 
 ## Agent Workbench configuration
 
 | Configuration | Default | Description | Applied |
 | --- | --- | --- | --- |
-| `rover.agent.execution.worker-threads` | `2` | Investigation worker threads (1–32); blocking model and read-port calls use only these threads, never Servlet request threads | Restart |
-| `rover.agent.execution.queue-capacity` | `16` | Execution queue capacity (1–1000); a full queue rejects submissions with `429`. Never an unbounded queue | Restart |
-| `rover.agent.execution.task-capacity` | `200` | Task registration capacity (1–10000); finished tasks may be evicted by the retention policy, running tasks never are | Restart |
-| `rover.agent.context.recent-message-limit` | `8` | Number of recent messages carried into a follow-up | Restart |
-| `rover.agent.alerts.owner-user-id` | empty | Handler account for new alerts; empty uses the authenticated caller. Set an existing on-call account to route alerts there while `Incident.triggeredBy` retains the source. Env `ROVER_AGENT_ALERT_OWNER`; existing sessions are not reassigned, and team authorization is not implemented | Restart |
-| `rover.agent.planning.max-rounds` | `3` | Maximum planning rounds per dynamic investigation (>0); once reached, collection stops and the limit is recorded as a limitation | Restart |
-| `rover.agent.planning.max-tool-calls` | `10` | Maximum read-only capability calls per investigation (>0); after the limit no further call is made and skipped steps are reported honestly | Restart |
-| `rover.agent.planning.max-plan-steps` | `6` | Maximum steps in a single round's plan (>0); extra steps are truncated by plan validation, and any unregistered write capability is dropped | Restart |
-| `rover.agent.llm.quick-timeout-seconds` | `10` | Wait cap for cheap calls that can always fall back — target resolution, investigation planning (seconds; `0` = use the model config timeout); retried once on timeout only, and the AI interpretation and the conversation path are unaffected | Restart |
-| `spring.ai.tools.limits.max-total-tool-calls` | `30` | Total tool-call budget for one task on the conversation path; keep it in sync with `OpsTools.MAX_CALLS`. Too small and a sentence asking three things gets cut off mid-collection | Restart |
+| `rover.agent.production-mode` | `false` | Production mode switch (env `ROVER_AGENT_PRODUCTION_MODE`); forbids default `admin/admin` password and enforces production approval guardrails | Restart |
+| `rover.agent.start-writes-stopped` | `false` | Start with all Agent write actions halted (env `ROVER_AGENT_START_WRITES_STOPPED`) | Restart |
+| `rover.agent.limits.task-timeout-seconds` | `300` | End-to-end task timeout in seconds (counted from worker start; streaming output does not extend it) | Restart |
+| `rover.agent.limits.max-model-calls` | `20` | Shared model-call budget per task across target resolution, retries, planning, and tool loops | Restart |
+| `rover.agent.limits.max-output-tokens` | `4096` | Max output tokens per model call | Restart |
+| `rover.agent.limits.max-total-tokens` | `100000` | Cumulative token budget per task (input + output + reasoning; estimated locally when provider omits usage) | Restart |
+| `rover.agent.limits.max-repeated-tool-results` | `3` | Cutoff for consecutive identical tool results to prevent loops | Restart |
+| `rover.agent.execution.worker-threads` | `2` | Investigation worker threads (1–32); blocking model and read-port calls use only these threads, never Servlet threads | Restart |
+| `rover.agent.execution.queue-capacity` | `16` | Execution queue capacity (1–1000); full queue rejects with `429` (never unbounded) | Restart |
+| `rover.agent.execution.task-capacity` | `200` | Task registration capacity (1–10000); finished tasks may be evicted, running tasks never are | Restart |
+| `rover.agent.context.recent-message-limit` | `8` | Recent messages carried into a follow-up (env `ROVER_AGENT_CONTEXT_MESSAGE_LIMIT`) | Restart |
+| `rover.agent.alerts.owner-user-id` | empty | Handler account for new alerts; empty uses the authenticated caller (env `ROVER_AGENT_ALERT_OWNER`, affects new sessions only) | Restart |
+| `rover.agent.planning.max-rounds` | `3` | Maximum planning rounds per dynamic investigation (>0) | Restart |
+| `rover.agent.planning.max-tool-calls` | `10` | Maximum read-only capability calls per investigation (>0) | Restart |
+| `rover.agent.planning.max-plan-steps` | `6` | Maximum steps in a single round's plan (>0) | Restart |
+| `rover.agent.llm.target-timeout-seconds` | `10` | Wait cap for cheap fallback calls such as target resolution/planning (seconds; falls back to `rover.agent.llm.quick-timeout-seconds`, env `ROVER_AGENT_TARGET_TIMEOUT_SECONDS`) | Restart |
+| `rover.agent.llm.report-timeout-seconds` | `30` | Timeout cap for report generation in seconds (env `ROVER_AGENT_REPORT_TIMEOUT_SECONDS`) | Restart |
+| `rover.agent.metrics.enabled` | `true` | Master switch for Agent runtime metrics; `false` registers no meters without altering behavior | Restart |
+| `management.metrics.export.prometheus.enabled` | `false` | External metrics export switch: when `true`, switches registry to `PrometheusMeterRegistry` exposed at `/actuator/prometheus` (metric names/tags `rover.agent.*` unchanged). Also add `prometheus` to `management.endpoints.web.exposure.include` | Restart |
+| `management.endpoints.web.exposure.include` | `health,info` | Exposed Actuator endpoints; include `prometheus` to enable scraping | Restart |
+| `spring.ai.tools.limits.max-total-tool-calls` | `30` | Total tool-call budget for one conversation task (keep aligned with `OpsTools.MAX_CALLS`) | Restart |
 | `spring.ai.tools.limits.max-calls-per-tool-default` | `10` | Per-tool call limit within that budget | Restart |
-| `spring.ai.openai.fast-base-url` / `fast-model` / `fast-api-key` | empty | Optional small model for cheap structured calls (target resolution / investigation planning); falls back to the main model with thinking off when unset | Restart |
-| `rover.agent.metrics.enabled` | `true` | Master switch for Agent runtime metrics; `false` (emergency degradation) registers no meters and changes no business logic | Restart |
-| `management.metrics.export.prometheus.enabled` | `false` | 指标对外出口开关：置 `true` 后注册表切换为 `PrometheusMeterRegistry`，由 `/actuator/prometheus` 供抓取；指标名与标签口径不变（`rover.agent.*`）。需同步在 `management.endpoints.web.exposure.include` 中加入 `prometheus` | Restart |
-| `management.endpoints.web.exposure.include` | `health,info` | Actuator 暴露的端点；加入 `prometheus` 即可抓取指标 | Restart |
+| `spring.ai.openai.fast-base-url` / `fast-model` / `fast-api-key` | empty | Optional small model for cheap structured calls (target resolution / planning); falls back to the main model with thinking off when unset | Restart |
 
-An out-of-range execution parameter or planning limit fails startup on the spot, so a configuration mistake surfaces
-at startup instead of appearing later as "a task rejected for no reason" or "an investigation stopping early".
+Out-of-range execution parameters or planning limits fail startup immediately so configuration mistakes never surface silently at runtime.
 
-Metric names (prefix `rover.agent.`, written to the host process's single `MeterRegistry` — default an in-process `SimpleMeterRegistry`, switchable to `PrometheusMeterRegistry` via `management.metrics.export.prometheus.enabled`): `task.submitted` /
-`task.completed` / `task.failed` / `task.rejected` are counters; `task.active` / `task.queue.size` /
-`sse.connections` are current values; `task.duration` (tag `status`), `model.duration` (tags `model`, `scene`),
-`model.calls` (tags `model`, `scene`, `outcome`), and `model.tokens` (tags `model`, `scene`, `kind` — `prompt` or
-`completion`; usage that is unavailable is not reported at all, never recorded as 0) cover latency, call counts,
-and token usage. The old `model.error` was removed: a single failed boolean can only answer "how many failures",
-not "which stage failed", and is now replaced by the `outcome` tag on `model.calls`
-(`ok` / `not_configured` / `unavailable` / `timeout` / `error` / `empty` / `rejected`, where `rejected` means "the
-model returned text that violates the output contract"). `scene` uses a finite set of Chinese values
-(`目标解析`, `调查规划`, `解读`, `对话`), blank input normalizes to `unknown`, and values longer than 24
-characters are truncated.
-Tags are limited to the finite `status`, `reason`, `model`, `scene`, `outcome`, and `kind` values;
-model names are normalized and truncated, so tag cardinality stays bounded.
+Metric names (prefix `rover.agent.`, written to the host process's `MeterRegistry`): `task.submitted` / `task.completed` / `task.failed` / `task.rejected` are counters; `task.active` / `task.queue.size` / `sse.connections` are gauges; `task.duration` (`status`), `model.duration` (`model`, `scene`), `model.calls` (`model`, `scene`, `outcome`), and `model.tokens` (`model`, `scene`, `kind`: `prompt`/`completion`) track latency, calls, and token usage. The legacy `model.error` metric was replaced by the `outcome` tag (`ok` / `not_configured` / `unavailable` / `timeout` / `error` / `empty` / `rejected`). Tags are bounded to `status`, `reason`, `model`, `scene`, `outcome`, and `kind` to avoid cardinality explosion.
 
 ## Gateway startup configuration
 
+### Listener, threading, and connection limits
+
 | Key | Default | Description | Apply |
 | --- | --- | --- | --- |
-| `rover.gateway.port` | `80` | Business HTTP port | Restart |
-| `rover.gateway.adminEnabled` | `true` | Enables `/_manage/**`, Admin route overlays, and runtime config overlays | Restart |
+| `rover.gateway.port` | `80` | Business listener port (serves HTTPS/WSS/h2 when TLS is enabled, or HTTP/1.1 + auto-detected `h2c` in plaintext mode) | Restart |
+| `rover.gateway.adminEnabled` | `true` | Enables `/_manage/**`, route transaction store, and runtime config overlays | Restart |
 | `rover.gateway.adminToken` | empty | `/_manage/**` token; blank = no auth (startup WARN). Prefer non-empty or `ROVER_STRICT_SECURITY=true` | Restart |
 | `rover.gateway.server.bindHost` | `0.0.0.0` | Business listener address | Restart |
-| `rover.gateway.server.maxContentLengthBytes` | `1048576` | Request body limit (inbound pipe). Oversize returns 413 and closes the connection; any upstream already started is torn down immediately. No `HttpObjectAggregator` | Restart |
-| `rover.gateway.server.dispatchOnEventLoop` | `false` | Run the business handler on the EventLoop. Default is the biz pool (I/O and business stay split). Set `true` only when the path is non-blocking | Restart; or `-Drover.gateway.dispatchOnEventLoop` |
-| `rover.gateway.server.ioTransport` | `auto` | Same I/O family for inbound EventLoops and outbound Channels. `auto` selects Epoll on Linux (typical in a Docker Linux container), KQueue when the process runs on macOS, and NIO if natives are missing. Pin `nio` / `epoll` / `kqueue` (falls back to NIO when unavailable) | Restart; or `-Drover.gateway.ioTransport` |
-| `rover.gateway.server.maxInflight` | `max(64, CPU×8)` | In-flight gate. Omit or `0` uses the default. Excess requests get 503 with `INFLIGHT_LIMIT` | Restart; or `-Drover.gateway.maxInflight`. A positive YAML value wins |
-| `rover.gateway.server.idleTimeoutSeconds` | `60` | Inbound Keep-Alive reader-idle timeout. Close only when the connection is idle and not handling a request. No 408. Omit or `0` uses the default | Restart; or `-Drover.gateway.server.idleTimeoutSeconds` |
-| `rover.gateway.server.requestIdleTimeoutSeconds` | `30` | While a request is still arriving, close the connection if the client sends no more bytes for this long (also tears down upstream). Each chunk resets the timer. After the body is complete, `proxy.requestTimeoutMillis` applies. Omit or `0` uses the default | Restart; or `-Drover.gateway.server.requestIdleTimeoutSeconds` |
-| `rover.gateway.server.maxWebSocketConnections` | `max(64, CPU×8)` | Maximum active WebSocket sessions per Gateway; excess upgrades receive `503`. Omit or `0` uses the default | Restart; or `-Drover.gateway.server.maxWebSocketConnections` |
-| `rover.gateway.metrics.enabled` | `true` | Startup metrics switch; `false` skips inflight/record on the hot path. 503 reject counters still increment | Restart; YAML-only when Admin is off |
-| `rover.gateway.metrics.windowSeconds` | `300` | Metrics sliding window (seconds) | Restart / runtime |
-| `rover.gateway.trace.enabled` | `true` | Startup timeline switch; `false` skips `markPhase` and minted trace IDs | Restart; YAML-only when Admin is off |
-| `rover.gateway.trace.slowThresholdMillis` | `100` | Slow-request threshold | Restart / runtime |
-| `rover.gateway.trace.sampleRate` | `0.0` | Sample rate `0..1` | Restart / runtime |
-| `rover.gateway.proxy.outbound` | `netty` | Upstream HTTP client. Default `netty` forwards `http://` only. `jdk` is the first-generation JDK `HttpClient` (HTTP/1.1), kept for rollback and comparison; it includes TLS, so an `https://` upstream can use this switch. Also `-Drover.gateway.proxy.outbound` | Restart |
-| `rover.gateway.proxy.connectTimeoutMillis` | `3000` | Upstream connection timeout. Omit or `0` uses the default | Restart |
-| `rover.gateway.proxy.requestTimeoutMillis` | `30000` | Startup default for request timeout. Omit or `0` uses the default; runtime can still change `gateway.request.timeoutMillis` | Restart |
-| `rover.gateway.proxy.maxConnectionsPerEventLoop` | `64` | Max connections in each pool (one pool per EventLoop × upstream `host:port`). Omit or `0` uses the default. Rough total is this value × worker count (workers default to about CPU×2) | Restart; or `-Drover.gateway.proxy.maxConnectionsPerEventLoop` |
-| `rover.gateway.proxy.maxPendingAcquires` | `256` | Max waiters when a pool is full. Omit or `0` uses the default | Restart; or `-Drover.gateway.proxy.maxPendingAcquires` |
-| `rover.gateway.proxy.idleTimeoutSeconds` | `60` | Idle timeout for pooled upstream connections. In-flight exchanges are not evicted. Omit or `0` uses the default | Restart; or `-Drover.gateway.proxy.idleTimeoutSeconds` |
-| `rover.gateway.proxy.streamIdleTimeoutSeconds` | `60` | No-data timeout for SSE and WebSocket; events and WebSocket ping/pong reset it. Omit or `0` uses the default | Restart; or `-Drover.gateway.proxy.streamIdleTimeoutSeconds` |
-| `rover.gateway.server.maxSseConnections` | `max(1024, CPU×128)` | Maximum active SSE streams per Gateway, counted separately from `maxInflight` (the in-flight permit is returned once the stream starts); excess requests get `503` + `Retry-After`. Omit or `0` uses the default | Restart; or `-Drover.gateway.server.maxSseConnections` |
-| `rover.gateway.server.maxStreamsPerIp` | `256` | Maximum concurrent SSE + WebSocket connections per client IP (like Nginx `limit_conn $binary_remote_addr`), so one misbehaving client or a reconnect loop cannot take every global slot. Excess gets `429` with a jittered `Retry-After`. NAT / corporate egress puts many users behind one IP, so assess before lowering. Omit or `0` uses the default | Restart; or `-Drover.gateway.server.maxStreamsPerIp` |
-| `rover.gateway.server.streamConnectRatePerSecond` | `0` (unlimited) | Global token-bucket limit on SSE / WebSocket connection setup per second, to absorb reconnect storms after a Gateway restart or backend blip. Excess gets `429` with a jittered `Retry-After`. Requests with `Accept: text/event-stream` and every WebSocket handshake are rejected before touching the upstream, so a storm is not amplified onto the backend | Restart; or `-Drover.gateway.server.streamConnectRatePerSecond` |
-| `rover.gateway.server.streamConnectBurst` | 2 × rate | Burst capacity of the connection-setup bucket. Omit or `0` uses the default | Restart; or `-Drover.gateway.server.streamConnectBurst` |
-| `rover.gateway.server.trustedProxies` | empty | Trusted proxy IPs / CIDRs. **`X-Forwarded-For` is honoured only when the direct peer is in this list**; the Gateway walks the header right to left, skips trusted proxies, and uses the first untrusted address as the client IP. Empty means only the direct peer address is used and XFF is never trusted (spoofing has no effect). Required when an SLB / CDN sits in front, otherwise all users share the balancer IP and the per-IP cap becomes a site-wide cap. Format is validated at startup | Restart; YAML list, or `-Drover.gateway.server.trustedProxies=10.0.0.0/8,192.168.1.5` |
-| `rover.gateway.proxy.streamRetryAfterSeconds` | `5` | Base seconds for `Retry-After` when the Gateway itself rejects a long-lived connection (`503` global cap, `429` per-IP cap or setup rate). The actual value is random in `[base, 2×base]` so rejected clients retry at different moments. Omit or `0` uses the default | Restart; or `-Drover.gateway.proxy.streamRetryAfterSeconds` |
-| `rover.gateway.proxy.webSocketMaxFramePayloadBytes` | `1048576` | Per-frame WebSocket payload limit in bytes; larger frames close the session with `1009`. Omit or `0` uses the default | Restart; or `-Drover.gateway.proxy.webSocketMaxFramePayloadBytes` |
-| `rover.gateway.proxy.streamDrainJitterMillis` | `1000` | Max random delay per connection when draining long-lived connections (route removed / target removed, instance isolated, instance gone from discovery), so clients do not reconnect all at once. `0` drains immediately | System property only: `-Drover.gateway.proxy.streamDrainJitterMillis` |
-| `rover.gateway.proxy.streamReconcileIntervalMillis` | `15000` | Periodically reconcile long-lived connections with service discovery and drain those whose instance has left the registry. An empty discovery result drains nothing. `0` disables | System property only: `-Drover.gateway.proxy.streamReconcileIntervalMillis` |
+| `rover.gateway.server.workerThreads` | `0` (auto-clamped `[2, 16]`) | Netty Worker EventLoop thread count. `0` auto-converges to `min(max(2, CPU), 16)` (avoids oversubscription on high-core hosts); allowed range `0..256` | Restart; or `-Drover.gateway.workerThreads` |
+| `rover.gateway.server.dispatchOnEventLoop` | `false` | Run the business handler directly on the EventLoop (event-loop execution). Default `false` uses the business thread pool to isolate I/O; set `true` only when the entire filter/plugin chain is non-blocking | Restart; or `-Drover.gateway.dispatchOnEventLoop` |
+| `rover.gateway.server.ioTransport` | `auto` | Shared I/O transport for inbound EventLoops and outbound Channels. `auto` picks Epoll on Linux (standard in Docker Linux containers), KQueue on macOS, and NIO if natives are unavailable. Can pin `nio` / `epoll` / `kqueue` | Restart; or `-Drover.gateway.ioTransport` |
+| `rover.gateway.server.maxContentLengthBytes` | `1048576` | Streaming request body limit in bytes (returns `413`, closes connection, tears down upstream immediately; no `HttpObjectAggregator`) | Restart |
+| `rover.gateway.server.maxInflight` | `max(64, CPU×8)` | Global in-flight gate. Omit or `0` uses the default. Excess gets `503` with `INFLIGHT_LIMIT` | Restart; or `-Drover.gateway.maxInflight`. Positive YAML value wins |
+| `rover.gateway.server.idleTimeoutSeconds` | `60` | Inbound Keep-Alive reader-idle timeout (seconds). Closes only when idle with no active request; no `408` | Restart; or `-Drover.gateway.server.idleTimeoutSeconds` |
+| `rover.gateway.server.requestIdleTimeoutSeconds` | `30` | Partial-request idle timeout (seconds) while request body chunks are arriving; each chunk resets the timer | Restart; or `-Drover.gateway.server.requestIdleTimeoutSeconds` |
+| `rover.gateway.server.maxWebSocketConnections` | `max(64, CPU×8)` | Maximum active WebSocket sessions per Gateway; excess upgrades get `503` | Restart; or `-Drover.gateway.server.maxWebSocketConnections` |
+| `rover.gateway.server.maxSseConnections` | `max(1024, CPU×128)` | Maximum active SSE streams per Gateway (counted separately from `maxInflight`); excess gets `503` + `Retry-After` | Restart; or `-Drover.gateway.server.maxSseConnections` |
+| `rover.gateway.server.maxStreamsPerIp` | `256` | Maximum concurrent SSE + WebSocket connections per client IP; excess gets `429` with jittered `Retry-After` | Restart; or `-Drover.gateway.server.maxStreamsPerIp` |
+| `rover.gateway.server.streamConnectRatePerSecond` | `0` (unlimited) | Global token-bucket limit on SSE / WebSocket setup per second; excess rejected with `429` before touching upstreams | Restart; or `-Drover.gateway.server.streamConnectRatePerSecond` |
+| `rover.gateway.server.streamConnectBurst` | `2 × rate` | Burst capacity of the stream connect bucket | Restart; or `-Drover.gateway.server.streamConnectBurst` |
+| `rover.gateway.server.trustedProxies` | empty | Trusted proxy IPs / CIDRs. `X-Forwarded-For` is trusted only when the direct peer matches; empty means direct peer IP only | Restart; or `-Drover.gateway.server.trustedProxies=10.0.0.0/8,192.168.1.5` |
+
+### Outbound proxy & connection pools (`rover.gateway.proxy.*`)
+
+| Key | Default | Description | Apply |
+| --- | --- | --- | --- |
+| `rover.gateway.proxy.outbound` | `netty` | Upstream proxy engine. Default `netty` natively supports `http://`, `https://`, `ws://`, `wss://`, `h2://`, `h2c://`, `grpc://`, and `grpcs://` (with outbound TLS/SNI verification and lock-free per-EventLoop pools). `jdk` is the legacy HTTP/1.1 `HttpClient` (`http://`/`https://` only; no HTTP/2 or gRPC), kept strictly for rollback/comparison | Restart; or `-Drover.gateway.proxy.outbound` |
+| `rover.gateway.proxy.connectTimeoutMillis` | `3000` | Upstream connect timeout (ms) | Restart |
+| `rover.gateway.proxy.requestTimeoutMillis` | `30000` | Startup default for upstream request timeout (ms); runtime-updatable via `gateway.request.timeoutMillis`, and overridable per route via `requestTimeoutMillis` | Restart |
+| `rover.gateway.proxy.maxConnectionsPerEventLoop` | `64` | Max pooled connections per EventLoop × upstream `host:port`. Approximate total per upstream is `this value × effective workerThreads` (`workerThreads=0` auto-clamps to `[2, 16]`) | Restart; or `-Drover.gateway.proxy.maxConnectionsPerEventLoop` |
+| `rover.gateway.proxy.maxPendingAcquires` | `256` | Max queued waiters when a pool is full | Restart; or `-Drover.gateway.proxy.maxPendingAcquires` |
+| `rover.gateway.proxy.idleTimeoutSeconds` | `60` | Reader-idle timeout for idle pooled outbound connections (seconds) | Restart; or `-Drover.gateway.proxy.idleTimeoutSeconds` |
+| `rover.gateway.proxy.streamIdleTimeoutSeconds` | `60` | No-data timeout for SSE/WebSocket (seconds); overridable per route via `streamIdleTimeoutSeconds` (`0` = unlimited) | Restart; or `-Drover.gateway.proxy.streamIdleTimeoutSeconds` |
+| `rover.gateway.proxy.streamRetryAfterSeconds` | `5` | Base seconds for `Retry-After` on stream rejection; actual value randomized in `[base, 2×base]` | Restart; or `-Drover.gateway.proxy.streamRetryAfterSeconds` |
+| `rover.gateway.proxy.webSocketMaxFramePayloadBytes` | `1048576` | Per-frame WebSocket payload limit in bytes; larger frames close with `1009` | Restart; or `-Drover.gateway.proxy.webSocketMaxFramePayloadBytes` |
+| `rover.gateway.proxy.streamDrainJitterMillis` | `1000` | Max random delay (ms) when draining long-lived streams; `0` drains immediately | System property only: `-Drover.gateway.proxy.streamDrainJitterMillis` |
+| `rover.gateway.proxy.streamReconcileIntervalMillis` | `15000` | Interval (ms) to reconcile active streams against discovery; `0` disables | System property only: `-Drover.gateway.proxy.streamReconcileIntervalMillis` |
+
+### Persistent state storage (`rover.gateway.storage.*`)
+
+Persists route change receipts (`RouteOperationStore`), instance isolations, and config actions. Zero-config defaults to a single embedded SQLite file (`config/routes.overlay.json.state.db`); switch to MySQL or PostgreSQL for multi-node shared state.
+
+| Key | Default | Description | Apply |
+| --- | --- | --- | --- |
+| `rover.gateway.storage.type` | `sqlite` | Storage engine: `sqlite` (default embedded single file), `mysql`, `postgresql` (alias `pg`), or `h2` (legacy compatibility) | Restart |
+| `rover.gateway.storage.path` | empty (`config/routes.overlay.json.state.db`) | Embedded DB base path (`sqlite` / `h2`); defaults next to `config/routes.overlay.json` (SQLite auto-appends `.db`) | Restart |
+| `rover.gateway.storage.url` | empty | Full JDBC URL for external `mysql` / `postgresql` | Restart |
+| `rover.gateway.storage.username` | empty | External DB username | Restart |
+| `rover.gateway.storage.password` | empty | External DB password | Restart |
+| `rover.gateway.storage.maxPoolSize` | `0` (auto) | Pool size; `<=0` uses defaults (`4` for embedded, `10` for MySQL/PostgreSQL) | Restart |
+
+### Native TLS / SNI / ALPN HTTP/2 & outbound trust (`rover.gateway.tls.*`)
+
+Gateway natively terminates inbound TLS 1.3/1.2 with exact & wildcard SNI, ALPN `h2` / `http/1.1` negotiation (prefers BoringSSL/OpenSSL, auto-falls back to JDK TLS), atomic certificate hot-reload via `SniCertRegistry` / `GatewayHttpServer.reloadTls(...)`, and outbound TLS SNI + RFC 2818 hostname verification for `https://`, `wss://`, `h2://`, and `grpcs://`.
+
+| Key | Default | Description | Apply |
+| --- | --- | --- | --- |
+| `rover.gateway.tls.enabled` | `false` | Enable inbound TLS termination; requires `certPath` and `keyPath` when `true` | Restart |
+| `rover.gateway.tls.certPath` | empty | Default server PEM certificate chain path | Restart (atomic reload via `reloadTls`) |
+| `rover.gateway.tls.keyPath` | empty | Default server PEM private key path (PKCS#8) | Restart (same) |
+| `rover.gateway.tls.keyPassword` | empty | Password for encrypted private key; blank if unencrypted | Restart |
+| `rover.gateway.tls.http2Enabled` | `true` | Negotiate ALPN `h2` alongside `http/1.1` when inbound TLS is enabled | Restart |
+| `rover.gateway.tls.protocols` | `["TLSv1.3", "TLSv1.2"]` | Allowed TLS protocol versions | Restart |
+| `rover.gateway.tls.sniCerts.<hostname>.certPath` | empty | Per-hostname SNI PEM certificate path (supports exact hosts and wildcards such as `*.example.com`) | Restart (atomic reload via `SniCertRegistry`) |
+| `rover.gateway.tls.sniCerts.<hostname>.keyPath` | empty | Per-hostname SNI private key path | Restart |
+| `rover.gateway.tls.sniCerts.<hostname>.keyPassword` | empty | Optional password for the SNI private key | Restart |
+| `rover.gateway.tls.outboundTrustCertPath` | empty (system CA) | Custom CA PEM bundle for verifying outbound `https://`/`wss://`/`h2://`/`grpcs://` upstreams; defaults to JVM truststore | Restart; or `-Drover.gateway.tls.outboundTrustCertPath` |
+| `rover.gateway.tls.outboundInsecureSkipVerify` | `false` | Skip outbound certificate & hostname verification (**local self-signed testing only**; never enable in production) | Restart; or `-Drover.gateway.tls.outboundInsecureSkipVerify` |
+
+### Active upstream health checks (`rover.gateway.healthCheck.*`)
+
+Disabled by default (zero background threads, zero hot-path overhead). When enabled, actively probes static and dynamic upstream instances and automatically ejects/restores them.
+
+| Key | Default | Description | Apply |
+| --- | --- | --- | --- |
+| `rover.gateway.healthCheck.enabled` | `false` | Master switch for active upstream health checks | Restart |
+| `rover.gateway.healthCheck.type` | `tcp` | Probe protocol: `tcp` or `http` | Restart |
+| `rover.gateway.healthCheck.httpPath` | `/health` | HTTP probe path when `type=http` (leading `/` normalized automatically) | Restart |
+| `rover.gateway.healthCheck.intervalMillis` | `5000` | Probe interval in milliseconds (minimum `100`) | Restart |
+| `rover.gateway.healthCheck.timeoutMillis` | `1500` | Per-probe timeout in milliseconds (minimum `50`) | Restart |
+| `rover.gateway.healthCheck.unhealthyThreshold` | `3` | Consecutive failures to mark an upstream unhealthy | Restart |
+| `rover.gateway.healthCheck.healthyThreshold` | `2` | Consecutive successes to mark an upstream healthy again | Restart |
+| `rover.gateway.healthCheck.expectedStatuses` | `200..299` | HTTP status codes considered healthy when `type=http` (defaults to all 2xx) | Restart |
+
+### Metrics, W3C tracing & OTLP export (`metrics` / `trace` / `otlp`)
+
+Gateway natively propagates/mints W3C `traceparent` and `X-Trace-Id`, and ships a lightweight zero-dependency async OTLP/HTTP JSON span exporter for Jaeger / Tempo / OTel Collector.
+
+| Key | Default | Description | Apply |
+| --- | --- | --- | --- |
+| `rover.gateway.metrics.enabled` | `true` | Startup metrics switch; `false` skips inflight/record on the hot path (503 reject counters still increment) | Restart; YAML-only when Admin is off |
+| `rover.gateway.metrics.windowSeconds` | `300` | Metrics sliding window in seconds (max `300`) | Restart / runtime |
+| `rover.gateway.trace.enabled` | `true` | Request timeline & W3C `traceparent` switch | Restart; YAML-only when Admin is off |
+| `rover.gateway.trace.slowThresholdMillis` | `100` | Slow-request threshold (ms) | Restart / runtime |
+| `rover.gateway.trace.sampleRate` | `0.0` | Sample rate `0.0..1.0` (`0` slow requests only, `1` all requests) | Restart / runtime |
+| `rover.gateway.otlp.enabled` | `false` | Master switch for async OTLP/HTTP JSON trace export | Restart |
+| `rover.gateway.otlp.endpoint` | `http://127.0.0.1:4318/v1/traces` | OTLP/HTTP Traces ingestion endpoint | Restart |
+| `rover.gateway.otlp.serviceName` | `rover-gateway` | `service.name` resource attribute attached to exported spans | Restart |
+| `rover.gateway.otlp.headers` | `{}` | Extra HTTP headers sent to the OTLP collector (e.g. `Authorization`) | Restart |
+| `rover.gateway.otlp.batchSize` | `128` | Max spans per export batch | Restart |
+| `rover.gateway.otlp.flushIntervalMillis` | `2000` | Periodic flush interval (ms) | Restart |
+| `rover.gateway.otlp.queueCapacity` | `4096` | Bounded async queue capacity (drops on overflow to protect traffic) | Restart |
+| `rover.gateway.otlp.timeoutMillis` | `3000` | HTTP export timeout (ms) | Restart |
+
+### Service discovery, global filters, rate limit, circuit breaker, retry & CORS
+
+| Key | Default | Description | Apply |
+| --- | --- | --- | --- |
 | `rover.gateway.discovery.type` | `STATIC` in code / `nameserver` in example | `static`, `nameserver`, or `nacos` | Restart |
 | `rover.gateway.discovery.nameserver.address` | `127.0.0.1:8888` | Nameserver TCP address | Restart |
-| `rover.gateway.discovery.nameserver.reconcileIntervalMs` | `30000` | Local-cache reconciliation interval | Restart |
+| `rover.gateway.discovery.nameserver.reconcileIntervalMs` | `30000` | Local-cache reconciliation interval (ms) | Restart |
 | `rover.gateway.discovery.nameserver.token` | empty | Gateway-to-Nameserver protocol token | Restart |
-| `rover.gateway.discovery.nacos.serverAddr` | `127.0.0.1:8848` | Nacos address; required when `discovery.type=nacos`. Build with `-Pnacos` or add the adapter yourself | Restart |
-| `rover.gateway.discovery.nacos.namespace` | empty | Namespace ID. Leave empty for public; do not set `public` | Restart |
+| `rover.gateway.discovery.nacos.serverAddr` | `127.0.0.1:8848` | Nacos address; required when `discovery.type=nacos` (build with `-Pnacos` or include the adapter) | Restart |
+| `rover.gateway.discovery.nacos.namespace` | empty | Namespace ID; leave empty for public (do not write `public`) | Restart |
 | `rover.gateway.discovery.nacos.username` | empty | Nacos username; leave empty when auth is off | Restart |
 | `rover.gateway.discovery.nacos.password` | empty | Nacos password; leave empty when auth is off | Restart |
-| `rover.gateway.discovery.nacos.timeoutMs` | `3000` | Naming request timeout in milliseconds | Restart |
-| `rover.gateway.filters.enabled` | `true` | Startup filter switch | Restart; runtime key below |
-| `rover.gateway.filters.pluginDir` | `plugins` | Filter/LoadBalancer JAR directory | Restart |
-| `rover.gateway.filters.accessLog` | `true` | Assemble access-log filter; logs at debug | Restart |
+| `rover.gateway.discovery.nacos.timeoutMs` | `3000` | Naming request timeout (ms) | Restart |
+| `rover.gateway.loadbalance.strategy` | `round_robin` | Load balancer: `round_robin`, `random`, `weighted_round_robin`, `ip_hash`, `least_connections`, or custom SPI `name()` / FQCN | Restart |
+| `rover.gateway.filters.enabled` | `true` | Global filter chain switch | Restart; runtime key below |
+| `rover.gateway.filters.pluginDir` | `plugins` | External Filter / LoadBalancer / RoutePluginFactory JAR directory | Restart |
+| `rover.gateway.filters.accessLog` | `true` | Assemble access-log filter (logs at `DEBUG`, silent at default `INFO`) | Restart |
 | `rover.gateway.filters.classes` | `[]` | Explicit filter implementation FQCNs | Restart |
-| `rover.gateway.rateLimit.enabled` | `false` | Per-Gateway local rate-limit switch | Restart |
-| `rover.gateway.rateLimit.algorithm` | `token_bucket` | `token_bucket` or `sliding_window` | Restart |
-| `rover.gateway.rateLimit.key` | `path` | `global` for one instance or `path` per request path | Restart |
-| `rover.gateway.rateLimit.permitsPerSecond` | `1000` | Token-bucket refill rate | Restart |
-| `rover.gateway.rateLimit.burst` | `2000` | Token-bucket capacity/burst limit | Restart |
-| `rover.gateway.rateLimit.limit` | `1000` | Maximum requests in a sliding window | Restart |
-| `rover.gateway.rateLimit.windowSeconds` | `1` | Sliding-window length, 1..3600 seconds | Restart |
-| `rover.gateway.circuitBreaker.enabled` | `false` | Process-local circuit breaker; consecutive failures per upstream `host:port` | Restart |
-| `rover.gateway.circuitBreaker.failureThreshold` | `5` | Consecutive failures before opening | Restart |
-| `rover.gateway.circuitBreaker.openSeconds` | `10` | How long to stay open, 1..3600 seconds | Restart |
-| `rover.gateway.circuitBreaker.recovery` | `all` | `all` = everyone may retry after the rest; `half` = one probe only | Restart |
-| `rover.gateway.retry.enabled` | `false` | Retry the next instance on connect failure before the request is sent | Restart |
-| `rover.gateway.rewrite.stripPrefix` | empty | Global rewrite prefix | Restart |
-| `rover.gateway.cors.enabled` | `false` in code / `true` in example | CORS switch | Restart |
-| `rover.gateway.cors.allowedOrigins` | `[]` | Allowed origins; use `*` only for development | Restart |
+| `rover.gateway.rateLimit.enabled` | `false` | Per-Gateway local rate-limit switch (auto-skipped for routes that enable the route-level `rate-limit` plugin) | Restart / runtime |
+| `rover.gateway.rateLimit.algorithm` | `token_bucket` | `token_bucket` or `sliding_window` | Restart / runtime |
+| `rover.gateway.rateLimit.key` | `path` | `global` for one instance or `path` per request path | Restart / runtime |
+| `rover.gateway.rateLimit.permitsPerSecond` | `1000` | Token-bucket refill rate | Restart / runtime |
+| `rover.gateway.rateLimit.burst` | `2000` | Token-bucket capacity/burst limit | Restart / runtime |
+| `rover.gateway.rateLimit.limit` | `1000` | Max requests in a sliding window | Restart / runtime |
+| `rover.gateway.rateLimit.windowSeconds` | `1` | Sliding-window length (`1..3600` seconds) | Restart / runtime |
+| `rover.gateway.circuitBreaker.enabled` | `false` | Process-local circuit breaker per upstream `host:port` | Restart / runtime |
+| `rover.gateway.circuitBreaker.failureThreshold` | `5` | Consecutive failures before opening | Restart / runtime |
+| `rover.gateway.circuitBreaker.openSeconds` | `10` | Open duration (`1..3600` seconds) | Restart / runtime |
+| `rover.gateway.circuitBreaker.recovery` | `all` | `all` = reopen all traffic after rest; `half` = single probe | Restart / runtime |
+| `rover.gateway.retry.enabled` | `false` | Retry next instance once on connect failure before request is sent | Restart / runtime |
+| `rover.gateway.rewrite.stripPrefix` | empty | Global rewrite prefix (prefer per-route `stripPrefix`) | Restart |
+| `rover.gateway.cors.enabled` | `false` in code / `true` in example | Global CORS switch (prefer route-level `cors` plugin for fine-grained control) | Restart |
+| `rover.gateway.cors.allowedOrigins` | `[]` | Allowed origins (`*` for development only) | Restart |
 | `rover.gateway.cors.allowedMethods` | `[]` | Allowed HTTP methods | Restart |
-| `rover.gateway.cors.allowedHeaders` | `[]` | Allowed headers; `*` means any | Restart |
+| `rover.gateway.cors.allowedHeaders` | `[]` | Allowed headers (`*` means any) | Restart |
 | `rover.gateway.cors.credentials` | `false` | Allow credentials | Restart |
-| `rover.gateway.cors.maxAgeSeconds` | `1800` | CORS preflight cache duration | Restart |
+| `rover.gateway.cors.maxAgeSeconds` | `1800` | CORS preflight cache duration (seconds) | Restart |
+| `rover.gateway.pluginConfigs` | `{}` | Reusable named plugin templates (`bundleId -> {pluginName -> configMap}`), referenced by routes via `pluginConfigId` | Restart / `/_manage/plugin-configs` hot reload |
 
-The local limiter keeps state inside each Gateway process and does not call Nameserver or an external store. In a multi-instance deployment each Gateway counts independently. For user-, tenant-, or globally coordinated limits, disable this switch and use a custom Filter plugin.
+Behavior notes:
 
-The process-local circuit breaker is also off by default. When enabled it counts consecutive failures per `host:port`: connect failure, timeout, and upstream 5xx increment; 2xx/4xx reset. Open instances are skipped at pick time; if none remain, Gateway returns `503` with `CIRCUIT_OPEN`. It is not a separate Filter. Gateway replicas do not share state.
+- **Local limiter & circuit breaker**: both maintain in-process state only (replicas do not share counters). Use the route-level `rate-limit` plugin for per-route/header/IP quotas, or a custom plugin / external runner for globally coordinated limits.
+- **Connect-fail retry**: retries one alternate healthy instance only if the request was never sent (`resources.retries.connect` / `rover_gateway_retries_total{reason="connect"}`).
+- **`adminEnabled: false`**: skips the route transaction store, legacy route JSON, and runtime overlay, returning `404` on `/_manage/**` (while `/healthz` and `/readyz` continue to respond).
+- **503 rejection header**: `X-Rover-Reject-Reason` reports `INFLIGHT_LIMIT`, `NO_UPSTREAM`, or `CIRCUIT_OPEN`.
 
-Connect-fail retry is a separate switch, also off by default. When enabled, Gateway tries one other instance only if the request was never sent. Upstream 5xx, request timeout, a response already started, or a body already flushed to the first instance are not retried. Clients still retry business failures themselves. Counts are in `/_manage/metrics` `resources.retries.connect` and Prometheus `rover_gateway_retries_total{reason="connect"}`.
+### Route fields & 12 built-in route plugins
 
-Use `rover.gateway.adminEnabled: false` when Rover-Admin is not deployed and YAML must be the sole configuration source. Gateway then skips its route transaction store, legacy route JSON and runtime overlay, and `/_manage/**` returns `404`. This does not affect Nameserver discovery or business proxying. Existing state files are retained and take effect again if the flag is re-enabled.
+`rover.gateway.routes` is an array indexed by a compressed **Radix Tree** for multi-dimensional matching. Each route supports:
 
-A 503 response includes `X-Rover-Reject-Reason`: `INFLIGHT_LIMIT` (in-flight gate full; default `max(64, CPU×8)`, override with YAML `server.maxInflight` or `-Drover.gateway.maxInflight`), `NO_UPSTREAM` (no usable upstream), or `CIRCUIT_OPEN` (every candidate is open). Logs print `inflight=used/max`. Counts are in `/_manage/metrics` `resources.rejects` and Prometheus `rover_gateway_rejects_total`. This work runs only on the reject path.
+| Field | Description |
+| --- | --- |
+| `id` | Unique route identifier |
+| `businessPrefix` | Path pattern supporting static prefixes (`/api/orders`), path parameters (`/api/users/:id`), and wildcards (`/static/*filepath`) |
+| `hosts` | Optional list of `Host` patterns (exact `api.example.com` or wildcard `*.example.com`) |
+| `methods` | Optional list of HTTP methods (`GET`, `POST`, etc.) |
+| `priority` | Optional explicit priority integer (higher wins; default `0`) |
+| `conditions` | Optional list of `header`/`query` predicates (all must match): `{source, name, operator (==|!=|~=|in|exists), value, values}` |
+| `targetUrl` / `targetUrls` | Static upstreams (mutually exclusive with `targets`). Default `netty` outbound supports `http://`, `https://`, `h2://`, `h2c://`, `grpc://`, and `grpcs://`; `targetUrls` items accept `\|weight` |
+| `targets` | Dynamic / versioned targets (mutually exclusive with `targetUrl`/`targetUrls`): list of `{serviceName, group, weight}`. All targets on one route must share `serviceName`, `weight ∈ 0..10000` (`0` = paused), total weight `> 0` |
+| `stickyHeader` | Optional request header (`[A-Za-z0-9-]+`) for sticky canary routing; falls back to client IP when omitted |
+| `stripPrefix` | Optional path prefix stripped before forwarding |
+| `requestTimeoutMillis` | Optional per-route upstream request timeout override (ms) |
+| `streamIdleTimeoutSeconds` | Optional per-route SSE/WS idle timeout override (seconds; `0` = unlimited) |
+| `pluginConfigId` | Optional reference to a reusable bundle defined in `rover.gateway.pluginConfigs` (validated at startup) |
+| `plugins` | Optional inline route-level plugin map (`pluginName -> configMap`); inline entries override same-named plugins inherited from `pluginConfigId`. Every plugin accepts `_priority` and `_disabled` |
 
-### Route fields
+**12 built-in route-level plugins** (ordered by default priority; full schema and examples in [Route Plugins Guide](./ROUTE_PLUGINS.zh-CN.md)):
 
-`rover.gateway.routes` is an array. Each item supports `id`, `businessPrefix`,
-`targetUrl`, `targetUrls`, `targets`, `stickyHeader`, and `stripPrefix`.
+| Plugin | Capability |
+| --- | --- |
+| `mock-response` | Short-circuit at the gateway with custom status, headers, and body |
+| `ip-restriction` | CIDR allowlist / denylist (pairs with `trustedProxies`) |
+| `cors` | Fine-grained per-route CORS and preflight handling |
+| `waf` | Aho-Corasick + ReDoS-safe WAF rules (SQLi / XSS / traversal; `block` or `log` mode) |
+| `key-auth` | Constant-time API key verification and consumer header propagation |
+| `jwt-auth` | HS256/RS256 JWT signature/expiry verification and claim-to-header mapping |
+| `rate-limit` | Per-route token bucket or sliding window limiter (by IP, header, or route) |
+| `fault-injection` | Non-blocking delay injection and probabilistic abort for chaos testing |
+| `header-rewrite` | Request header set/add/remove and URI path rewrite |
+| `traffic-mirror` | Async non-blocking shadow traffic mirroring |
+| `ext-plugin-pre-req` | High-performance binary protocol bridge to external cross-language runners (Rust / Python; see [`ext-runners/`](../ext-runners/README.md)) |
+| `response-rewrite` | Response header manipulation before flushing back to the client |
 
-A route picks one upstream kind:
-
-- **Static** — `targetUrl` or `targetUrls`; a `targetUrls` item may use
-  `http://host:port|weight`.
-- **Dynamic / versioned** — `targets`, a list of `{serviceName, group, weight}`.
-
-The two are mutually exclusive: setting both on one route is rejected. The old
-flat `serviceName` / `group` fields were removed. A route may still use static
-addresses while `discovery.type` is `nameserver` or `nacos`, as long as that
-route uses only static addresses.
-
-Versioned targets are validated as "one service, several groups":
-
-- every `targets` item needs a non-empty `serviceName`;
-- all targets on one route must share the same `serviceName` — a route is not a
-  general multi-service aggregation, so per-version metrics and rollback keep a
-  single meaning;
-- `weight` is `0..10000`; `weight: 0` means "registered but receives no
-  traffic", which is how a version is paused without deleting it;
-- `(serviceName, group)` must not repeat;
-- the total weight must be greater than 0.
-
-`group` is the registry's general-purpose business group; a gray route merely
-**reuses it as the version dimension** (`v1` / `v2` / …), which is why there is no
-separate version field. The optional `stickyHeader` names the request header used
-for sticky routing and must match `[A-Za-z0-9-]+`. When it is absent the client IP
-is used, and when both are empty the request is routed by weight.
-
-A 95/5 canary:
+A 95/5 canary with a reusable plugin bundle:
 
 ```yaml
-routes:
-  - id: order-api
-    businessPrefix: /api/orders
-    targets:
-      - serviceName: order-service
-        group: v1
-        weight: 95
-      - serviceName: order-service
-        group: v2
-        weight: 5
-    stripPrefix: /api
+rover:
+  gateway:
+    pluginConfigs:
+      public-api-base:
+        cors:
+          allowOrigins: ["https://app.example.com"]
+        response-rewrite:
+          set:
+            X-Content-Type-Options: "nosniff"
+    routes:
+      - id: order-api
+        businessPrefix: /api/orders/:id
+        hosts: ["api.example.com"]
+        methods: [GET, POST]
+        priority: 10
+        targets:
+          - serviceName: order-service
+            group: v1
+            weight: 95
+          - serviceName: order-service
+            group: v2
+            weight: 5
+        stripPrefix: /api
+        requestTimeoutMillis: 15000
+        pluginConfigId: public-api-base
+        plugins:
+          waf:
+            mode: block
+          jwt-auth:
+            algorithm: HS256
+            secret: "replace-with-32-char-production-secret"
 ```
 
-Raising `v2` from `5` to `20` (and `v1` from `95` to `80`) keeps the same keys on
-`v2`: the weight interval only extends leftward, so a user already on the canary
-is not pushed back to `v1`. See
-[Gateway versioned gray release](./gateway-gray-release.md) for the selection
-algorithm and the management flow.
+Raising `v2` from `5` to `20` (and `v1` from `95` to `80`) keeps the same keys on `v2` (weight intervals only expand leftward). See [Gateway versioned gray release](./gateway-gray-release.md) for the algorithm and management flow.
 
-Default `outbound=netty` accepts `http://` only. Startup and hot-reload reject
-`https://` so a config cannot pass and then fail on the first request. If the
-upstream is really HTTPS, set `proxy.outbound` to `jdk` and restart.
-Admin-saved routes and operation receipts share a transaction in `config/routes.overlay.json.state.mv.db`,
-with a generation/high-water witness, and replace the YAML route list as
-a whole.
+Admin-saved routes and operation receipts share a transaction in persistent storage: by default the single SQLite file `config/routes.overlay.json.state.db` (paired with a `.fence.json` generation/high-water witness), or the configured MySQL/PostgreSQL database when `rover.gateway.storage.type` is set (`.state.mv.db` applies only when explicitly set to `h2`), replacing the YAML route list as a whole. See [`deploy/docker/config/rover-gateway-nacos.yml`](../deploy/docker/config/rover-gateway-nacos.yml) for a full Nacos example.
 
 ## Gateway runtime configuration
 
@@ -272,34 +358,15 @@ a whole.
 | `gateway.trace.slowThresholdMillis` | `100` | Record a timeline when a request exceeds this value |
 | `gateway.trace.sampleRate` | `0.0` | `0` slow requests only, `1` all requests, or a decimal in `0..1` |
 
-Plugins that implement `ConfigurablePlugin` add their own hot-reloadable keys
-under `gateway.plugin.<namespace>.<key>`. The actual keys, defaults, options,
-and validation are declared by each plugin and appear in Admin only while that
-plugin is loaded. Their values are persisted in the same overlay. This does
-not make plugin JAR installation or replacement hot-reloadable.
+Plugins implementing `ConfigurablePlugin` add hot-reloadable keys under `gateway.plugin.<namespace>.<key>`. Changing built-in rate-limit settings or toggling the circuit breaker rebuilds the filter chain atomically while in-flight requests finish on their original chain.
 
-Changing any built-in rate-limit setting rebuilds the filter chain atomically:
-in-flight requests keep their original filter instance, while subsequent
-requests use the new limiter. The limiter is local to each Gateway process;
-it is not a distributed quota.
-
-Toggling the circuit breaker rebuilds the filter chain so a disabled breaker
-is not held on the pick path. Threshold, open window, and `recovery` mutate
-the live settings object and keep existing open-state.
-
-Except for `gateway.loadbalance.strategy`, these hot-update keys are persisted
-to `config/gateway-runtime.overlay.json`. Adding or
-replacing plugin JARs, or changing ports, bind addresses, tokens, discovery
-type, plugin directories, or CORS requires a Gateway restart.
+Except for `gateway.loadbalance.strategy`, hot-update keys persist to `config/gateway-runtime.overlay.json`. Adding/replacing plugin JARs or changing ports, bind addresses, tokens, discovery, TLS startup settings, active health checks, OTLP, storage backend, or global CORS requires a Gateway restart.
 
 ### Configuration precedence
 
-With `adminEnabled: true`, startup precedence is **YAML baseline → persistent managed state**. An Admin save makes managed state win after restart; merely opening Admin does not write it. Runtime config overlays are full snapshots and may preserve older values for other keys. Inspect `config/gateway-runtime.overlay.json` for runtime settings, and `config/routes.overlay.json.state.mv.db` for routes. Legacy route JSON is only a migration input; see [receipt recovery rules](gateway-operation-receipts.zh-CN.md).
+With `adminEnabled: true`, startup precedence is **YAML baseline → persistent managed state (runtime overlay + route transaction store)**. An Admin save makes managed state win after restart; merely opening Admin does not write it. Inspect `config/gateway-runtime.overlay.json` for runtime settings and the route transaction store (default SQLite `config/routes.overlay.json.state.db`, or your MySQL/PostgreSQL database) for routes; see [receipt recovery rules](gateway-operation-receipts.zh-CN.md).
 
-`gateway.loadbalance.strategy` is not edited from Admin and is not written to
-`config/gateway-runtime.overlay.json`. Configure a custom LoadBalancer with an
-SPI `name()` or implementation FQCN in `rover-gateway.yml`, then restart Gateway
-so this startup decision remains owned by YAML.
+`gateway.loadbalance.strategy` is not edited from Admin and is not written to `config/gateway-runtime.overlay.json`.
 
 ## Nameserver startup configuration
 
@@ -311,7 +378,11 @@ so this startup decision remains owned by YAML.
 | `rover.nameserver.manageBindHost` | `0.0.0.0` | HTTP bind address | Restart |
 | `rover.nameserver.token` | empty | Protocol token; blank = no auth (startup WARN). Prefer non-empty or strict security | Restart |
 | `rover.nameserver.adminToken` | empty | `/_manage/**` management token; same as above | Restart |
-| `rover.nameserver.clientApiEnabled` | `false` | Enable `/v1/client/**` HTTP+JSON registration API | Restart |
+| `rover.nameserver.clientApiEnabled` | `false` | Enable `/v1/client/**` HTTP+JSON registration, heartbeat, deregistration, **and service discovery (`GET /v1/client/instances` with `ETag`/`If-None-Match` 304 caching)** for [`clients/`](../clients/README.md) SDKs | Restart |
+| `rover.nameserver.heartbeatTimeoutMillis` | `15000` | Heartbeat timeout (ms) before marking an instance unhealthy | Restart / runtime |
+| `rover.nameserver.healthCheckIntervalMillis` | `5000` | Health check scan interval (ms) | Restart / runtime |
+| `rover.nameserver.instanceExpireMillis` | `30000` | Ephemeral instance expiration timeout (ms) | Restart / runtime |
+| `rover.nameserver.pushEnabled` | `true` | Service-change push switch | Restart / runtime |
 | `rover.nameserver.writeAckMode` | `SINGLE` | `SINGLE`/`HALF`/`ALL`; single-node semantics today | Restart |
 | `rover.nameserver.allowClientAckOverride` | `false` | Allow clients to override ACK strength | Restart |
 | `rover.nameserver.cluster.enabled` | `false` | Reserved cluster switch; keep disabled today | Restart |
@@ -328,7 +399,6 @@ so this startup decision remains owned by YAML.
 | `nameserver.instance.expireMillis` | `30000` | Expire and remove ephemeral instances after this duration |
 | `nameserver.push.enabled` | `true` | Service-change push switch |
 
-These keys are persisted to `config/nameserver-runtime.overlay.json` and remain
-subject to component validation and instance state.
+These keys persist to `config/nameserver-runtime.overlay.json` and remain subject to component validation and instance state.
 
-`managePort: 0` only disables the Nameserver HTTP management listener; it does not currently ignore an existing `config/nameserver-runtime.overlay.json`. Inspect or remove the applicable overlay value when YAML must regain ownership.
+`managePort: 0` only disables the Nameserver HTTP management listener; it does not ignore an existing `config/nameserver-runtime.overlay.json`. Inspect or remove the applicable overlay value when YAML must regain ownership.
