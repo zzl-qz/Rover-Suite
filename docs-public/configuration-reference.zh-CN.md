@@ -54,6 +54,11 @@ Agent 外部遥测使用 `rover.agent.telemetry.sources`（默认空）与 `rove
 | `server.servlet.session.cookie.same-site` | `strict` | 会话 Cookie 的 SameSite 策略 | 重启 |
 | `management.server.address` | `127.0.0.1` | Actuator 独立管理口监听地址（环境变量 `ROVER_ADMIN_MANAGEMENT_ADDRESS`），避免 `/actuator/**` 暴露在 9090 对外端口 | 重启 |
 | `management.server.port` | `9091` | Actuator 独立管理口端口（环境变量 `ROVER_ADMIN_MANAGEMENT_PORT`） | 重启 |
+| `rover.cluster.lease.enabled` | `true` | 开启基于数据库的 Admin HA 分布式主租约（`JdbcDistributedLeaseManager`，表 `rover_cluster_leases`）；数据库不可用或关闭时自动退回单机模式 | 重启 |
+| `rover.cluster.lease.node-id` | 空（自动 `<hostname>-<uuid>`） | 当前 Admin 节点唯一标识，写入 `rover_cluster_leases` 并通过 `GET /api/cluster/lease` 返回 | 重启 |
+| `rover.cluster.lease.name` | `rover-admin-leader` | 分布式主租约名称 | 重启 |
+| `rover.cluster.lease.ttl-seconds` | `15` | 租约 TTL（秒）；主节点宕机超时后备节点自动抢主并递增防脑裂 `fencingToken` | 重启 |
+| `rover.cluster.lease.renew-interval-seconds` | `5` | 主节点心跳续租间隔（秒，必须小于 `ttl-seconds`） | 重启 |
 
 `rover.admin.admin-token` 只在 Admin 调用 Gateway/Nameserver 时作为 `X-Rover-Admin-Token` 发送，与登录鉴权无关。
 
@@ -116,6 +121,8 @@ Admin 的运行证据、遥测采样、控制台账号、安全策略与 Agent �
 | `rover.gateway.adminToken` | 空 | `/_manage/**` 管理口 token；空=不鉴权（启动 WARN）。正式机建议非空，或设 `ROVER_STRICT_SECURITY=true` | 重启 |
 | `rover.gateway.server.bindHost` | `0.0.0.0` | 业务监听地址 | 重启 |
 | `rover.gateway.server.workerThreads` | `0`（自动收敛 `[2, 16]`） | Netty Worker EventLoop 线程数。`0` 表示按 `min(max(2, CPU), 16)` 自动收敛（避免高核数宿主机过度抢占），允许范围 `0~256` | 重启；也可用 `-Drover.gateway.workerThreads` |
+| `rover.gateway.server.reusePort` | `false` | 是否启用内核 `SO_REUSEPORT`（Linux Epoll / macOS KQueue 原生传输生效） | 重启；也可用 `-Drover.gateway.server.reusePort` |
+| `rover.gateway.server.tcpFastOpen` | `0`（关闭） | `TCP_FASTOPEN` 监听队列长度；正数（如 `256`）在支持的原生 Epoll/KQueue 传输下启用 | 重启；也可用 `-Drover.gateway.server.tcpFastOpen` |
 | `rover.gateway.server.dispatchOnEventLoop` | `false` | 业务 Handler 是否留在 EventLoop 直接执行（EventLoop Execution）。默认 `false` 走业务线程池，与收发包解耦；确认全路径无阻塞插件且未启用外部阻塞逻辑时可改 `true` 以减少一次线程切换 | 重启；也可用 `-Drover.gateway.dispatchOnEventLoop` |
 | `rover.gateway.server.ioTransport` | `auto` | 入站 EventLoop 与出站 Channel 使用同一套 I/O 传输层。`auto`：Linux 自动选 Epoll（Docker Linux 容器默认激活），macOS 自动选 KQueue，原生库不可用时退 NIO。也可固定为 `nio` / `epoll` / `kqueue` | 重启；也可用 `-Drover.gateway.ioTransport` |
 | `rover.gateway.server.maxContentLengthBytes` | `1048576` | 请求体上限（入站管道流式计数，超限回 413 并关闭连接、立即拆掉上游），不经过 `HttpObjectAggregator` | 重启 |
@@ -158,9 +165,9 @@ Admin 的运行证据、遥测采样、控制台账号、安全策略与 Agent �
 | `rover.gateway.storage.password` | 空 | 外置数据库密码 | 重启 |
 | `rover.gateway.storage.maxPoolSize` | `0`（自动） | 连接池大小；`<=0` 按数据库类型取默认（嵌入式 `4`，外置 MySQL/PostgreSQL `10`） | 重启 |
 
-### 原生 TLS / SNI / ALPN HTTP/2 与出站信任（`rover.gateway.tls.*`）
+### 原生 BoringSSL TLS / SNI / ALPN HTTP/2 与入站/出站 mTLS（`rover.gateway.tls.*`）
 
-Gateway 原生支持入站 TLS 1.3/1.2 终止、多域名精确/通配 SNI、ALPN `h2` / `http/1.1` 协商（优先 BoringSSL/OpenSSL，不可用自动回退 JDK TLS）、`SniCertRegistry` / `GatewayHttpServer.reloadTls(...)` 原子证书热重载，以及出站 `https://` / `wss://` / `h2://` / `grpcs://` 的 SNI 与 RFC 2818 主机名校验。
+Gateway 默认内置原生 BoringSSL（`io.netty:netty-tcnative-boringssl-static:2.0.69.Final`，自动激活为 `sslProvider=OPENSSL`，不可用时自动回退 JDK TLS），原生支持入站 TLS 1.3/1.2 终止、多域名精确/通配 SNI、ALPN `h2` / `http/1.1` 协商、入站/出站 mTLS 与防伪造验真证书头透传、`SniCertRegistry` / `GatewayHttpServer.reloadTls(...)` 原子证书热重载，以及出站 `https://` / `wss://` / `h2://` / `grpcs://` 的 SNI 与 RFC 2818 主机名校验。
 
 | 配置 | 默认值 | 说明 | 生效方式 |
 | --- | --- | --- | --- |
@@ -170,11 +177,74 @@ Gateway 原生支持入站 TLS 1.3/1.2 终止、多域名精确/通配 SNI、ALP
 | `rover.gateway.tls.keyPassword` | 空 | 加密私钥口令；未加密留空 | 重启 |
 | `rover.gateway.tls.http2Enabled` | `true` | 启用入站 TLS 时是否通过 ALPN 协商 `h2`（与 `http/1.1` 共存） | 重启 |
 | `rover.gateway.tls.protocols` | `["TLSv1.3", "TLSv1.2"]` | 允许的 TLS 协议版本列表 | 重启 |
+| `rover.gateway.tls.clientAuth` | `NONE` | 入站 mTLS 客户端证书认证模式：`NONE`（默认）、`OPTIONAL` 或 `REQUIRE`（大小写不敏感） | 重启 |
+| `rover.gateway.tls.trustCertPath` | 空（系统 CA） | 入站 mTLS 校验客户端证书所用的 CA PEM 证书路径；留空使用 JVM 默认信任库 | 重启 |
+| `rover.gateway.tls.forwardClientCertHeaders` | 自动（`clientAuth != NONE` 时默认 `true`） | 剥离客户端伪造的 `X-Client-Cert-*` 请求头，并向后端透传经 mTLS 验真的证书身份头（如 `X-Client-Cert-CN`、64 位 SHA-256 `X-Client-Cert-Fingerprint`） | 重启 |
 | `rover.gateway.tls.sniCerts.<hostname>.certPath` | 空 | 多域名 SNI 证书路径；`<hostname>` 支持精确域名与通配符（如 `*.example.com`） | 重启（支持 `SniCertRegistry` 原子重载） |
 | `rover.gateway.tls.sniCerts.<hostname>.keyPath` | 空 | 对应 SNI 域名私钥路径 | 重启 |
 | `rover.gateway.tls.sniCerts.<hostname>.keyPassword` | 空 | 对应 SNI 私钥口令（可选） | 重启 |
 | `rover.gateway.tls.outboundTrustCertPath` | 空（系统 CA） | 出站 `https://`/`wss://`/`h2://`/`grpcs://` 自定义受信任 CA PEM 证书路径；留空使用 JVM 默认信任库 | 重启；也可用 `-Drover.gateway.tls.outboundTrustCertPath` |
+| `rover.gateway.tls.outboundCertPath` | 空 | 出站 mTLS 向后端出示的客户端证书 PEM 路径（须与 `outboundKeyPath` 成对配置） | 重启；也可用 `-Drover.gateway.tls.outboundCertPath` |
+| `rover.gateway.tls.outboundKeyPath` | 空 | 出站 mTLS 向后端出示的客户端私钥 PEM 路径（须与 `outboundCertPath` 成对配置） | 重启；也可用 `-Drover.gateway.tls.outboundKeyPath` |
+| `rover.gateway.tls.outboundKeyPassword` | 空 | 出站 mTLS 客户端私钥口令（可选） | 重启；也可用 `-Drover.gateway.tls.outboundKeyPassword` |
 | `rover.gateway.tls.outboundInsecureSkipVerify` | `false` | 出站 TLS 是否跳过证书与主机名校验（**仅限本地自签测试**，生产严禁开启） | 重启；也可用 `-Drover.gateway.tls.outboundInsecureSkipVerify` |
+
+### 全局异步结构化访问日志（`rover.gateway.accessLog.*`）
+
+无锁有界异步 JSON 访问日志引擎（`GlobalAccessLogSettings` / `AsyncAccessLogWriter`），支持 `stdout`、滚动 JSONL `file` 与 `http`（NDJSON / OTLP Logs）输出目标，默认对 `authorization`、`cookie`、`x-api-key` 脱敏为 `[REDACTED]`。所有字段均支持 `-Drover.gateway.accessLog.<字段名>` 覆盖。
+
+| 配置 | 默认值 | 说明 | 生效方式 |
+| --- | --- | --- | --- |
+| `rover.gateway.accessLog.enabled` | `false` | 全局异步结构化访问日志总开关 | 重启；或 `-Drover.gateway.accessLog.enabled` |
+| `rover.gateway.accessLog.sink` | `stdout` | 输出目标：`stdout`、`file` 或 `http` | 重启 / `-D` |
+| `rover.gateway.accessLog.filePath` | 空 | 滚动 JSONL 日志文件路径（`sink=file` 时必填） | 重启 / `-D` |
+| `rover.gateway.accessLog.maxFileSizeMb` | `100` | 单文件滚动阈值（MiB，`1..10240`） | 重启 / `-D` |
+| `rover.gateway.accessLog.maxBackups` | `5` | 历史滚动备份保留份数（`0..100`） | 重启 / `-D` |
+| `rover.gateway.accessLog.httpEndpoint` | 空 | HTTP 日志接收端点（`sink=http` 时必填；路径以 `/v1/logs` 结尾自动使用 OTLP 格式） | 重启 / `-D` |
+| `rover.gateway.accessLog.alwaysLogErrors` | `true` | `>= 400` 响应不受 `sampleRate` 影响，始终记录 | 重启 / `-D` |
+| `rover.gateway.accessLog.slowThresholdMs` | `1000` | 耗时超过该阈值（毫秒）的慢请求始终记录 | 重启 / `-D` |
+| `rover.gateway.accessLog.sampleRate` | `1.0` | 正常请求的基础采样率（`0.0..1.0`） | 重启 / `-D` |
+| `rover.gateway.accessLog.maxQueueSize` | `16384` | 异步有界队列容量（`2..1048576`） | 重启 / `-D` |
+| `rover.gateway.accessLog.batchSize` | `256` | 单次批量刷盘条数（`1..65536`） | 重启 / `-D` |
+| `rover.gateway.accessLog.flushIntervalMs` | `200` | 定时刷盘间隔（毫秒，`1..60000`） | 重启 / `-D` |
+| `rover.gateway.accessLog.includeHeaders` | `[]` | 允许记录进 JSON 的请求头白名单 | 重启 / `-D`（逗号分隔） |
+| `rover.gateway.accessLog.redactHeaders` | `[]` | 额外脱敏为 `[REDACTED]` 的请求头（与默认 `authorization`/`cookie`/`x-api-key` 合并） | 重启 / `-D`（逗号分隔） |
+
+### 多节点实时配置同步总线（`rover.gateway.sync.*`）
+
+在多副本 Gateway 共享外部数据库部署时实时广播路由/插件版本变更（`GlobalSyncSettings` / `ConfigSyncBus`）。Redis Pub/Sub 底层使用共享 Lettuce 客户端（`io.lettuce:lettuce-core:6.3.2.RELEASE`）；PostgreSQL 使用原生 `LISTEN/NOTIFY`。所有字段均支持 `-Drover.gateway.sync.<字段名>` 覆盖。
+
+| 配置 | 默认值 | 说明 | 生效方式 |
+| --- | --- | --- | --- |
+| `rover.gateway.sync.enabled` | `false` | 开启多节点实时配置同步总线 | 重启；或 `-Drover.gateway.sync.enabled` |
+| `rover.gateway.sync.type` | 空 | 同步模式：`redis`、`postgresql`（别名 `postgres`）或 `polling`（`enabled=true` 时必填） | 重启 / `-D` |
+| `rover.gateway.sync.nodeId` | 空（自动） | 当前节点标识（用于过滤自身发出的同步事件） | 重启 / `-D` |
+| `rover.gateway.sync.channel` | `rover:config:sync`（Redis）/ `rover_config_sync`（PG） | Pub/Sub 或 `LISTEN/NOTIFY` 频道名 | 重启 / `-D` |
+| `rover.gateway.sync.redisHost` | `127.0.0.1` | `type=redis` 时的 Redis 主机 | 重启 / `-D` |
+| `rover.gateway.sync.redisPort` | `6379` | `type=redis` 时的 Redis 端口 | 重启 / `-D` |
+| `rover.gateway.sync.redisPassword` | 空 | `type=redis` 时的 Redis 密码 | 重启 / `-D` |
+| `rover.gateway.sync.redisDatabase` | `0` | `type=redis` 时的 Redis 数据库索引 | 重启 / `-D` |
+| `rover.gateway.sync.pgUrl` | 空（自动回退 PG `storage`） | `type=postgresql` 时的 JDBC URL；留空时自动复用已配置的 PostgreSQL `rover.gateway.storage.*` | 重启 / `-D` |
+| `rover.gateway.sync.pgUsername` | 空 | 显式指定 `pgUrl` 时的 PostgreSQL 用户名 | 重启 / `-D` |
+| `rover.gateway.sync.pgPassword` | 空 | 显式指定 `pgUrl` 时的 PostgreSQL 密码 | 重启 / `-D` |
+| `rover.gateway.sync.pollIntervalMs` | `2000`（`polling`）/ `500`（`postgresql`） | 轮询间隔（`type=polling`）或 PG 通知轮询超时（`type=postgresql`），单位毫秒 | 重启 / `-D` |
+
+### Kubernetes Ingress / Gateway API HTTPRoute 同步（`K8sSyncSettings` 与 Helm `gateway.k8sSync.*`）
+
+`rover-gateway-core` 内置零三方 SDK 依赖的 K8s Watch 同步适配器（`K8sGatewaySyncAdapter` + `K8sRouteTranslator` + `K8sSyncSettings`），支持自动读取 Pod In-Cluster ServiceAccount Token/CA、全量 List + `resourceVersion` Watch + `410 Gone` 自动全量重同步，并将 `networking.k8s.io/v1 Ingress` 与 `gateway.networking.k8s.io/v1 HTTPRoute` 原子翻译为 `RouteConfig` 快照。Helm 部署入口在 [`deploy/helm/rover-suite/values.yaml`](../deploy/helm/rover-suite/values.yaml) 的 `gateway.k8sSync.*`（启用后同步创建只读 `ClusterRole`/`ClusterRoleBinding`）。
+
+| 字段（`K8sSyncSettings` / Helm `gateway.k8sSync.*`） | 默认值 | 说明 |
+| --- | --- | --- |
+| `apiServerUrl` | In-Cluster `KUBERNETES_SERVICE_HOST`/`PORT` | 可选显式指定 Kubernetes API Server 地址 |
+| `bearerToken` / `tokenFilePath` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | ServiceAccount Token 或挂载文件路径 |
+| `caCertFilePath` / `insecureSkipTlsVerify` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` / `false` | 集群 CA 证书路径与 TLS 校验开关 |
+| `namespace` | `*`（全集群所有命名空间） | 目标命名空间过滤（`*` 或留空监听所有命名空间） |
+| `ingressClassName` | `rover` | 仅翻译匹配该 `ingressClassName` 的 `Ingress` 资源 |
+| `gatewayName` | 空（全部） | 仅翻译 `parentRefs.name` 匹配该名称的 `HTTPRoute` 资源 |
+| `clusterDomain` | `cluster.local` | 解析集群内 Service FQDN 使用的 DNS 后缀 |
+| `watchIngress` / `watchHttpRoute` | `true` / `true` | 是否分别监听 `Ingress` / `HTTPRoute`（至少启用一项） |
+| `connectTimeoutMillis` / `requestTimeoutMillis` / `watchTimeoutSeconds` | `5000` / `15000` / `300` | API 连接、请求与 Watch 长连超时参数 |
+| `initialBackoffMillis` / `maxBackoffMillis` / `validateRoutes` | `500` / `30000` / `true` | Watch 断连指数退避及发布前路由校验开关 |
 
 ### 主动上游健康检查（`rover.gateway.healthCheck.*`）
 
@@ -252,13 +322,15 @@ Gateway 在请求链路中原生透传/生成 W3C `traceparent` 与 `X-Trace-Id`
 
 本地限流、熔断与重试语义说明：
 
-- **本地限流**：只维护 Gateway 进程内状态，多实例部署各自独立计数；需按路由/按头/按 IP 限流可使用内置路由级 `rate-limit` 插件，需跨实例全局分布式限流可关闭内置限流并挂接自定义插件或外部 Runner。
+- **本地限流与分布式限流**：全局 `rover.gateway.rateLimit` 只维护 Gateway 进程内状态；需跨实例全局分布式限流时，启用内置路由级 `rate-limit` 插件并设置 `policy: redis`（底层采用共享连接池 `io.lettuce:lettuce-core:6.3.2.RELEASE`，支持单机、TLS `rediss://`、Sentinel、Cluster 与 Redis 断连自动降级本地 GCRA）。
 - **进程内熔断**：按实例 `host:port` 连续失败计数（连接失败、超时、上游 5xx 算失败；2xx/4xx 清零）。全被打开则回 `503`，响应头 `X-Rover-Reject-Reason: CIRCUIT_OPEN`。多 Gateway 不共享状态。
 - **换台重试**：仅在「连接失败、请求尚未发出且存在其他健康实例」时重试 1 次；计数见 `/_manage/metrics` 的 `resources.retries.connect` 和 Prometheus `rover_gateway_retries_total{reason="connect"}`。
 - **`adminEnabled: false`**：跳过路由事务库、旧 `config/routes.overlay.json` 和 `config/gateway-runtime.overlay.json`，`/_manage/**` 返回 `404`（`/healthz` 与 `/readyz` 探针仍正常响应）；适合纯 YAML 不可变部署。
 - **503 拒绝原因头**：Gateway 自身返回 `503` 时携带 `X-Rover-Reject-Reason`（`INFLIGHT_LIMIT` / `NO_UPSTREAM` / `CIRCUIT_OPEN`），日志打印 `inflight=已用/上限`。
 
-### 路由字段与 12 大内置路由级插件
+<a id="路由字段"></a>
+
+### 路由字段与 18 大内置路由级插件
 
 `rover.gateway.routes` 是路由数组，由前缀压缩 **Radix Tree** 进行多维高速匹配。每条路由支持以下字段：
 
@@ -279,22 +351,28 @@ Gateway 在请求链路中原生透传/生成 W3C `traceparent` 与 `X-Trace-Id`
 | `pluginConfigId` | 可选，引用 `rover.gateway.pluginConfigs` 中定义的命名插件模板 ID（启动强校验） |
 | `plugins` | 可选，路由级内联插件映射（`插件名 -> 参数表`）；与 `pluginConfigId` 合并时以路由内联配置优先；所有插件均支持通用元字段 `_priority` 与 `_disabled` |
 
-**12 个内置路由级插件**（按默认优先级从小到大执行，完整参数与编排示例见 [路由级插件使用指南](./ROUTE_PLUGINS.zh-CN.md)）：
+**18 个内置路由级插件**（按默认优先级从小到大执行，完整参数与编排示例见 [路由级插件使用指南](./ROUTE_PLUGINS.zh-CN.md)）：
 
-| 插件名 | 能力概述 |
-| --- | --- |
-| `mock-response` | 入口短路返回自定义状态码、响应头与响应体（维护挡板 / 契约 Mock） |
-| `ip-restriction` | 基于 CIDR 的 IP 白名单 / 黑名单访问控制（结合 `trustedProxies` 提取真实客户端 IP） |
-| `cors` | 路由级细粒度跨域策略与预检处理 |
-| `waf` | 基于 Aho-Corasick + 防回溯规则的内置安全防护（SQLi / XSS / 路径穿越等，支持阻断与观察模式） |
-| `key-auth` | 恒定时间比对 API Key 鉴权与消费者标识透传 |
-| `jwt-auth` | HS256/RS256 JWT 验签、过期校验与 Claim 头映射 |
-| `rate-limit` | 路由级令牌桶 / 滑动窗口限流（支持按 IP / 请求头 / 全局维度） |
-| `fault-injection` | 非阻塞延迟注入与指定比例错误状态码中止（混沌测试） |
-| `header-rewrite` | 请求头增删改与上游 URI 路径改写 |
-| `traffic-mirror` | 异步非阻塞影子流量镜像（不影响主链路延迟与结果） |
-| `ext-plugin-pre-req` | 通过高性能二进制协议调用跨语言外部插件 Runner（Rust / Python 等，见 [`ext-runners/`](../ext-runners/README.md)） |
-| `response-rewrite` | 上游响应写回客户端前的响应头增删改 |
+| 插件名 | 默认优先级 | 能力概述 |
+| --- | :---: | --- |
+| `access-log` | `10` | 无锁异步结构化 JSON 访问日志（`stdout`/`file`/`http` NDJSON 或 OTLP），默认敏感头脱敏 |
+| `mock-response` | `50` | 入口短路返回自定义状态码、响应头与响应体（维护挡板 / 契约 Mock） |
+| `proxy-cache` | `80` | `GET`/`HEAD` 响应缓存（单机内存 LRU 或共享 Lettuce Redis，支持单机、TLS `rediss://`、Sentinel、Cluster） |
+| `ip-restriction` | `100` | 基于 CIDR 的 IP 白名单 / 黑名单访问控制（结合 `trustedProxies` 提取真实客户端 IP） |
+| `request-validation` | `115` | 必填头/Query 正则与递归 JSON Schema 请求体前置校验（经 `InboundBodyPipe` 兼容流式请求体） |
+| `waf` | `120` | 紧凑 `char[]` Aho-Corasick 防 ReDoS WAF（`sqli`/`xss`/`path-traversal`/`cmd-injection`/`ssrf`/`scanner`，支持 `inspectBody` 与 `customRules`） |
+| `cors` | `150` | 路由级细粒度跨域策略与预检处理 |
+| `circuit-breaker` | `170` | 路由级错误率/慢调用率滑动窗口熔断器（`CLOSED`/`OPEN`/`HALF_OPEN`）与自定义降级响应 |
+| `fault-injection` | `180` | 非阻塞延迟注入与指定比例错误状态码中止（混沌测试） |
+| `key-auth` | `200` | 恒定时间比对 API Key 鉴权与消费者标识透传 |
+| `jwt-auth` | `210` | `HS256`/`HS384`/`HS512`/`RS256`/`ES256` 验签、PEM 公钥、内联/远程 JWKS 与 OIDC 自动发现及动态 `kid` 轮转 |
+| `ext-plugin-pre-req` | `250` | Netty EventLoop 非阻塞 TCP 与原生 UDS 二进制 RPC 跨语言外部插件桥接（Rust / Python，见 [`ext-runners/`](../ext-runners/README.md)） |
+| `rate-limit` | `300` | 路由级本地无锁 GCRA/滑窗或共享 Lettuce Redis 分布式 Lua 限流（断连自动降级本地） |
+| `grpc-transcode` | `390` | HTTP/1.1 JSON → HTTP/2 `application/grpc+json` 转码与 `grpc-status` 自动映射 HTTP 状态码 |
+| `header-rewrite` | `400` | 请求头增删改与上游 URI 路径改写 |
+| `response-rewrite` | `450` | 上游响应写回客户端前的响应头增删改 |
+| `response-compress` | `460` | 流式响应压缩（**仅支持 `gzip` / `deflate`**，不含 `brotli`/`zstd`；自动跳过 SSE 与小包） |
+| `traffic-mirror` | `480` | 异步非阻塞影子流量镜像（不影响主链路延迟与结果） |
 
 95/5 灰度与插件组合示例：
 

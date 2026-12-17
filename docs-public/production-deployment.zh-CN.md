@@ -4,25 +4,44 @@ Rover-Suite 定位为轻量单机或中小规模内网/容器化部署。生产�
 
 小团队最短清单（含「是 / 不是」边界）：[小团队上线 10 条](./small-team-go-live.zh-CN.md)。
 
-## 可抄改的配置样例
+## 可抄改的配置样例、Helm Chart 与可观测性套件
 
-完整 YAML 模板（含 TLS/SNI、主动健康检查、OTLP、SQLite/MySQL/PostgreSQL 存储、路由插件模板、限流与严格安全说明）：
+完整 YAML 模板（含 TLS/mTLS/SNI、主动健康检查、OTLP、SQLite/MySQL/PostgreSQL 存储、路由插件模板、限流与严格安全说明）：
 
 - [`deploy/production/README.md`](../deploy/production/README.md)
 - [`deploy/production/rover-nameserver.example.yml`](../deploy/production/rover-nameserver.example.yml)
 - [`deploy/production/rover-gateway.example.yml`](../deploy/production/rover-gateway.example.yml)
 - [`deploy/production/admin-application.example.yml`](../deploy/production/admin-application.example.yml)
+- **Kubernetes Helm Chart**：[`deploy/helm/rover-suite/`](../deploy/helm/rover-suite/Chart.yaml) 与安装说明 [`deploy/helm/README.md`](../deploy/helm/README.md)（内置 HPA、PDB、`/healthz`+`/readyz` 探针、TLS/mTLS Secret 挂载、非 root 只读根文件系统、K8s `Ingress`/`HTTPRoute` Watch RBAC、Redis 集群限流与 ZGC 开关）
+- **Grafana + Prometheus 监控告警套件**：[`deploy/observability/README.md`](../deploy/observability/README.md)（`grafana-dashboard-rover-gateway.json` 与 `prometheus-alerts-rover.yml`，100% 对齐 `/_manage/prometheus` 指标）
 
 本地 Docker 一键起见 [`deploy/docker/README.md`](../deploy/docker/README.md)（**仅演示**，勿把 demo token 直接上公网）；单机 systemd unit 示例见 [`deploy/systemd/README.md`](../deploy/systemd/README.md)。
 
-## TLS、HTTP/2、gRPC 与网络拓扑
+## 原生 BoringSSL TLS、入站/出站 mTLS、HTTP/2 与 gRPC
 
-Gateway 默认 `netty` 引擎已**原生支持**：
+Gateway 默认 `netty` 引擎已内置原生 BoringSSL（`io.netty:netty-tcnative-boringssl-static:2.0.69.Final`），并**原生支持**：
 
-- **入站 TLS 1.3 / 1.2 终止与多域名 SNI**：通过 `rover.gateway.tls.*` 配置默认证书与多域名 `sniCerts`（支持精确域名与通配符 `*.example.com`），内置 ALPN 自动协商 `h2` 与 `http/1.1`（明文端口同样支持自动探测 `h2c`），运行期可通过 `SniCertRegistry` / `GatewayHttpServer.reloadTls(...)` 原子热重载证书；
-- **端到端 HTTPS / WSS / HTTP/2 / gRPC 出站**：默认 `outbound=netty` 原生支持 `http://`、`https://`、`ws://`、`wss://`、`h2://`、`h2c://`、`grpc://`、`grpcs://` 上游，自动携带 SNI 并做 RFC 2818 主机名校验（私有 CA 通过 `rover.gateway.tls.outboundTrustCertPath` 注入，无需切换到旧版 `jdk` 出站）。
+- **原生 BoringSSL 加速（TLS 1.3 新建握手 +87.1%）**：Linux/macOS 自动启用（`sslProvider=OPENSSL, openSslAvailable=true`），原生库不可用时自动回退 JDK TLS。上线后可通过 `GET /_manage/status` 或 `roverctl doctor` 直接核验（`SSL Provider: OK OPENSSL (BoringSSL, native=true)`）。
+- **入站 TLS 1.3 / 1.2、多域名 SNI 与入站 mTLS**：通过 `rover.gateway.tls.*` 配置默认证书、多域名 `sniCerts`（精确与 `*.example.com` 通配）以及入站 mTLS（`clientAuth: NONE | OPTIONAL | REQUIRE`、`trustCertPath`、`forwardClientCertHeaders`）。开启 mTLS 后自动剥离客户端伪造的 `X-Client-Cert-*` 头并向后端透传经 TLS 验真的 `X-Client-Cert-CN` 与 64 位 SHA-256 `X-Client-Cert-Fingerprint`。内置 ALPN 自动协商 `h2` 与 `http/1.1`（明文端口自动探测 `h2c`），并支持 `SniCertRegistry` / `GatewayHttpServer.reloadTls(...)` 原子证书热重载。
+- **端到端 HTTPS / WSS / HTTP/2 / gRPC 与出站 mTLS**：默认 `outbound=netty` 原生支持 `http://`、`https://`、`ws://`、`wss://`、`h2://`、`h2c://`、`grpc://`、`grpcs://` 上游，自动携带 SNI、执行 RFC 2818 主机名校验，并支持自定义信任 CA（`outboundTrustCertPath`）与出站 mTLS 客户端证书（`outboundCertPath` + `outboundKeyPath` + 可选 `outboundKeyPassword`）。
 
-你既可以直接由 Rover Gateway 终止客户端 HTTPS/h2/gRPC，也可以按需在前端叠加云 LB / Nginx（用于边缘 DDoS / L4 负载均衡）；若前置代理，务必配置 `rover.gateway.server.trustedProxies`，确保 `ip-restriction`、`rate-limit` 与每 IP 长连接上限拿到真实客户端 IP。
+```yaml
+rover:
+  gateway:
+    tls:
+      enabled: true
+      certPath: /etc/rover/certs/server.crt
+      keyPath: /etc/rover/certs/server.key
+      http2Enabled: true
+      clientAuth: REQUIRE               # NONE | OPTIONAL | REQUIRE
+      trustCertPath: /etc/rover/certs/client-ca.crt
+      forwardClientCertHeaders: true    # 剥离伪造头，透传验真 CN 与 SHA-256 指纹
+      outboundTrustCertPath: /etc/rover/certs/upstream-ca.crt
+      outboundCertPath: /etc/rover/certs/gateway-client.crt
+      outboundKeyPath: /etc/rover/certs/gateway-client.key
+```
+
+你既可以直接由 Rover Gateway 终止客户端 HTTPS/mTLS/h2/gRPC，也可以按需在前端叠加云 LB / Nginx（用于边缘 DDoS / L4 负载均衡）；若前置代理，务必配置 `rover.gateway.server.trustedProxies`，确保 `ip-restriction`、`rate-limit` 与每 IP 长连接上限拿到真实客户端 IP。
 
 ## 最小安全加固配置
 
@@ -70,6 +89,76 @@ Gateway（路由变更回执、实例隔离、配置动作）与 Admin（运行�
 | **单机 / 小团队默认** | `sqlite`（默认，零配置） | Gateway 默认 `config/routes.overlay.json.state.db`（附 `.fence.json` 见证文件）；Admin 默认 SQLite WAL `./rover-logs/rover.db` | 先停进程或使用 `sqlite3 .backup` 做一致性备份，勿在写入中直接粗暴拷贝 WAL 散文件 |
 | **多节点共享 / 集中式生产** | `mysql`（MySQL 8）或 `postgresql`（PostgreSQL 16） | 在 `rover.gateway.storage.*` 与 `rover.admin.storage.*` 填入 `type`、`url`、`username`、`password`、`maxPoolSize`（默认 `10`），启动自动建表/迁移 | 使用数据库标准逻辑/物理备份（`mysqldump` / `pg_dump`），多节点共享同一状态库 |
 | **历史兼容** | `h2` | 仅用于兼容早期 `<path>.mv.db` 文件平滑迁移 | 迁移完成后建议切至 `sqlite` / `mysql` / `postgresql` |
+
+## 多节点实时配置同步与 Admin HA 分布式租约
+
+### 1. 多节点 Gateway 实时配置同步（`rover.gateway.sync.*`）
+
+多副本 Gateway 共享外部 PostgreSQL / MySQL 时，开启 `rover.gateway.sync.*` 即可实现百毫秒内自动热同步路由与插件变更（真 Docker E2E 实测：Redis 7.4 Pub/Sub **57.8 ms**，PostgreSQL 16 `LISTEN/NOTIFY` **88.3 ms**）：
+
+```yaml
+rover:
+  gateway:
+    sync:
+      enabled: true
+      type: redis                       # redis | postgresql | polling
+      channel: rover:config:sync        # Redis 默认值；PG 默认值为 rover_config_sync
+      redisHost: redis.internal
+      redisPort: 6379
+      redisPassword: "${ROVER_REDIS_PASSWORD}"
+      # 若 type: postgresql 且已使用 PG storage，可省略 pgUrl 自动复用存储配置
+```
+
+跨副本分布式限流（`rate-limit` `policy: redis`）与跨节点代理缓存（`proxy-cache` `store: redis`）底层统一共享 `io.lettuce:lettuce-core:6.3.2.RELEASE` 连接池（支持单机、TLS `rediss://`、Sentinel、Cluster），Redis 故障时自动降级本地 GCRA（0 个 500）。
+
+### 2. Admin HA 主备分布式租约（`rover.cluster.lease.*`）
+
+多副本 `rover-admin` 接入共享 MySQL / PostgreSQL 后，自动通过 `JdbcDistributedLeaseManager`（SQL 表 `rover_cluster_leases`）完成单主抢占、定时续租与防脑裂单调递增 `fencingToken`（真 Docker PostgreSQL E2E 实测：`kill -9` 主节点 `admin-a` 后备节点 `admin-b` 在 TTL 到期后自动接管，`fencingToken` 从 `1 → 2`）：
+
+```yaml
+rover:
+  cluster:
+    lease:
+      enabled: true
+      node-id: "${HOSTNAME}"            # 每个 Admin 副本唯一标识
+      name: rover-admin-leader
+      ttl-seconds: 15
+      renew-interval-seconds: 5
+```
+
+可通过 `GET /api/cluster/lease`（复用已登录 Admin `READ` 鉴权）实时查看当前 `leader`、`ownerId`、`fencingToken` 与过期时间戳。
+
+## Kubernetes Helm 一键部署与 Grafana/Prometheus 可观测套件
+
+### 1. 生产 Helm Chart（`deploy/helm/rover-suite/`）
+
+一键部署多副本生产集群（PostgreSQL + Redis + TLS/mTLS + Generational ZGC + K8s `Ingress`/`HTTPRoute` Watch RBAC）：
+
+```bash
+helm upgrade --install rover deploy/helm/rover-suite \
+  --namespace rover-system --create-namespace \
+  --set global.auth.existingSecretName=rover-auth \
+  --set gateway.storage.type=postgresql \
+  --set gateway.storage.external.url="jdbc:postgresql://postgres.db.svc.cluster.local:5432/rover_gateway" \
+  --set gateway.storage.external.existingSecretName=rover-db-creds \
+  --set gateway.redis.enabled=true \
+  --set gateway.redis.host="redis-master.redis.svc.cluster.local" \
+  --set gateway.redis.existingSecretName=rover-redis-creds \
+  --set gateway.tls.enabled=true \
+  --set gateway.tls.secretName=rover-gateway-tls \
+  --set gateway.tls.clientAuth=OPTIONAL \
+  --set gateway.tls.trustCertSecretName=rover-mtls-ca \
+  --set gateway.server.reusePort=true \
+  --set gateway.jvm.gcMode=zgc-generational \
+  --set gateway.k8sSync.enabled=true
+```
+
+完整参数表、HPA/PDB 配置与 `helm lint` 校验见 [`deploy/helm/README.md`](../deploy/helm/README.md)。
+
+### 2. Grafana 监控大盘与 Prometheus 告警规则（`deploy/observability/`）
+
+- 在 Grafana v10+ 中导入 [`deploy/observability/grafana-dashboard-rover-gateway.json`](../deploy/observability/grafana-dashboard-rover-gateway.json)，开箱展示 QPS、状态码、P95/P99 延迟、活跃 SSE/WS 流、网关拒绝原因（`inflight_limit`、`circuit_open`、`no_upstream`）、路由维度分布及 JVM 堆/GC 指标；
+- 将 [`deploy/observability/prometheus-alerts-rover.yml`](../deploy/observability/prometheus-alerts-rover.yml) 加载到 Prometheus 并采集 `/_manage/prometheus`（采集配置详见 [`deploy/observability/README.md`](../deploy/observability/README.md)）。
 
 ## Kubernetes 探针、主动健康检查与启动顺序
 
@@ -126,20 +215,24 @@ rover:
       expectedStatuses: [200, 204]
 ```
 
-## 容器容量参考（Docker 实测基线）
+## 容器容量参考与 Generational ZGC 调优建议
 
-以下数据来自 Phase 2 Docker Linux 容器独占零噪音实测（Netty Epoll、`workerThreads` 自动收敛、`io.netty.leakDetection.level=disabled`、默认 `INFO` 日志，每档 3 轮中位数，详见 [性能基准与生产调优指南](./PERFORMANCE_BENCHMARK.zh-CN.md)）：
+以下数据来自隔离 Docker Linux Epoll 容器实测（`maven:3.9-eclipse-temurin-25`、原生 BoringSSL、`workerThreads` 自动收敛、`io.netty.leakDetection.level=disabled`、默认 `INFO` 日志，每档 3 轮中位数；完整报告见 [性能基准与生产调优指南](./PERFORMANCE_BENCHMARK.zh-CN.md) 与 [性能报告](./performance-report.zh-CN.md)）：
 
 | 容器规格（JVM 参数） | 实测场景 | 中位 QPS / 吞吐 | P50 / P99 延迟 | 稳态容器 RSS |
 | --- | --- | --- | --- | --- |
-| **2C / 2G**（`-Xms512m -Xmx512m`） | 0 插件 HTTP 透传（`hey c=50`） | **37.9k ~ 41.9k QPS**（`EL=false`: 37,879 / `EL=true`: 41,940） | P50 `0.80 ms` / P99 `3.30~5.20 ms` | **~624 MiB** |
-| **4C / 4G**（`-Xms1g -Xmx1g`） | 0 ~ 7 插件 HTTP 代理链（含 WAF + JWT + W3C） | **46.8k ~ 56.7k QPS**（0 插件 55.8k / 5 插件 56.7k / 7 插件 46.8k~50.4k） | P50 `0.50~0.69 ms` / P99 `1.66~2.85 ms` | **~1.17 ~ 1.20 GiB** |
-| **4C / 4G**（`-Xms1g -Xmx1g`） | 入站原生 HTTPS/TLS 代理（`EL=true`, `c=32`） | **38.3k QPS** | P50 `0.64 ms` / P99 `2.29 ms` | **~1.19 GiB** |
-| **4C / 4G**（`-Xms1g -Xmx1g`） | 端到端 `h2c://` 多路复用（`c=32`） | **37.4k QPS** | P50 `0.75 ms` / P99 `2.34 ms` | **~1.21 GiB** |
-| **4C / 4G**（`-Xms1g -Xmx1g`） | 端到端 `grpc://`（`grpc-status: 0`, `c=32`） | **33.9k QPS** | P50 `0.83 ms` / P99 `2.65 ms` | **~1.22 GiB** |
-| **4C / 4G**（`-Xms1g -Xmx1g`） | 1 MB 大包流式 GET（`c=20`） | **6.87 GB/s**（`6,870.5 req/s`，直连保留率 `88.1%`） | P50 `2.4 ms` | **~1.23 ~ 1.25 GiB** |
+| **2C / 2G**（`-Xms512m -Xmx512m`） | 0 插件 HTTP 透传（`c=50`） | **35.1k ~ 49.5k QPS**（`hey` 15s: 35.1k~35.6k；`roverctl` 最高 49.5k） | P50 `0.61~0.80 ms` / P99 `2.88~3.30 ms` | **~624 MiB** |
+| **4C / 4G**（`-Xms1g -Xmx1g`） | 0 ~ 7+1 插件 HTTP 代理链（含 WAF + JWT + W3C） | **50.9k ~ 59.6k QPS**（0 插件 59.6k / 7+1 插件 50.9k~54.4k） | P50 `0.50~0.71 ms` / P99 `1.77~2.82 ms` | **~1.18 ~ 1.20 GiB** |
+| **4C / 4G**（`-Xms1g -Xmx1g`） | 原生 BoringSSL HTTPS/TLS 1.3（`EL=true`, `c=32`） | **43.1k ~ 46.0k QPS**（新建 TLS 1.3 握手 **4,247.5 hs/s**，较 JDK **+87.1%**） | P50 `0.59~0.61 ms` / P99 `2.06~2.31 ms` | **~1.18 ~ 1.20 GiB** |
+| **4C / 4G**（`-Xms1g -Xmx1g`） | 端到端 `h2c://` 与 `grpc://`（`c=32`, 15s） | `h2c`: **55.4k QPS** / `grpc`: **49.8k QPS** | P99 `1.57~1.85 ms` | **~1.20 GiB** |
+| **4C / 4G**（`-Xms1g -Xmx1g`） | 企业插件链（`c=32`, 15s） | Redis Lua 限流 **33.8k** / Redis 缓存 **39.5k** / Gzip 6KB **30.4k** / RS256 **43.1k 热、36.4k 冷** | P50 `0.63~0.85 ms` / P99 `2.15~3.57 ms` | **~1.19 ~ 1.23 GiB** |
+| **4C / 4G**（`-Xms1g -Xmx1g`） | 1 MB 大包流式 GET（`c=20`, 12s） | **6.66 ~ 6.98 GB/s**（较无缓冲 Nginx 1.31.11 **+90.3%**） | P50 `2.3 ms` / P99 `6.7 ms` | **~1.20 ~ 1.24 GiB** |
 
-> 选型建议：常规中小团队入口起步可直接给 Gateway 分配 **2C/2G（`-Xms512m -Xmx512m`）**；需要高并发 TLS/WAF/gRPC 或大流量流式转发时升级至 **4C/4G（`-Xms1g -Xmx1g -XX:MaxDirectMemorySize=1g`）**。`workerThreads` 保持默认 `0` 即可在容器配额内自动收敛至 `[2, 16]`。
+### Generational ZGC 与内核 Socket 调优
+
+- **Generational ZGC（JDK 25 用 `-XX:+UseZGC`；JDK 21 用 `-XX:+UseZGC -XX:+ZGenerational`）**：在 4C/4G Docker `c=256 × 20ms` 慢上游实测中，分代 ZGC 将 **JVM 最大 STW 停顿缩短 170 倍（`6.788 ms → 0.040 ms` / 40 µs）**、**总 STW 耗时降低 97.4%**，且吞吐与 G1GC 持平、CPU 与 RSS 略低。尾延迟敏感生产网关建议优先开启（Helm 支持 `--set gateway.jvm.gcMode=zgc-generational`）。
+- **内核 Socket 选项**：Linux Epoll / macOS KQueue 生产环境可按需启用 `rover.gateway.server.reusePort: true` 与 `rover.gateway.server.tcpFastOpen: 256`；`workerThreads` 保持默认 `0` 即可在容器 CPU 配额内自动收敛至 `[2, 16]`。
+- **选型建议**：常规中小团队入口起步可直接给 Gateway 分配 **2C/2G（`-Xms512m -Xmx512m`）**；需要高并发 TLS/mTLS、WAF/RS256、gRPC 或大流量流式转发时升级至 **4C/4G（`-Xms1g -Xmx1g -XX:MaxDirectMemorySize=1g`）**。
 
 ## 日志配置（默认 `INFO`）
 

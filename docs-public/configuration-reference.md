@@ -52,6 +52,11 @@ Agent external telemetry uses `rover.agent.telemetry.sources` (empty by default)
 | `server.servlet.session.cookie.same-site` | `strict` | Session cookie SameSite policy | Restart |
 | `management.server.address` | `127.0.0.1` | Dedicated Actuator bind address (env `ROVER_ADMIN_MANAGEMENT_ADDRESS`) so `/actuator/**` stays off port `9090` | Restart |
 | `management.server.port` | `9091` | Dedicated Actuator management port (env `ROVER_ADMIN_MANAGEMENT_PORT`) | Restart |
+| `rover.cluster.lease.enabled` | `true` | Enable DB-backed Admin HA distributed leader lease (`JdbcDistributedLeaseManager`, SQL table `rover_cluster_leases`); automatically runs in standalone mode when DB is unavailable or disabled | Restart |
+| `rover.cluster.lease.node-id` | empty (auto `<hostname>-<uuid>`) | Unique Admin replica identity written to `rover_cluster_leases` and returned by `GET /api/cluster/lease` | Restart |
+| `rover.cluster.lease.name` | `rover-admin-leader` | Distributed leader lease name | Restart |
+| `rover.cluster.lease.ttl-seconds` | `15` | Lease TTL in seconds; standby Admin nodes automatically acquire leadership with an incremented `fencingToken` after expiry | Restart |
+| `rover.cluster.lease.renew-interval-seconds` | `5` | Leader heartbeat renewal interval in seconds (must be shorter than `ttl-seconds`) | Restart |
 
 `rover.admin.admin-token` is only sent as `X-Rover-Admin-Token` when Admin calls Gateway/Nameserver; it is unrelated to console sign-in.
 
@@ -114,6 +119,8 @@ Metric names (prefix `rover.agent.`, written to the host process's `MeterRegistr
 | `rover.gateway.adminToken` | empty | `/_manage/**` token; blank = no auth (startup WARN). Prefer non-empty or `ROVER_STRICT_SECURITY=true` | Restart |
 | `rover.gateway.server.bindHost` | `0.0.0.0` | Business listener address | Restart |
 | `rover.gateway.server.workerThreads` | `0` (auto-clamped `[2, 16]`) | Netty Worker EventLoop thread count. `0` auto-converges to `min(max(2, CPU), 16)` (avoids oversubscription on high-core hosts); allowed range `0..256` | Restart; or `-Drover.gateway.workerThreads` |
+| `rover.gateway.server.reusePort` | `false` | Enable kernel `SO_REUSEPORT` (active on Linux Epoll / macOS KQueue native transports) | Restart; or `-Drover.gateway.server.reusePort` |
+| `rover.gateway.server.tcpFastOpen` | `0` (off) | `TCP_FASTOPEN` listen queue length; positive value (e.g. `256`) enables TFO on supported native Epoll/KQueue transports | Restart; or `-Drover.gateway.server.tcpFastOpen` |
 | `rover.gateway.server.dispatchOnEventLoop` | `false` | Run the business handler directly on the EventLoop (event-loop execution). Default `false` uses the business thread pool to isolate I/O; set `true` only when the entire filter/plugin chain is non-blocking | Restart; or `-Drover.gateway.dispatchOnEventLoop` |
 | `rover.gateway.server.ioTransport` | `auto` | Shared I/O transport for inbound EventLoops and outbound Channels. `auto` picks Epoll on Linux (standard in Docker Linux containers), KQueue on macOS, and NIO if natives are unavailable. Can pin `nio` / `epoll` / `kqueue` | Restart; or `-Drover.gateway.ioTransport` |
 | `rover.gateway.server.maxContentLengthBytes` | `1048576` | Streaming request body limit in bytes (returns `413`, closes connection, tears down upstream immediately; no `HttpObjectAggregator`) | Restart |
@@ -156,9 +163,9 @@ Persists route change receipts (`RouteOperationStore`), instance isolations, and
 | `rover.gateway.storage.password` | empty | External DB password | Restart |
 | `rover.gateway.storage.maxPoolSize` | `0` (auto) | Pool size; `<=0` uses defaults (`4` for embedded, `10` for MySQL/PostgreSQL) | Restart |
 
-### Native TLS / SNI / ALPN HTTP/2 & outbound trust (`rover.gateway.tls.*`)
+### Native BoringSSL TLS / SNI / ALPN HTTP/2 & inbound/outbound mTLS (`rover.gateway.tls.*`)
 
-Gateway natively terminates inbound TLS 1.3/1.2 with exact & wildcard SNI, ALPN `h2` / `http/1.1` negotiation (prefers BoringSSL/OpenSSL, auto-falls back to JDK TLS), atomic certificate hot-reload via `SniCertRegistry` / `GatewayHttpServer.reloadTls(...)`, and outbound TLS SNI + RFC 2818 hostname verification for `https://`, `wss://`, `h2://`, and `grpcs://`.
+Gateway bundles native BoringSSL (`io.netty:netty-tcnative-boringssl-static:2.0.69.Final`, auto-selected as `sslProvider=OPENSSL` with automatic JDK TLS fallback) and natively supports inbound TLS 1.3/1.2 termination, exact & wildcard SNI, ALPN `h2` / `http/1.1` negotiation, inbound/outbound mTLS with anti-spoofing verified certificate headers, atomic certificate hot-reload via `SniCertRegistry` / `GatewayHttpServer.reloadTls(...)`, and outbound TLS SNI + RFC 2818 hostname verification for `https://`, `wss://`, `h2://`, and `grpcs://`.
 
 | Key | Default | Description | Apply |
 | --- | --- | --- | --- |
@@ -168,11 +175,74 @@ Gateway natively terminates inbound TLS 1.3/1.2 with exact & wildcard SNI, ALPN 
 | `rover.gateway.tls.keyPassword` | empty | Password for encrypted private key; blank if unencrypted | Restart |
 | `rover.gateway.tls.http2Enabled` | `true` | Negotiate ALPN `h2` alongside `http/1.1` when inbound TLS is enabled | Restart |
 | `rover.gateway.tls.protocols` | `["TLSv1.3", "TLSv1.2"]` | Allowed TLS protocol versions | Restart |
+| `rover.gateway.tls.clientAuth` | `NONE` | Inbound mTLS client authentication mode: `NONE` (default), `OPTIONAL`, or `REQUIRE` (case-insensitive) | Restart |
+| `rover.gateway.tls.trustCertPath` | empty (system CA) | CA PEM bundle used to verify inbound mTLS client certificates; defaults to JVM truststore when blank | Restart |
+| `rover.gateway.tls.forwardClientCertHeaders` | auto (`true` when `clientAuth != NONE`) | Strip spoofed client `X-Client-Cert-*` headers and forward verified client cert identity (`X-Client-Cert-CN`, `X-Client-Cert-Fingerprint` SHA-256, etc.) to upstreams | Restart |
 | `rover.gateway.tls.sniCerts.<hostname>.certPath` | empty | Per-hostname SNI PEM certificate path (supports exact hosts and wildcards such as `*.example.com`) | Restart (atomic reload via `SniCertRegistry`) |
 | `rover.gateway.tls.sniCerts.<hostname>.keyPath` | empty | Per-hostname SNI private key path | Restart |
 | `rover.gateway.tls.sniCerts.<hostname>.keyPassword` | empty | Optional password for the SNI private key | Restart |
 | `rover.gateway.tls.outboundTrustCertPath` | empty (system CA) | Custom CA PEM bundle for verifying outbound `https://`/`wss://`/`h2://`/`grpcs://` upstreams; defaults to JVM truststore | Restart; or `-Drover.gateway.tls.outboundTrustCertPath` |
+| `rover.gateway.tls.outboundCertPath` | empty | Client certificate PEM path presented to upstreams for outbound mTLS (must be paired with `outboundKeyPath`) | Restart; or `-Drover.gateway.tls.outboundCertPath` |
+| `rover.gateway.tls.outboundKeyPath` | empty | Client private key PEM path presented to upstreams for outbound mTLS (must be paired with `outboundCertPath`) | Restart; or `-Drover.gateway.tls.outboundKeyPath` |
+| `rover.gateway.tls.outboundKeyPassword` | empty | Optional password for the outbound mTLS client private key | Restart; or `-Drover.gateway.tls.outboundKeyPassword` |
 | `rover.gateway.tls.outboundInsecureSkipVerify` | `false` | Skip outbound certificate & hostname verification (**local self-signed testing only**; never enable in production) | Restart; or `-Drover.gateway.tls.outboundInsecureSkipVerify` |
+
+### Global async structured access log (`rover.gateway.accessLog.*`)
+
+Lock-free bounded async JSON access-log engine (`GlobalAccessLogSettings` / `AsyncAccessLogWriter`). Supports `stdout`, rotating JSONL `file`, or `http` (NDJSON / OTLP Logs) sinks with automatic default redaction of `authorization`, `cookie`, and `x-api-key`. All keys can also be overridden via `-Drover.gateway.accessLog.<key>`.
+
+| Key | Default | Description | Apply |
+| --- | --- | --- | --- |
+| `rover.gateway.accessLog.enabled` | `false` | Master switch for global async structured JSON access logging | Restart; or `-Drover.gateway.accessLog.enabled` |
+| `rover.gateway.accessLog.sink` | `stdout` | Output sink: `stdout`, `file`, or `http` | Restart / `-D` |
+| `rover.gateway.accessLog.filePath` | empty | Rotating JSONL file path (required when `sink=file`) | Restart / `-D` |
+| `rover.gateway.accessLog.maxFileSizeMb` | `100` | Max file size in MiB before rotation (`1..10240`) | Restart / `-D` |
+| `rover.gateway.accessLog.maxBackups` | `5` | Number of rotated backup files retained (`0..100`) | Restart / `-D` |
+| `rover.gateway.accessLog.httpEndpoint` | empty | HTTP log collector endpoint (required when `sink=http`; endpoints ending in `/v1/logs` auto-use OTLP format) | Restart / `-D` |
+| `rover.gateway.accessLog.alwaysLogErrors` | `true` | Always emit logs for `>= 400` responses regardless of `sampleRate` | Restart / `-D` |
+| `rover.gateway.accessLog.slowThresholdMs` | `1000` | Always emit logs for requests exceeding this latency (ms) | Restart / `-D` |
+| `rover.gateway.accessLog.sampleRate` | `1.0` | Baseline sampling ratio (`0.0..1.0`) for normal requests | Restart / `-D` |
+| `rover.gateway.accessLog.maxQueueSize` | `16384` | Bounded non-blocking ring/queue capacity (`2..1048576`) | Restart / `-D` |
+| `rover.gateway.accessLog.batchSize` | `256` | Max records flushed per batch (`1..65536`) | Restart / `-D` |
+| `rover.gateway.accessLog.flushIntervalMs` | `200` | Periodic flush interval in milliseconds (`1..60000`) | Restart / `-D` |
+| `rover.gateway.accessLog.includeHeaders` | `[]` | Whitelist of request headers included in each JSON entry | Restart / `-D` (CSV) |
+| `rover.gateway.accessLog.redactHeaders` | `[]` | Extra header names redacted to `[REDACTED]` (merged with default `authorization`, `cookie`, `x-api-key`) | Restart / `-D` (CSV) |
+
+### Multi-node real-time config sync bus (`rover.gateway.sync.*`)
+
+Propagates route/plugin revisions across multiple Gateway replicas sharing an external database (`GlobalSyncSettings` / `ConfigSyncBus`). Redis Pub/Sub uses the shared Lettuce client (`io.lettuce:lettuce-core:6.3.2.RELEASE`); PostgreSQL uses native `LISTEN/NOTIFY`. All keys also support `-Drover.gateway.sync.<key>`.
+
+| Key | Default | Description | Apply |
+| --- | --- | --- | --- |
+| `rover.gateway.sync.enabled` | `false` | Enable multi-node real-time route/config synchronization | Restart; or `-Drover.gateway.sync.enabled` |
+| `rover.gateway.sync.type` | empty | Sync backend: `redis`, `postgresql` (alias `postgres`), or `polling` (required when `enabled=true`) | Restart / `-D` |
+| `rover.gateway.sync.nodeId` | empty (auto) | Node identifier used to ignore self-published sync notifications | Restart / `-D` |
+| `rover.gateway.sync.channel` | `rover:config:sync` (Redis) / `rover_config_sync` (PG) | Pub/Sub or `LISTEN/NOTIFY` channel name | Restart / `-D` |
+| `rover.gateway.sync.redisHost` | `127.0.0.1` | Redis host when `type=redis` | Restart / `-D` |
+| `rover.gateway.sync.redisPort` | `6379` | Redis port when `type=redis` | Restart / `-D` |
+| `rover.gateway.sync.redisPassword` | empty | Redis password when `type=redis` | Restart / `-D` |
+| `rover.gateway.sync.redisDatabase` | `0` | Redis database index when `type=redis` | Restart / `-D` |
+| `rover.gateway.sync.pgUrl` | empty (falls back to PG `storage`) | PostgreSQL JDBC URL when `type=postgresql`; automatically reuses `rover.gateway.storage.*` if PostgreSQL storage is configured | Restart / `-D` |
+| `rover.gateway.sync.pgUsername` | empty | PostgreSQL username when `pgUrl` is specified | Restart / `-D` |
+| `rover.gateway.sync.pgPassword` | empty | PostgreSQL password when `pgUrl` is specified | Restart / `-D` |
+| `rover.gateway.sync.pollIntervalMs` | `2000` (`polling`) / `500` (`postgresql`) | Polling interval (`type=polling`) or PG notification poll timeout (`type=postgresql`) in ms | Restart / `-D` |
+
+### Kubernetes Ingress / Gateway API HTTPRoute sync (`K8sSyncSettings` & Helm `gateway.k8sSync.*`)
+
+`rover-gateway-core` provides a zero-third-party-SDK Kubernetes watch adapter (`K8sGatewaySyncAdapter` + `K8sRouteTranslator` + `K8sSyncSettings`) that translates `networking.k8s.io/v1 Ingress` and `gateway.networking.k8s.io/v1 HTTPRoute` resources into atomic `RouteConfig` snapshots (with In-Cluster ServiceAccount auth, `resourceVersion` Watch, and `410 Gone` automatic full resync). Helm deployment values are exposed under `gateway.k8sSync.*` in [`deploy/helm/rover-suite/values.yaml`](../deploy/helm/rover-suite/values.yaml) (which also provisions the read-only `ClusterRole`/`ClusterRoleBinding`).
+
+| Field (`K8sSyncSettings` / Helm `gateway.k8sSync.*`) | Default | Description |
+| --- | --- | --- |
+| `apiServerUrl` | In-Cluster env `KUBERNETES_SERVICE_HOST`/`PORT` | Optional explicit Kubernetes API Server URL |
+| `bearerToken` / `tokenFilePath` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | ServiceAccount bearer token or mounted token file path |
+| `caCertFilePath` / `insecureSkipTlsVerify` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` / `false` | Cluster CA certificate bundle for TLS verification |
+| `namespace` | `*` (all namespaces) | Target namespace filter (`*` or empty watches all namespaces) |
+| `ingressClassName` | `rover` | Only translate `Ingress` resources matching this `ingressClassName` |
+| `gatewayName` | empty (all) | Only translate `HTTPRoute` resources referencing this `parentRefs.name` |
+| `clusterDomain` | `cluster.local` | Cluster DNS suffix used to resolve Service FQDNs |
+| `watchIngress` / `watchHttpRoute` | `true` / `true` | Enable watching `Ingress` and/or `HTTPRoute` (at least one must be `true`) |
+| `connectTimeoutMillis` / `requestTimeoutMillis` / `watchTimeoutSeconds` | `5000` / `15000` / `300` | API client connect, request, and watch stream timeouts |
+| `initialBackoffMillis` / `maxBackoffMillis` / `validateRoutes` | `500` / `30000` / `true` | Exponential watch reconnect backoff and pre-publish route validation |
 
 ### Active upstream health checks (`rover.gateway.healthCheck.*`)
 
@@ -250,12 +320,14 @@ Gateway natively propagates/mints W3C `traceparent` and `X-Trace-Id`, and ships 
 
 Behavior notes:
 
-- **Local limiter & circuit breaker**: both maintain in-process state only (replicas do not share counters). Use the route-level `rate-limit` plugin for per-route/header/IP quotas, or a custom plugin / external runner for globally coordinated limits.
+- **Local vs distributed limiter & circuit breaker**: global `rover.gateway.rateLimit` / `circuitBreaker` maintain process-local state only. For cluster-wide coordinated quotas, enable the route-level `rate-limit` plugin with `policy: redis` (backed by shared `io.lettuce:lettuce-core:6.3.2.RELEASE` with automatic local GCRA fallback).
 - **Connect-fail retry**: retries one alternate healthy instance only if the request was never sent (`resources.retries.connect` / `rover_gateway_retries_total{reason="connect"}`).
 - **`adminEnabled: false`**: skips the route transaction store, legacy route JSON, and runtime overlay, returning `404` on `/_manage/**` (while `/healthz` and `/readyz` continue to respond).
 - **503 rejection header**: `X-Rover-Reject-Reason` reports `INFLIGHT_LIMIT`, `NO_UPSTREAM`, or `CIRCUIT_OPEN`.
 
-### Route fields & 12 built-in route plugins
+<a id="route-fields"></a>
+
+### Route fields & 18 built-in route plugins
 
 `rover.gateway.routes` is an array indexed by a compressed **Radix Tree** for multi-dimensional matching. Each route supports:
 
@@ -276,22 +348,28 @@ Behavior notes:
 | `pluginConfigId` | Optional reference to a reusable bundle defined in `rover.gateway.pluginConfigs` (validated at startup) |
 | `plugins` | Optional inline route-level plugin map (`pluginName -> configMap`); inline entries override same-named plugins inherited from `pluginConfigId`. Every plugin accepts `_priority` and `_disabled` |
 
-**12 built-in route-level plugins** (ordered by default priority; full schema and examples in [Route Plugins Guide](./ROUTE_PLUGINS.zh-CN.md)):
+**18 built-in route-level plugins** (ordered by default priority; full schema and YAML examples in [Route Plugins Guide](./ROUTE_PLUGINS.zh-CN.md)):
 
-| Plugin | Capability |
-| --- | --- |
-| `mock-response` | Short-circuit at the gateway with custom status, headers, and body |
-| `ip-restriction` | CIDR allowlist / denylist (pairs with `trustedProxies`) |
-| `cors` | Fine-grained per-route CORS and preflight handling |
-| `waf` | Aho-Corasick + ReDoS-safe WAF rules (SQLi / XSS / traversal; `block` or `log` mode) |
-| `key-auth` | Constant-time API key verification and consumer header propagation |
-| `jwt-auth` | HS256/RS256 JWT signature/expiry verification and claim-to-header mapping |
-| `rate-limit` | Per-route token bucket or sliding window limiter (by IP, header, or route) |
-| `fault-injection` | Non-blocking delay injection and probabilistic abort for chaos testing |
-| `header-rewrite` | Request header set/add/remove and URI path rewrite |
-| `traffic-mirror` | Async non-blocking shadow traffic mirroring |
-| `ext-plugin-pre-req` | High-performance binary protocol bridge to external cross-language runners (Rust / Python; see [`ext-runners/`](../ext-runners/README.md)) |
-| `response-rewrite` | Response header manipulation before flushing back to the client |
+| Plugin | Priority | Capability |
+| --- | :---: | --- |
+| `access-log` | `10` | Lock-free async structured JSON access log (`stdout`/`file`/`http` NDJSON or OTLP) with automatic sensitive header redaction |
+| `mock-response` | `50` | Short-circuit at the gateway with custom status, headers, and body |
+| `proxy-cache` | `80` | `GET`/`HEAD` response cache (`memory` LRU or shared Lettuce `redis` supporting standalone, TLS `rediss://`, Sentinel, Cluster) |
+| `ip-restriction` | `100` | CIDR allowlist / denylist (pairs with `trustedProxies`) |
+| `request-validation` | `115` | Required headers/query regex & recursive JSON Schema body validation (streaming-safe via `InboundBodyPipe`) |
+| `waf` | `120` | Compact `char[]` Aho-Corasick ReDoS-safe WAF (`sqli`/`xss`/`path-traversal`/`cmd-injection`/`ssrf`/`scanner`, `inspectBody`, and `customRules`) |
+| `cors` | `150` | Fine-grained per-route CORS and preflight handling |
+| `circuit-breaker` | `170` | Per-route sliding-window error-rate & slow-call circuit breaker (`CLOSED`/`OPEN`/`HALF_OPEN`) with custom fallback |
+| `fault-injection` | `180` | Non-blocking delay injection and probabilistic abort for chaos testing |
+| `key-auth` | `200` | Constant-time API key verification and consumer header propagation |
+| `jwt-auth` | `210` | `HS256`/`HS384`/`HS512`/`RS256`/`ES256` JWT verification, static PEM, inline/remote JWKS & OIDC auto-discovery with dynamic `kid` rotation |
+| `ext-plugin-pre-req` | `250` | Netty EventLoop non-blocking TCP & native UDS binary RPC bridge to external Rust / Python runners ([`ext-runners/`](../ext-runners/README.md)) |
+| `rate-limit` | `300` | Per-route `local` GCRA/sliding-window or Lettuce `redis` cluster Lua rate limiter with automatic local fallback |
+| `grpc-transcode` | `390` | HTTP/1.1 JSON → HTTP/2 `application/grpc+json` framing & automatic `grpc-status` → HTTP status mapping |
+| `header-rewrite` | `400` | Request header set/add/remove and URI path rewrite |
+| `response-rewrite` | `450` | Response header manipulation before flushing back to the client |
+| `response-compress` | `460` | Streaming response compression (**`gzip` / `deflate` only**; no `brotli`/`zstd`; auto-skips SSE and payloads `< minLength`) |
+| `traffic-mirror` | `480` | Async non-blocking shadow traffic mirroring |
 
 A 95/5 canary with a reusable plugin bundle:
 

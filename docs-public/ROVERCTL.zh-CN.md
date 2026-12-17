@@ -100,9 +100,9 @@ Routes Apply: status=APPLIED revision=5 operationId=release-20261216-01 routeCou
 
 ### 3.3 `roverctl doctor` — 一键健康诊断
 
-聚合巡检 Gateway 五大管理端点与 Nameserver 状态：
+聚合巡检 Gateway 五大管理端点与 Nameserver 状态，并直接核验原生 **BoringSSL**、**Epoll/KQueue 传输层（含 `reusePort`/`tcpFastOpen`/`gcCollectors`）** 与 **18 个内置路由插件**就绪情况：
 
-- Gateway：`/_manage/status`、`/_manage/routes`、`/_manage/plugins`、`/_manage/routes/instances/isolations`、`/_manage/metrics/selfcheck`
+- Gateway：`/_manage/status`（解析 `sslProvider`/`openSslAvailable`、`ioTransport`/`reusePort`/`tcpFastOpen`/`gcCollectors`）、`/_manage/routes`、`/_manage/plugins`（同时汇总 `Gateway Plugins` 与 `Built-in Plugins`）、`/_manage/routes/instances/isolations`、`/_manage/metrics/selfcheck`
 - Nameserver：`/_manage/status`（当网关 `discoveryType=NAMESERVER` 或显式指定 `--nameserver` / `ROVER_NAMESERVER_URL` 时作为必检项；静态路由模式默认作为可选探测，亦可用 `--skip-nameserver` 显式跳过）
 
 ```bash
@@ -123,15 +123,19 @@ Rover-Suite Doctor (gateway=http://127.0.0.1:80)
 CHECK                  STATUS   DETAIL
 ------------------------------------------------------------------------------
 Gateway Status         OK       UP (port=80, discovery=NAMESERVER, inflight=3/1024, lb=ROUND_ROBIN)
+SSL Provider           OK       OPENSSL (BoringSSL, native=true)
+IO Transport           OK       EPOLL (native, reusePort=true, tcpFastOpen=256, gc=[ZGC Minor Cycles, ZGC Minor Pauses, ZGC Major Cycles, ZGC Major Pauses])
 Gateway Routes         OK       4 route(s), revision=12, lastOp=op-12
-Gateway Plugins        OK       12 registered, 2 template(s) [mock-response, ip-restriction, waf, ...]
-Instance Isolations    OK       0 active (store durable=true)
+Gateway Plugins        OK       18 registered, 2 template(s) [access-log, mock-response, proxy-cache, ip-restriction, request-validation, waf, ...]
+Built-in Plugins       OK       18 built-in [access-log, mock-response, proxy-cache, ip-restriction, request-validation, waf, cors, circuit-breaker, ...]
+Instance Isolations    OK       0 active (durable=true)
 Metrics Selfcheck      OK       7/7 checks passed
 Nameserver Status      OK       UP (port=8888, manage=8889, instances=6, push=true)
 ------------------------------------------------------------------------------
 Overall: HEALTHY
 ```
 
+- **原生加速自检提示**：若在生产环境回退到纯 Java SSL（`SSL Provider: WARN JDK`）或非原生传输（`IO Transport: WARN NIO (fallback, ...)`），`doctor` 会高亮 `WARN` 便于第一时间排查原生库或容器环境问题。
 - 健康返回退出码 `0`；任一必检项失败、隔离存储异常或自检不一致返回退出码 `1`（可直接接入 CI / 监控探活脚本）。
 
 ---

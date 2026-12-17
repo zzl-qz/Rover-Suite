@@ -1,6 +1,6 @@
 # Rover Gateway Netty 数据面性能基准与生产调优指南
 
-> 本文档完整沉淀 Rover Gateway 的四层真实实测证据：**原生 macOS 进程内/跨进程数据面基准（A–H）**、**Docker 4C/4G Linux 原生 Epoll 全档位基线压测（Tier 0~9 + 2C/2G 公平对照，54 档 × 3 轮 = 162 轮）**、**Wave 1 + Wave 2 极致压榨实战（Baseline `1d36c40` → Wave 1 `365a79b` → Wave 2 `f7bfebc` 三代全量 54 档 + 15s 稳态长压 + 三轮 JFR 极限 CPU 归因 + 8 笔核心提交代码对照，Wave 2 全部 54/54 档达成 100.000% 2xx / 0 错误）**，以及**生产级 JVM / Netty / 存储调优建议**。所有数字均直接来自可复现的实测输出，不含估算值。
+> 本文档完整沉淀 Rover Gateway 的五层真实实测证据：**原生 macOS 进程内/跨进程数据面基准（A–H）**、**Docker 4C/4G Linux 原生 Epoll 全档位基线压测（Tier 0~9 + 2C/2G 公平对照，54 档 × 3 轮 = 162 轮）**、**Wave 1 + Wave 2 极致压榨实战（Baseline `1d36c40` → Wave 1 `365a79b` → Wave 2 `f7bfebc` 三代全量 54 档 + 15s 稳态长压 + 三轮 JFR 极限 CPU 归因 + 8 笔核心提交代码对照，Wave 2 全部 54/54 档达成 100.000% 2xx / 0 错误）**、**Phase 3 性能桂冠与企业级全功能真机压测（原生 BoringSSL +87.1% 握手 / Netty EventLoop + 原生 UDS / 异步访问日志・Gzip・Proxy-Cache・Lettuce Redis 限流・RS256 双口径 / Generational ZGC 40µs 最大 STW / Rover vs Nginx 1.31.11 1v1 同机横评 + 6 大全真多容器 E2E 验证）**，以及**生产级 JVM / Netty / 存储调优建议**。所有数字均直接来自可复现的实测输出，不含估算值。
 >
 > **关联文档**：[性能报告与压测总览（中文）](./performance-report.zh-CN.md) · [Performance Report (EN)](./performance-report.md) · [性能测试指南](./benchmark-guide.zh-CN.md) · [性能调优与排障](./troubleshooting-performance.zh-CN.md)
 
@@ -655,9 +655,123 @@ private Object wafHitAttr;
 
 ---
 
-## 6. 一键复现基准测试
+## 6. Phase 3 性能桂冠与企业级全功能真机压测（BoringSSL / Netty UDS / 企业插件开销 / ZGC vs G1GC / Rover vs Nginx 1v1 同机横评）
 
-### 6.1 进程内 Netty 数据面回归基准套件（8–12 秒）
+在 Wave 2（`f7bfebc`）完成数据面基础框架压榨后，Phase 3 一次性补齐了原生 **BoringSSL (`netty-tcnative-boringssl-static 2.0.69.Final`) + 入站/出站 mTLS**、**Netty EventLoop 非阻塞 `ExtPluginClient` + 原生 UDS**、**共享连接池 `io.lettuce:lettuce-core:6.3.2.RELEASE`（支持单机、TLS `rediss://`、Sentinel、Cluster）**、**18 个内置路由级插件**、**Redis/PG 实时配置同步总线** 与 **Admin HA 分布式租约**。随后在零 Mock、独占零噪音环境下完成了两阶段全真验收：
+
+- **Stage 3A（全真多容器/多进程 E2E）**：6 大套件 100% 通过，且在真机对抗中现场捕获并原子修复了 2 个真实生产 Bug（`27c28fe`、`5471275`）；
+- **Stage 3B（5 大矩阵 30 场景 × 3 轮 = 90 轮真机压测）**：全部 30 组场景 **0 错误**，覆盖原生 BoringSSL 对比 JDK `SSLEngine`、Docker Epoll Python TCP vs 宿主机原生 Rust UDS（严格分栏隔离）、5 大企业特性开销实测、Generational ZGC vs G1GC 的 `-Xlog:gc*` 停顿审计，以及同机 4C/4G Docker Epoll 下 **Rover Gateway vs Nginx 1.31.11** 的 1v1 公平横评。
+
+> **测试工件与隔离环境口径**：
+> - **Docker 4C/4G（矩阵 A / B1 / C / D / E）**：被测工件 `rover-gateway-bootstrap/target/app.jar`（`master@5471275`），镜像 `maven:3.9-eclipse-temurin-25`（Temurin 25 LTS，`linux/arm64`），Gateway 与 Nginx 均严格限额 `--cpus=4 --memory=4g`，独立网桥 `rover-bench-p3-net`，JVM：`-Xms1g -Xmx1g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=1g -Dio.netty.allocator.type=pooled -Dio.netty.leakDetection.level=disabled`（矩阵 D 对照 `-XX:+UseG1GC -XX:MaxGCPauseMillis=20` 与 `-XX:+UseZGC`），全程在负载活跃期采样 `docker stats` CPU% 与 RSS，每档预热后跑 **3 轮取中位数**并公开 3 轮原始 QPS。
+> - **宿主机 macOS 原生 KQueue（仅矩阵 B2）**：所有 Docker 压测容器全部停止后，在 Apple Silicon 宿主机原生 JDK 25（`ioTransport=KQUEUE`）直连编译后的 `rover-rust-runner` 真 Unix Domain Socket 实测，与 Docker 4C/4G 数据严格分栏标注、绝不混标。
+
+### 6.1 Stage 3A：6 大全真多容器 / 多进程 E2E 验证摘要（零 Mock）
+
+| 套件 | 真实依赖与验收范围 | 结论 | 现场捕获与修复的真实 Bug |
+| --- | --- | --- | --- |
+| **Suite 1** | 真 Docker `redis:7.4-alpine` (`7.4.11`)：分布式 `sliding_window` (`5×200+5×429`) & `token_bucket` (`6×200+4×429`)、`SCRIPT FLUSH` 后 `NOSCRIPT` 自动重载、`docker stop` 断网降级本地 GCRA（0 个 500）与 `docker start` 恢复、跨 GW `proxy-cache`（GW-A `MISS` → GW-B `HIT`）、双 GW Redis Pub/Sub 路由热同步（**57.8 ms**） | **PASS (100%)** | **Bug #1 (`27c28fe`)**：`DatabaseConfig.deriveSibling` 在显式配置嵌入式 `storage.path` 时误回退默认 overlay 目录；已修复并使 `.fence.json` 与 sibling 库对齐共享路径 |
+| **Suite 2** | 真 Docker `postgres:16-alpine` (`16.15`)：双 GW PostgreSQL `LISTEN/NOTIFY` 热同步（**88.3 ms**）；双真实 Admin HA 租约（初始 `admin-a` `fencingToken=1`，`kill -9` 主节点 8.5s 后 `admin-b` 自动接管 `leader=true, fencingToken=2`，`psql` 直查 `rover_cluster_leases` 核验） | **PASS (100%)** | 无（首轮 100% 通过） |
+| **Suite 3** | 真 Linux ARM64 容器（`maven:3.9-eclipse-temurin-25`）：`/_manage/status` 与 `roverctl doctor` 实证 `OPENSSL (BoringSSL, native=true)` + `EPOLL`；`openssl s_client` TLS 1.3 握手 OK；mTLS `clientAuth=REQUIRE` 拒绝无证/未受信证书（`curl_rc=56`），合法证书剥离客户端伪造 `X-Client-Cert-*` 头并透传真 CN 与 64 位 SHA-256 指纹；`response-compress` 实测 `gzip`（`5934→327B`，`gzip -d` 字节一致）、`deflate`（`5934→315B`）、小包与 `text/event-stream` 自动跳过 | **PASS (100%)** | 重新编译 `roverctl` release 二进制以同步 `662e117` 的 BoringSSL/Epoll 诊断输出 |
+| **Suite 4** | 真 RS256 / ES256（P-256 IEEE P1363）+ 本地真实 HTTP OIDC/JWKS 服务：合法令牌放行 200；`alg:none`、篡改载荷、HS256 公钥混淆全部拒为 401；服务端轮转 `kid-v2` 后网关自动重拉 `/jwks.json`（`jwksFetches 1→2`）无缝放行 | **PASS (100%)** | 无（首轮 100% 通过） |
+| **Suite 5** | 全链路治理 + 真 Netty HTTP/2 (`h2c`) gRPC 上游：异步 JSON `access-log` 落盘且 `Authorization` 脱敏为 `[REDACTED]`；`request-validation` 缺必填头/非法 JSON 返回 400 结构化违例；`circuit-breaker` `CLOSED → OPEN (503 + X-Circuit-Breaker: OPEN) → HALF_OPEN → CLOSED` 全状态闭合；`grpc-transcode` 真 `curl` 实测 `grpc-status: 0→200`、`5→404`；`waf` `inspectBody: true` 拦截 JSON SQLi 与 `customRules`（403） | **PASS (100%)** | **Bug #2 (`5471275`)**：默认 `dispatchOnEventLoop: false`（`bizGroup` 分发）下，流式 HTTP/1.1 请求体绕过了 `request-validation`、`grpc-transcode` 与 `waf` (`inspectBody: true`)；已为 `InboundBodyPipe` 增加非破坏性有界 `inspectBytes(limit)` 与 `replaceBody(bytes)` 彻底根治 |
+| **Suite 6** | 真编译 `rover-rust-runner` + 真 Unix Domain Socket (`/tmp/rover-bench-e2e-rust.sock`)：单次 `curl` 与 20 并发池化 UDS 请求 20/20 通过，请求/响应头均由 Rust Runner 注入，0 错误 | **PASS (100%)** | 无（首轮 100% 通过） |
+
+### 6.2 矩阵 A：原生 BoringSSL (`OPENSSL`) vs JDK `SSLEngine`（Docker 4C/4G Linux Epoll）
+
+运行时 `/_manage/status` 强制核验：BoringSSL 组为 `sslProvider=OPENSSL, openSslAvailable=true, ioTransport=EPOLL`；对照组（`-Dio.netty.handler.ssl.noOpenSsl=true`）为 `sslProvider=JDK, openSslAvailable=false, ioTransport=EPOLL`。
+
+| ID | 场景（Docker 4C/4G Epoll） | c | 中位 QPS | 3 轮原始 QPS (`R1 / R2 / R3`) | P50 / P95 / P99 / Max (ms) | MB/s | 2xx / Err | GW CPU% | GW RSS (MiB) |
+| --- | --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: |
+| `A2-OPENSSL-HS16` | **BoringSSL 新建 TLS 1.3 全握手**（0% 复用，10s） | 16 | **4,247.5 hs/s** | `4,247.5 / 6,210.5 / 4,097.6` | **2.56 / 5.35 / 8.34** / 1012.95 | 0.41 | 42,511 / 0 | **171.2%** | 1,204.2 |
+| `A2-JDK-HS16` | JDK `SSLEngine` 新建 TLS 1.3 全握手（0% 复用，10s） | 16 | 2,270.4 hs/s | `1,919.6 / 2,270.4 / 3,165.6` | 3.67 / 11.41 / 22.89 / 1011.56 | 0.22 | 23,884 / 0 | 224.9% | 1,201.2 |
+| `A1-OPENSSL-ELT-15s` | **BoringSSL TLS Keep-Alive (`EL=true`, 15s)** | 32 | **43,127.5** | `43,293.3 / 41,287.4 / 43,127.5` | **0.61 / 1.51 / 2.31** / 201.81 | 3.37 | 647,140 / 0 | **158.4%** | 1,185.8 |
+| `A1-OPENSSL-ELF-40k` | BoringSSL TLS Keep-Alive (`EL=false`, 40k 突发) | 32 | **39,362.8** | `33,848.9 / 41,731.9 / 39,362.8` | 0.65 / 1.65 / 2.45 / 7.34 | 3.08 | 40,000 / 0 | 199.6% | 1,185.8 |
+| `A1-OPENSSL-ELF-15s` | BoringSSL TLS Keep-Alive (`EL=false`, 15s) | 32 | 30,972.8 | `36,729.7 / 30,972.8 / 28,163.8` | 0.76 / 1.98 / 3.37 / 229.13 | 2.42 | 465,032 / 0 | 210.7% | 1,183.7 |
+| `A1-JDK-ELF-15s` | JDK `SSLEngine` TLS Keep-Alive (`EL=false`, 15s) | 32 | 35,377.7 | `35,377.7 / 42,922.7 / 27,889.3` | 0.70 / 1.82 / 2.98 / 250.00 | 2.77 | 531,054 / 0 | 217.0% | 1,185.8 |
+
+- **核心结论**：
+  1. **TLS 1.3 全新握手暴涨 +87.1%**：BoringSSL（`TLS_AES_256_GCM_SHA384`）达到 **4,247.5 hs/s**（vs JDK `2,270.4 hs/s`），**P99 握手延迟直降 -63.6%**（`22.89 ms → 8.34 ms`），**CPU 降低 -23.9%**（`224.9% → 171.2%`），高并发短连接/移动端弱网重建连接场景收益立竿见影。
+  2. **TLS 长连接稳态突破 43.1k–46.0k QPS**：`EL=true` 下 `A1-OPENSSL-ELT-15s` 达 **43,127.5 QPS / P99 2.31 ms / CPU 158.4%**（较 Wave 2 `T5-TLT` `27.5k` 提升 **+56.9%**），在 §6.6 矩阵 E 中更是稳态跑到 **45,961.3 QPS / P99 2.06 ms**。
+  3. **诚实说明（`EL=false` 极小包差异）**：11 字节极小响应体在 `EL=false` 下叠加业务线程切换与 JNI 边界，15s 稳态中 `A1-OPENSSL-ELF-15s`（`30.97k`，三轮 `36.7k/31.0k/28.2k`）略低于 `A1-JDK-ELF-15s`（`35.38k`，三轮 `35.4k/42.9k/27.9k`）；生产 TLS 入口建议纯非阻塞插件链路开启 `dispatchOnEventLoop: true` 以完整释放 BoringSSL 吞吐红利。
+
+### 6.3 矩阵 B：Netty EventLoop `ExtPluginClient`（严格分栏：Docker 4C/4G Python TCP vs 宿主机原生 Rust UDS）
+
+> **环境严格分栏声明**：B1 运行在 Docker 4C/4G Linux Epoll 容器拓扑中；B2 运行在 macOS 宿主机原生 JDK 25 KQueue（已停全部压测容器）以验证 Netty 原生 `KQueueDomainSocketChannel` 真 Unix Domain Socket。二者运行环境不同，绝不横向混标。
+
+#### B1 — Docker 4C/4G Linux Epoll → Python TCP Runner (`pilot-state-ui-linux:latest`)
+
+| ID | 场景（Docker 4C/4G Linux Epoll） | c | 中位 QPS | 3 轮原始 QPS (`R1 / R2 / R3`) | P50 / P95 / P99 / Max (ms) | MB/s | 2xx / Err | GW CPU% | GW RSS (MiB) |
+| --- | --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: |
+| `B1-PY-c16-10k` | Python TCP（`roverctl` 10k 突发） | 16 | **18,707.5** | `15,180.5 / 18,707.5 / 18,815.9` | 0.75 / 1.71 / 3.10 / 8.65 | 1.94 | 10,000 / 0 | 6.6%* | 1,194.0 |
+| `B1-PY-c32-10k` | Python TCP（`roverctl` 10k 突发） | 32 | **25,174.3** | `25,174.3 / 27,563.6 / 24,724.9` | 0.99 / 2.49 / 4.11 / 15.09 | 2.62 | 10,000 / 0 | 0.2%* | 1,194.0 |
+| `B1-PY-c16-15s` | Python TCP（15s 稳态长压） | 16 | **23,242.0** | `22,364.1 / 24,750.3 / 23,242.0` | **0.60 / 1.33 / 1.94** / 23.82 | 2.42 | 348,665 / 0 | 157.5% | 1,196.0 |
+| `B1-PY-c32-15s` | **Python TCP（15s 稳态长压）** | 32 | **27,954.5** | `28,836.9 / 27,256.2 / 27,954.5` | **0.96 / 2.53 / 3.69** / 202.08 | 2.91 | 419,489 / 0 | 177.6% | 1,196.0 |
+
+- 同口径 `roverctl -c 32 -n 10000` 从旧版 JDK Selector 客户端（Wave 1 `23,323.5` / Wave 2 `19,733.4 QPS`）提升至 **25,174.3 QPS（+7.9% ~ +27.6%）**，15s 稳态长压达 **27,954.5 QPS（较 Wave 1 +19.9%，P99 3.69 ms，0 错误）**。
+
+#### B2 — 宿主机 macOS 原生 JDK 25 KQueue → 编译版 `rover-rust-runner`（真 UDS vs TCP）
+
+| ID | 场景（macOS 宿主机原生 KQueue，非 Docker） | c | 中位 QPS | 3 轮原始 QPS (`R1 / R2 / R3`) | P50 / P95 / P99 / Max (ms) | MB/s | 2xx / Err | GW CPU% | GW RSS (MiB) |
+| --- | --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: |
+| `B2-HOST-0P-c32` | 宿主机原生 KQueue 0-Plugin 透传基线 | 32 | **66,301.8** | `66,350.7 / 66,301.8 / 63,084.0` | 0.48 / 0.57 / 0.67 / 11.41 | 5.18 | 663,133 / 0 | 414.2% | 824.7 |
+| `B2-RUST-UDS-c16-15s` | **Rust Runner 真 UDS (`KQueueDomainSocketChannel`)** | 16 | **50,357.8** | `49,681.7 / 50,357.8 / 55,410.2` | **0.30 / 0.41 / 0.63** / 8.65 | 4.95 | 755,452 / 0 | 477.8% | 697.0 |
+| `B2-RUST-UDS-c32-15s` | **Rust Runner 真 UDS (`KQueueDomainSocketChannel`)** | 32 | **54,888.5** | `54,888.5 / 56,019.7 / 49,048.3` | **0.55 / 0.71 / 1.45** / 48.24 | 5.39 | 823,536 / 0 | 512.6% | 689.6 |
+| `B2-RUST-TCP-c16-15s` | Rust Runner 本地 TCP Loopback | 16 | 26,544.5 | `26,544.5 / 18,349.4 / 27,789.7` | 0.47 / 1.20 / 2.95 / 126.30 | 2.61 | 398,336 / 0 | 310.5% | 558.1 |
+| `B2-RUST-TCP-c32-15s` | Rust Runner 本地 TCP Loopback | 32 | 32,040.9 | `32,040.9 / 31,591.2 / 41,972.4` | 0.74 / 1.89 / 4.73 / 125.73 | 3.15 | 480,822 / 0 | 330.8% | 680.6 |
+
+- 同机同 `rover-rust-runner` 下，Netty 原生 UDS 相比本地 TCP：`c=16` **+89.7% QPS / -78.7% P99**，`c=32` **+71.3% QPS（54,888.5 vs 32,040.9）/ -69.4% P99（1.45 vs 4.73 ms）**，在每请求一次跨进程 RVRP v1 二进制 RPC 往返的前提下，依然保持宿主机 0 插件透传（`66,301.8 QPS`）的 **82.8%** 吞吐！
+
+### 6.4 矩阵 C：企业级生产能力开销矩阵（Docker 4C/4G Linux Epoll，`c=32`, 15s）
+
+| ID | 企业特性与场景（Docker 4C/4G Epoll, `c=32`, 15s） | 中位 QPS | 3 轮原始 QPS (`R1 / R2 / R3`) | P50 / P95 / P99 (ms) | MB/s | 2xx / Err | GW CPU% | GW RSS (MiB) |
+| --- | --- | ---: | --- | --- | ---: | --- | ---: | ---: |
+| `C1-AL-OFF` | 0-Plugin 异步访问日志 OFF | **50,247.4** | `46,347.5 / 52,066.9 / 50,247.4` | 0.54 / 1.22 / 1.81 | 3.93 | 753,870 / 0 | 215.4% | 1,182.7 |
+| `C1-AL-ON` | **异步结构化 JSON 访问日志 ON**（真落盘 JSONL，`sampleRate=1.0`） | **40,107.6** (`-20.2%`) | `40,107.6 / 31,543.2 / 43,145.9` | 0.64 / 1.53 / 2.41 | 3.14 | 601,696 / 0 | 229.4% | 1,179.7 |
+| `C2-GZIP-OFF` | 6KB 结构化 JSON `response-compress` OFF | **45,144.8** | `45,144.8 / 39,362.6 / 46,037.6` | 0.60 / 1.40 / 2.17 | 264.74 | 677,528 / 0 | 222.2% | 1,183.7 |
+| `C2-GZIP-ON` | **`response-compress` (`gzip` L6)**（仅支持 `gzip`/`deflate`，不含 `brotli`/`zstd`） | **30,380.1** (`-32.7%`) | `30,380.1 / 29,339.3 / 36,696.6` | 0.82 / 2.08 / 3.57 | **22.66** | 461,564 / 0 | 315.9% | 1,193.0 |
+| `C3-CACHE-OFF` | 1KB JSON `proxy-cache` OFF（直连上游） | 40,669.6 | `40,669.6 / 43,181.7 / 38,671.5` | 0.63 / 1.57 / 2.62 | 42.86 | 610,461 / 0 | 209.3% | 1,206.3 |
+| `C3-CACHE-MEM` | **`proxy-cache` 内存 HIT**（`X-Cache-Status: HIT`） | **44,502.5** (`+9.4%`) | `41,340.3 / 50,386.2 / 44,502.5` | **0.56 / 1.29 / 2.11** | 47.79 | 675,086 / 0 | **158.4%** | 1,209.3 |
+| `C3-CACHE-REDIS` | **`proxy-cache` 真 Docker Redis 7.4 Lettuce HIT** | **39,546.6** | `38,584.6 / 44,470.5 / 39,546.6` | 0.69 / 1.41 / 2.15 | 42.47 | 593,436 / 0 | 166.3% | 1,209.3 |
+| `C4-RL-LOCAL` | `rate-limit` 本地无锁 GCRA | **46,427.9** | `46,427.9 / 51,493.2 / 45,526.6` | 0.58 / 1.33 / 2.00 | 3.63 | 696,652 / 0 | 211.6% | 1,211.4 |
+| `C4-RL-REDIS` | **`rate-limit` 真 Docker Redis 7.4 Lettuce Lua** | **33,792.4** (`-27.2%`) | `31,172.2 / 36,242.8 / 33,792.4` | 0.85 / 1.63 / 2.17 | 2.64 | 509,291 / 0 | 181.5% | 1,211.4 |
+| `C5-JWT-RS256-HOT` | **`jwt-auth` RS256 热令牌（100% 验签缓存命中）** | **43,131.6** | `43,131.6 / 43,856.2 / 41,618.3` | 0.63 / 1.44 / 2.18 | 3.37 | 647,281 / 0 | 220.1% | 1,213.4 |
+| `C5-JWT-RS256-COLD` | **`jwt-auth` RS256 冷令牌（20,000 唯一令牌 0% 命中，纯 RSA-2048 验签）** | **36,405.4** | `36,405.4 / 36,240.4 / 37,394.8` | 0.71 / 1.91 / 2.86 | 2.85 | 546,163 / 0 | 304.9% | 1,230.8 |
+
+- **关键实证与诚实口径**：
+  1. **异步访问日志精确零丢弃**：`/_manage/metrics` 累计记录 `2,116,121` 请求，优雅停机排空后 `/var/log/rover/access.jsonl` 磁盘实测精确 **`2,116,121` 行（589.27 MB）**，**`droppedCount = 0`**；全量 100% 采样写盘 P50 仅增 `+0.10 ms`。
+  2. **流式压缩（仅支持 `gzip` / `deflate`，不含 `brotli`/`zstd`）**：6,076 B JSON 实时压缩至 645 B（**节省 89.38% 带宽 / 9.42× 压缩比**），出口流量从 `264.74 MB/s` 骤降至 `22.66 MB/s`（`-91.4%`），`gzip -d` 字节一致。
+  3. **Lettuce 共享连接池 Redis 实测**：底层已切换为 `io.lettuce:lettuce-core:6.3.2.RELEASE`（支持单机、TLS `rediss://`、Sentinel、Cluster）；分布式 Lua 限流实测 **33,792.4 QPS**（P50 较本地 GCRA 仅增 `+0.27 ms`），Redis `INFO commandstats` 实证 `cmdstat_evalsha: calls=1,731,726, usec_per_call=9.00µs`；跨节点 Redis `proxy-cache` 命中达 **39,546.6 QPS**（内存命中达 **44,502.5 QPS / +9.4% QPS / -24.3% CPU**）。
+  4. **RS256 JWT 诚实双口径**：热缓存 100% 命中达 **43,131.6 QPS**；使用 20,000 个唯一 RS256 令牌彻底击穿 4,096 槽位验签缓存后，4 核纯 `SHA256withRSA` 2048-bit 验签上限依然高达 **36,405.4 QPS**（P99 `2.86 ms`，CPU `304.9%`，0 错误），绝不用缓存命中数据冒充裸验签能力。
+
+### 6.5 矩阵 D：高并发慢上游（`c=256` × 20ms）Generational ZGC vs G1GC 对比（Docker 4C/4G）
+
+| GC 引擎 | `/_manage/status` `gcCollectors` | 中位 QPS (20s) | P50 / P99 / P99.9 / Max (ms) | STW 次数 | 总 STW 耗时 (ms) | 平均 STW (ms) | P99 STW (ms) | **最大 STW 停顿 (ms)** | CPU% / RSS |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **G1GC** | `G1 Young/Concurrent/Old Generation` | **10,827.4** | 21.51 / 45.56 / 223.32 / 622.65 | 13 | 46.286 | 3.5605 | 6.7520 | **6.7880** | 54.3% / 1,168.4 MiB |
+| **Generational ZGC** | `ZGC Minor/Major Cycles & Pauses` | **10,761.6** | 21.48 / 50.21 / 223.65 / 624.69 | 140 | **1.215 (-97.4%)** | **0.0087** | **0.0310** | **0.0400 (40 µs, 170× 缩短)** | **50.4%** / **1,163.3 MiB** |
+
+- **工程归因**：JDK 25 分代 ZGC 以几乎相同的吞吐（差值 `0.6%`）、更低 CPU（`50.4%` vs `54.3%`）和相当 RSS，将 **JVM 最大 STW 停顿压低 170 倍**（`6.788 ms → 0.040 ms` / 40 µs）、**总 STW 耗时降低 97.4%**。同时实测证明两组共同出现的 `P99.9 ≈ 223 ms / Max ≈ 622–624 ms`（精确 `20ms + 200ms/600ms` 阶梯）源自 macOS Docker Desktop 宿主机到 LinuxKit VM 端口转发定时器抖动，而非 JVM GC 停顿。
+
+### 6.6 矩阵 E：同机 Docker 4C/4G 1v1 公平横评——Rover Gateway vs Nginx (`nginx/1.31.11`)
+
+双方均严格限额 `--cpus=4 --memory=4g`，同网桥 `rover-bench-p3-net`、同 Netty Epoll 上游、同 `gw.crt`/`gw.key` TLS 证书、同压测客户端；Nginx 显式配置 4 进程生产最优项：`worker_processes 4; use epoll; worker_connections 4096; access_log off; keepalive 128; proxy_http_version 1.1; proxy_set_header Connection ""; proxy_buffering off;` 及 TLS 1.2/1.3 `ssl_session_cache shared:SSL:20m`。
+
+| 对比维度（Docker 4C/4G Epoll） | Rover Gateway (Netty Epoll + BoringSSL) | Nginx 1.31.11 (4 Workers Epoll + OpenSSL) | 差值与诚实胜负判定 |
+| --- | --- | --- | --- |
+| **E1 HTTP/1.1 透传 (`c=64`, 15s)** | **50,787.7 QPS** `[54.97k/50.79k/49.60k]`<br>P50 `0.71ms` / P99 **`2.82ms`**<br>CPU `224.1%` / RSS `1,175.5 MiB` | 46,822.4 QPS `[46.82k/46.33k/54.33k]`<br>P50 `0.72ms` / P99 `3.36ms`<br>CPU **`136.5%`** / RSS **`15.6 MiB`** | **Rover 胜 QPS（`+8.5%`）与 P99（`-16.1%`）**<br>**Nginx 胜 CPU 与内存 RSS（小 `75×`）** |
+| **E2 HTTPS/TLS 1.3 代理 (`c=32`, 15s)** | 45,961.3 QPS `[45.36k/45.97k/45.96k]`<br>P50 `0.59ms` / P99 **`2.06ms`**<br>CPU `216.2%` / RSS `1,182.7 MiB` | **47,359.8 QPS** `[51.29k/42.59k/47.36k]`<br>P50 **`0.55ms`** / P99 `2.11ms`<br>CPU **`145.3%`** / RSS **`14.2 MiB`** | **Nginx 胜 QPS（`+3.1%`）、P50、CPU 与 RSS（小 `83×`）**<br>**Rover 达 Nginx C/OpenSSL 吞吐的 `97.0%`**，P99 更紧 |
+| **E3 1MB 流式 GET (`c=20`, 12s)** | **6,659.8 QPS / 6,659.8 MB/s (6.50 GiB/s)**<br>P50 **`2.30ms`** / P99 **`6.70ms`**<br>CPU **`228.3%`** / RSS `1,197.1 MiB` | 3,500.5 QPS / 3,500.5 MB/s (3.42 GiB/s)<br>P50 `4.90ms` / P99 `14.60ms`<br>CPU `340.4%` / RSS **`13.2 MiB`** | **Rover 大胜吞吐（`+90.3%`）、P99（`-54.1%`）与 CPU（`-32.9%`）**<br>**Nginx 胜内存 RSS（小 `90×`）** |
+
+> **透明技术归因**：
+> 1. **内存与 CPU 诚实对照**：Nginx 作为纯 C 事件循环引擎，稳态 RSS 仅 **13.2–15.6 MiB**（比开启 `-Xms1g -XX:+AlwaysPreTouch` 预触达堆页的 Rover `~1.18 GiB` 小 **75×–90×**），且在 E1/E2 小包场景下 CPU 利用率更低（`136.5%–145.3%` vs `216.2%–224.1%`）。若目标环境是极低内存边缘盒子（< 256 MiB）且仅需静态反代，Nginx 仍有显著内存优势；若需要动态路由控制面、18 个内置企业治理插件、多语言 UDS 扩展、HTTP/2-gRPC 透传转码与开箱即用可观测治理，Rover 在纯 Java 栈上已做到小包 HTTP/1.1 超越 Nginx、TLS 逼近 Nginx 97%。
+> 2. **E3 1MB 流式差距原因**：双方均运行在无整包缓冲流式模式（Nginx `proxy_buffering off`，Rover 零整包堆缓冲流式管道）。Netty 64 KB 池化直接 `ByteBuf` 单 MB 系统调用次数显著少于 Nginx `proxy_buffering off` 下的默认 `proxy_buffer_size`（4 KB/8 KB），从而带来 `+90.3%` 带宽与 `-32.9%` CPU 优势；调大 Nginx `proxy_buffer_size` 或开启缓冲会收窄该差距。
+
+---
+
+## 7. 一键复现基准测试
+
+### 7.1 进程内 Netty 数据面回归基准套件（8–12 秒）
 
 基准套件已集成在 `rover-gateway-core` 的 JUnit 5 测试中（含端到端功能探针校验与回归保护阈值）：
 
@@ -671,15 +785,15 @@ mvn -o checkstyle:check test -pl rover-gateway-core \
   -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
-### 6.2 Docker 4C/4G 与跨进程压测复现
+### 7.2 Docker 4C/4G 与跨进程压测复现
 
 若需要在 Docker 4C/4G（或 2C/2G）Linux Epoll 隔离环境下复现完整 54 档压测、大包流式 GET/POST 或 `roverctl bench` / `hey` 长稳压测，请参见 [性能测试指南](./benchmark-guide.zh-CN.md) 与 [性能报告与压测总览](./performance-report.zh-CN.md)。
 
 ---
 
-## 7. 生产调优建议
+## 8. 生产调优建议
 
-### 7.1 Netty 传输层与线程/连接池参数（`rover-gateway.yml`）
+### 8.1 Netty 传输层与线程/连接池参数（`rover-gateway.yml`）
 
 ```yaml
 rover:
@@ -725,9 +839,10 @@ rover:
 - `-Drover.gateway.dispatchOnEventLoop=true`（仅纯非阻塞插件链路按需开启）
 - `-Drover.gateway.proxy.maxConnectionsPerEventLoop=128`
 
-### 7.2 JVM 生产启动参数（Java 17+ / 25）
+### 8.2 JVM 生产启动参数（Java 17+ / 25）
 
 ```bash
+# 方案 A：G1GC（默认推荐，中小堆 1–8 GB 吞吐均衡）
 java \
   -Xms2g -Xmx2g \
   -XX:+UseG1GC \
@@ -738,14 +853,25 @@ java \
   -Dio.netty.allocator.type=pooled \
   -Dio.netty.leakDetection.level=disabled \
   -jar rover-gateway-bootstrap/target/app.jar
+
+# 方案 B：Generational ZGC（JDK 21+ / 25，P999 尾延迟敏感场景，矩阵 D 实测最大 STW 40 µs）
+java \
+  -Xms2g -Xmx2g \
+  -XX:+UseZGC \
+  -XX:+AlwaysPreTouch \
+  -XX:MaxDirectMemorySize=1g \
+  -Dio.netty.allocator.type=pooled \
+  -Dio.netty.leakDetection.level=disabled \
+  -jar rover-gateway-bootstrap/target/app.jar
 ```
 
 调优要点：
 1. **堆与堆外分离规划**：Netty 默认使用池化直接内存（`PooledByteBufAllocator`），大响应/高并发流式代理场景需为容器预留至少 `30%~40%` 堆外内存，并显式设置 `-XX:MaxDirectMemorySize` 防止容器 OOMKilled（如 4C/4G 容器采用 `-Xms1g -Xmx1g -XX:MaxDirectMemorySize=1g`，实测 4MB 满载流式稳态 RSS `1,252 MiB` 远低于 4 GiB 上限）。
-2. **低延迟 GC 选择**：中小堆（1–8 GB）首选 G1GC + `-XX:MaxGCPauseMillis=20`；若追求极低 P999 尾延迟且内存充裕（>= 8 GB），可评估 `-XX:+UseZGC`。
+2. **低延迟 GC 选择**：中小堆（1–8 GB）均衡吞吐可选 G1GC + `-XX:MaxGCPauseMillis=20`；JDK 21+ / 25 追求亚毫秒 GC 停顿可直接启用 `-XX:+UseZGC`（JDK 25 默认即为 Generational ZGC；JDK 21 需加 `-XX:+ZGenerational`），矩阵 D 实测将最大 STW 停顿从 `6.788 ms` 降至 **`0.040 ms`（40 µs，170× 缩短）**、总 STW 耗时降低 **97.4%**，吞吐与 RSS 基本无损。
 3. **启动预触页与泄漏检测**：生产开启 `-XX:+AlwaysPreTouch` 避免流量冷启动缺页抖动；压测与生产保持 `-Dio.netty.leakDetection.level=disabled`（默认 `simple` 会抽样捕获堆栈，仅灰度排查内存泄漏时开 `paranoid`）。
+4. **内核与 BoringSSL 核验**：生产 Linux 可按需开启 `server.reusePort: true` 与 `server.tcpFastOpen: 256`，并通过 `roverctl doctor` 或 `/_manage/status` 确认 `sslProvider=OPENSSL`（`openSslAvailable=true`）与 `ioTransport=EPOLL` 生效。
 
-### 7.3 存储层调优（SQLite / MySQL / PostgreSQL）
+### 8.3 存储层调优（SQLite / MySQL / PostgreSQL）
 
 Gateway 运行时配置变更、路由版本历史与实例隔离状态通过 `DatabaseConfig` 持久化（**仅管理面读写，不参与数据面热路径**），不同规模部署建议如下：
 
@@ -755,7 +881,7 @@ Gateway 运行时配置变更、路由版本历史与实例隔离状态通过 `D
 | **MySQL 8.x** | 多节点集群部署、共享路由与运维审计表空间 | 使用 `jdbc:mysql://host:3306/rover?useUnicode=true&characterEncoding=utf8&useSSL=true&rewriteBatchedStatements=true&cachePrepStmts=true&prepStmtCacheSize=250`；`maxPoolSize` 按单实例控制面并发设为 `8~16`（默认 `10`），避免多网关实例把数据库总连接数打满；InnoDB `innodb_flush_log_at_trx_commit=1` 保障配置变更强持久 |
 | **PostgreSQL 14+** | 云原生集群、高并发 Admin 审计与查询场景 | 使用 `jdbc:postgresql://host:5432/rover?reWriteBatchedInserts=true&prepareThreshold=3`；网关控制面连接池保持 `8~16`，集群超过 20 个网关实例时建议前置 PgBouncer（transaction pooling）统一收敛数据库连接 |
 
-### 7.4 零分配自定义插件开发清单（Zero-Allocation Plugin Checklist）
+### 8.4 零分配自定义插件开发清单（Zero-Allocation Plugin Checklist）
 
 在扩展自定义 `RoutePluginFactory` / `RoutePlugin` 时，请遵循与内置插件一致的热路径规范：
 
