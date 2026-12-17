@@ -1,6 +1,7 @@
 package com.rover.gateway.bootstrap.config;
 
 import com.rover.common.util.HostPort;
+import com.rover.gateway.bootstrap.config.GatewayConfig.AccessLogProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.CorsProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.FilterProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.NameserverProperties;
@@ -15,9 +16,12 @@ import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteTargetProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.ServerProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.SniCertProperties;
+import com.rover.gateway.bootstrap.config.GatewayConfig.SyncProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.TlsProperties;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.config.GatewayOptions;
+import com.rover.gateway.core.config.GlobalAccessLogSettings;
+import com.rover.gateway.core.config.GlobalSyncSettings;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
@@ -25,6 +29,8 @@ import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
 import com.rover.gateway.core.health.HealthCheckSettings;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
+import com.rover.gateway.core.logging.AccessLogSettings;
+import com.rover.gateway.core.redis.RedisClientOptions;
 import com.rover.gateway.core.route.RouteCondition;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
@@ -87,7 +93,151 @@ public final class GatewayConfigMapper {
         }
         builder.storage(config.toStorageConfig());
         builder.pluginConfigs(toPluginConfigs(config));
+        builder.accessLogSettings(toAccessLogSettings(config));
+        builder.syncSettings(toSyncSettings(config));
         return builder.build();
+    }
+
+    /** 按 {@code -D > YAML > 默认值} 合并全局异步访问日志配置。 */
+    static GlobalAccessLogSettings toAccessLogSettings(GatewayConfig config) {
+        AccessLogProperties yaml = config == null ? null : config.gatewayProperties().getAccessLog();
+        return new GlobalAccessLogSettings(
+                resolveBool(GlobalAccessLogSettings.PROP_ENABLED, yaml == null ? null : yaml.getEnabled(), false),
+                resolveStr(GlobalAccessLogSettings.PROP_SINK, yaml == null ? null : yaml.getSink(), "stdout"),
+                resolveStr(GlobalAccessLogSettings.PROP_FILE_PATH, yaml == null ? null : yaml.getFilePath(), null),
+                resolveInt(GlobalAccessLogSettings.PROP_MAX_FILE_SIZE_MB,
+                        yaml == null ? null : yaml.getMaxFileSizeMb(), AccessLogSettings.DEFAULT_MAX_FILE_SIZE_MB),
+                resolveInt(GlobalAccessLogSettings.PROP_MAX_BACKUPS,
+                        yaml == null ? null : yaml.getMaxBackups(), AccessLogSettings.DEFAULT_MAX_BACKUPS),
+                resolveStr(GlobalAccessLogSettings.PROP_HTTP_ENDPOINT,
+                        yaml == null ? null : yaml.getHttpEndpoint(), null),
+                resolveBool(GlobalAccessLogSettings.PROP_ALWAYS_LOG_ERRORS,
+                        yaml == null ? null : yaml.getAlwaysLogErrors(), AccessLogSettings.DEFAULT_ALWAYS_LOG_ERRORS),
+                resolveLong(GlobalAccessLogSettings.PROP_SLOW_THRESHOLD_MS,
+                        yaml == null ? null : yaml.getSlowThresholdMs(), AccessLogSettings.DEFAULT_SLOW_THRESHOLD_MS),
+                resolveDouble(GlobalAccessLogSettings.PROP_SAMPLE_RATE,
+                        yaml == null ? null : yaml.getSampleRate(), AccessLogSettings.DEFAULT_SAMPLE_RATE),
+                resolveInt(GlobalAccessLogSettings.PROP_MAX_QUEUE_SIZE,
+                        yaml == null ? null : yaml.getMaxQueueSize(), AccessLogSettings.DEFAULT_MAX_QUEUE_SIZE),
+                resolveInt(GlobalAccessLogSettings.PROP_BATCH_SIZE,
+                        yaml == null ? null : yaml.getBatchSize(), AccessLogSettings.DEFAULT_BATCH_SIZE),
+                resolveInt(GlobalAccessLogSettings.PROP_FLUSH_INTERVAL_MS,
+                        yaml == null ? null : yaml.getFlushIntervalMs(), AccessLogSettings.DEFAULT_FLUSH_INTERVAL_MS),
+                resolveCsvOrList(GlobalAccessLogSettings.PROP_INCLUDE_HEADERS,
+                        yaml == null ? null : yaml.getIncludeHeaders()),
+                resolveCsvOrList(GlobalAccessLogSettings.PROP_REDACT_HEADERS,
+                        yaml == null ? null : yaml.getRedactHeaders()));
+    }
+
+    /** 按 {@code -D > YAML > 默认值} 合并多节点配置同步配置。 */
+    static GlobalSyncSettings toSyncSettings(GatewayConfig config) {
+        SyncProperties yaml = config == null ? null : config.gatewayProperties().getSync();
+        return new GlobalSyncSettings(
+                resolveBool(GlobalSyncSettings.PROP_ENABLED, yaml == null ? null : yaml.getEnabled(), false),
+                resolveStr(GlobalSyncSettings.PROP_TYPE, yaml == null ? null : yaml.getType(), ""),
+                resolveStr(GlobalSyncSettings.PROP_NODE_ID, yaml == null ? null : yaml.getNodeId(), null),
+                resolveStr(GlobalSyncSettings.PROP_CHANNEL, yaml == null ? null : yaml.getChannel(), null),
+                resolveStr(GlobalSyncSettings.PROP_REDIS_HOST,
+                        yaml == null ? null : yaml.getRedisHost(), RedisClientOptions.DEFAULT_HOST),
+                resolveInt(GlobalSyncSettings.PROP_REDIS_PORT,
+                        yaml == null ? null : yaml.getRedisPort(), RedisClientOptions.DEFAULT_PORT),
+                resolveSecret(GlobalSyncSettings.PROP_REDIS_PASSWORD,
+                        yaml == null ? null : yaml.getRedisPassword(), null),
+                resolveInt(GlobalSyncSettings.PROP_REDIS_DATABASE,
+                        yaml == null ? null : yaml.getRedisDatabase(), RedisClientOptions.DEFAULT_DATABASE),
+                resolveStr(GlobalSyncSettings.PROP_PG_URL, yaml == null ? null : yaml.getPgUrl(), null),
+                resolveStr(GlobalSyncSettings.PROP_PG_USERNAME, yaml == null ? null : yaml.getPgUsername(), ""),
+                resolveSecret(GlobalSyncSettings.PROP_PG_PASSWORD, yaml == null ? null : yaml.getPgPassword(), ""),
+                resolveLong(GlobalSyncSettings.PROP_POLL_INTERVAL_MS,
+                        yaml == null ? null : yaml.getPollIntervalMs(), 0L));
+    }
+
+    private static boolean resolveBool(String prop, Boolean yamlValue, boolean fallback) {
+        String sys = System.getProperty(prop);
+        if (sys != null && !sys.isBlank()) {
+            return Boolean.parseBoolean(sys.strip());
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static String resolveStr(String prop, String yamlValue, String fallback) {
+        String sys = System.getProperty(prop);
+        if (sys != null && !sys.isBlank()) {
+            return sys.strip();
+        }
+        String trimmed = trimToNull(yamlValue);
+        return trimmed != null ? trimmed : fallback;
+    }
+
+    private static String resolveSecret(String prop, String yamlValue, String fallback) {
+        String sys = System.getProperty(prop);
+        if (sys != null) {
+            return sys;
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static int resolveInt(String prop, Integer yamlValue, int fallback) {
+        String sys = System.getProperty(prop);
+        if (sys != null && !sys.isBlank()) {
+            try {
+                return Integer.parseInt(sys.strip());
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException("系统属性 " + prop + " 必须为整数: " + sys, ex);
+            }
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static long resolveLong(String prop, Long yamlValue, long fallback) {
+        String sys = System.getProperty(prop);
+        if (sys != null && !sys.isBlank()) {
+            try {
+                return Long.parseLong(sys.strip());
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException("系统属性 " + prop + " 必须为长整数: " + sys, ex);
+            }
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static double resolveDouble(String prop, Double yamlValue, double fallback) {
+        String sys = System.getProperty(prop);
+        if (sys != null && !sys.isBlank()) {
+            try {
+                return Double.parseDouble(sys.strip());
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException("系统属性 " + prop + " 必须为数值: " + sys, ex);
+            }
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static List<String> resolveCsvOrList(String prop, List<String> yamlValue) {
+        String sys = System.getProperty(prop);
+        if (sys != null) {
+            if (sys.isBlank()) {
+                return List.of();
+            }
+            List<String> items = new ArrayList<>();
+            for (String token : sys.split(",")) {
+                String trimmed = token.trim();
+                if (!trimmed.isEmpty()) {
+                    items.add(trimmed);
+                }
+            }
+            return List.copyOf(items);
+        }
+        if (yamlValue == null || yamlValue.isEmpty()) {
+            return List.of();
+        }
+        List<String> items = new ArrayList<>(yamlValue.size());
+        for (String token : yamlValue) {
+            if (token != null && !token.isBlank()) {
+                items.add(token.trim());
+            }
+        }
+        return items.isEmpty() ? List.of() : List.copyOf(items);
     }
 
     private static void overrideIfPositive(int value, IntConsumer setter) {

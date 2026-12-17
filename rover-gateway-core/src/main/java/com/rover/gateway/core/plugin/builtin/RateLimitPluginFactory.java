@@ -11,9 +11,11 @@ import com.rover.common.util.Checks;
 import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.redis.AsyncRedisClient;
 import com.rover.gateway.core.redis.RedisClientOptions;
+import com.rover.gateway.core.redis.SharedRedisClientRegistry;
 import com.rover.gateway.core.route.RouteConfig;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoop;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -139,6 +141,7 @@ public final class RateLimitPluginFactory implements RoutePluginFactory {
             KeyExtractor keyExtractor,
             int status,
             String message) {
+        String redisUri = PluginConfigReader.string(config, "redisUri", null);
         String redisHost = Checks.isNotBlank(
                 PluginConfigReader.string(config, "redisHost", RedisClientOptions.DEFAULT_HOST),
                 () -> new IllegalArgumentException("配置项 'redisHost' 不能为空"));
@@ -146,6 +149,9 @@ public final class RateLimitPluginFactory implements RoutePluginFactory {
         String redisPassword = PluginConfigReader.string(config, "redisPassword", null);
         String redisUsername = PluginConfigReader.string(config, "redisUsername", null);
         int redisDatabase = PluginConfigReader.intValue(config, "redisDatabase", RedisClientOptions.DEFAULT_DATABASE);
+        boolean redisTls = PluginConfigReader.boolValue(config, "redisTls", false);
+        String redisSentinelMasterId = PluginConfigReader.string(config, "redisSentinelMasterId", null);
+        List<String> redisClusterNodes = BuiltinPluginSupport.stringOrList(config, "redisClusterNodes");
         int redisTimeoutMs = PluginConfigReader.intValue(
                 config, "redisTimeoutMs", RedisClientOptions.DEFAULT_COMMAND_TIMEOUT_MILLIS);
         int redisPoolSize = PluginConfigReader.intValue(
@@ -157,24 +163,28 @@ public final class RateLimitPluginFactory implements RoutePluginFactory {
         boolean failOpen = PluginConfigReader.boolValue(config, "failOpen", false);
 
         RedisClientOptions options = RedisClientOptions.builder()
+                .uri(redisUri)
                 .host(redisHost)
                 .port(redisPort)
                 .username(redisUsername)
                 .password(redisPassword)
                 .database(redisDatabase)
+                .tls(redisTls)
+                .sentinelMasterId(redisSentinelMasterId)
+                .clusterNodes(redisClusterNodes)
                 .commandTimeoutMillis(redisTimeoutMs)
                 .connectTimeoutMillis(Math.max(redisTimeoutMs, RedisClientOptions.DEFAULT_COMMAND_TIMEOUT_MILLIS))
                 .maxConnections(redisPoolSize)
                 .build();
 
-        AsyncRedisClient redisClient = new AsyncRedisClient(options);
+        SharedRedisClientRegistry.Lease redisLease = SharedRedisClientRegistry.acquire(options);
         RouteRateLimiter effectiveFallback = fallbackToLocal ? localFallback : null;
         DistributedRedisRateLimiter distributedLimiter;
         try {
             distributedLimiter = switch (algorithm) {
                 case ALG_TOKEN_BUCKET -> DistributedRedisRateLimiter.tokenBucket(
-                        redisClient,
-                        true,
+                        redisLease.client(),
+                        false,
                         permitsPerSecond,
                         burst,
                         redisKeyPrefix,
@@ -182,8 +192,8 @@ public final class RateLimitPluginFactory implements RoutePluginFactory {
                         fallbackToLocal,
                         failOpen);
                 case ALG_SLIDING_WINDOW -> DistributedRedisRateLimiter.slidingWindow(
-                        redisClient,
-                        true,
+                        redisLease.client(),
+                        false,
                         limit,
                         windowSeconds,
                         redisKeyPrefix,
@@ -194,12 +204,12 @@ public final class RateLimitPluginFactory implements RoutePluginFactory {
                         "不支持的限流算法: " + algorithm + "，仅允许 token_bucket/sliding_window");
             };
         } catch (RuntimeException ex) {
-            redisClient.close();
+            redisLease.close();
             throw ex;
         }
 
         return new DistributedRateLimitPlugin(
-                distributedLimiter, keyExtractor.strategy, keyExtractor.headerName, status, message);
+                distributedLimiter, redisLease, keyExtractor.strategy, keyExtractor.headerName, status, message);
     }
 
     private static RouteRateLimiter createLocalLimiter(
@@ -321,9 +331,10 @@ public final class RateLimitPluginFactory implements RoutePluginFactory {
     }
 
     /** 异步非阻塞 Redis 集群限流插件：在完成回调切回客户端 EventLoop 安全写响应或继续推进链条。 */
-    private static final class DistributedRateLimitPlugin implements RoutePlugin {
+    static final class DistributedRateLimitPlugin implements RoutePlugin {
 
         private final DistributedRedisRateLimiter limiter;
+        private final SharedRedisClientRegistry.Lease redisLease;
         private final KeyStrategy keyStrategy;
         private final String headerName;
         private final int status;
@@ -331,15 +342,25 @@ public final class RateLimitPluginFactory implements RoutePluginFactory {
 
         private DistributedRateLimitPlugin(
                 DistributedRedisRateLimiter limiter,
+                SharedRedisClientRegistry.Lease redisLease,
                 KeyStrategy keyStrategy,
                 String headerName,
                 int status,
                 String message) {
             this.limiter = limiter;
+            this.redisLease = redisLease;
             this.keyStrategy = keyStrategy;
             this.headerName = headerName;
             this.status = status;
             this.message = message;
+        }
+
+        AsyncRedisClient redisClient() {
+            return redisLease.client();
+        }
+
+        DistributedRedisRateLimiter limiter() {
+            return limiter;
         }
 
         @Override
@@ -368,7 +389,11 @@ public final class RateLimitPluginFactory implements RoutePluginFactory {
 
         @Override
         public void close() {
-            limiter.close();
+            try {
+                limiter.close();
+            } finally {
+                redisLease.close();
+            }
         }
 
         private void completeOnTargetThread(

@@ -16,14 +16,19 @@ import com.rover.gateway.bootstrap.config.GatewayConfig.RouteProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.RouteTargetProperties;
 import com.rover.gateway.bootstrap.config.GatewayConfig.TlsProperties;
 import com.rover.gateway.core.config.GatewaySystemProperties;
+import com.rover.gateway.core.config.GlobalAccessLogSettings;
+import com.rover.gateway.core.config.GlobalSyncSettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.circuit.CircuitBreakerSettings;
 import com.rover.gateway.core.filter.ratelimit.RateLimitSettings;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
+import com.rover.gateway.core.logging.AccessLogSettings;
 import com.rover.gateway.core.route.RouteCondition;
 import com.rover.gateway.core.route.RoutePathPattern;
 import com.rover.gateway.core.route.RouteValidator;
+import com.rover.gateway.core.sync.ConfigSyncSettings;
 import com.rover.gateway.core.tls.TlsSettings;
+import java.util.regex.Pattern;
 
 import java.math.BigInteger;
 import java.net.URI;
@@ -46,6 +51,7 @@ final class GatewayConfigValidator {
     private static final int MAX_TCP_FAST_OPEN = 65_535;
     private static final BigInteger MIN_INT_VALUE = BigInteger.valueOf(Integer.MIN_VALUE);
     private static final BigInteger MAX_INT_VALUE = BigInteger.valueOf(Integer.MAX_VALUE);
+    private static final Pattern PG_CHANNEL_PATTERN = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_]{0,62}$");
 
     private GatewayConfigValidator() {
     }
@@ -91,6 +97,8 @@ final class GatewayConfigValidator {
         validateHealthCheck(gateway.getHealthCheck());
         validateOtlp(gateway.getOtlp());
         validateStorage(config);
+        validateAccessLog(config);
+        validateSync(config);
         Set<String> validPluginConfigIds = validatePluginConfigs(gateway.getPluginConfigs());
 
         DiscoveryType discoveryType = config.getDiscoveryType();
@@ -300,6 +308,55 @@ final class GatewayConfigValidator {
                     () -> new IllegalArgumentException("otlp.endpoint 必须为合法 http/https URL：" + endpoint));
         } catch (URISyntaxException ex) {
             throw new IllegalArgumentException("otlp.endpoint 格式非法：" + endpoint, ex);
+        }
+    }
+
+    private static void validateAccessLog(GatewayConfig config) {
+        GlobalAccessLogSettings settings = GatewayConfigMapper.toAccessLogSettings(config);
+        AccessLogSettings.SinkType.parse(settings.sink());
+        Checks.inRange(settings.maxFileSizeMb(), AccessLogSettings.MIN_MAX_FILE_SIZE_MB,
+                AccessLogSettings.MAX_MAX_FILE_SIZE_MB,
+                () -> new IllegalArgumentException("accessLog.maxFileSizeMb 越界：" + settings.maxFileSizeMb()));
+        Checks.inRange(settings.maxBackups(), AccessLogSettings.MIN_MAX_BACKUPS, AccessLogSettings.MAX_MAX_BACKUPS,
+                () -> new IllegalArgumentException("accessLog.maxBackups 越界：" + settings.maxBackups()));
+        Checks.isTrue(settings.slowThresholdMs() >= 0L,
+                () -> new IllegalArgumentException("accessLog.slowThresholdMs 不能为负数：" + settings.slowThresholdMs()));
+        Checks.isTrue(Double.isFinite(settings.sampleRate())
+                        && settings.sampleRate() >= AccessLogSettings.MIN_SAMPLE_RATE
+                        && settings.sampleRate() <= AccessLogSettings.MAX_SAMPLE_RATE,
+                () -> new IllegalArgumentException("accessLog.sampleRate 必须在 0.0~1.0 之间：" + settings.sampleRate()));
+        Checks.inRange(settings.maxQueueSize(), AccessLogSettings.MIN_MAX_QUEUE_SIZE,
+                AccessLogSettings.MAX_MAX_QUEUE_SIZE,
+                () -> new IllegalArgumentException("accessLog.maxQueueSize 越界：" + settings.maxQueueSize()));
+        Checks.inRange(settings.batchSize(), AccessLogSettings.MIN_BATCH_SIZE, AccessLogSettings.MAX_BATCH_SIZE,
+                () -> new IllegalArgumentException("accessLog.batchSize 越界：" + settings.batchSize()));
+        Checks.inRange(settings.flushIntervalMs(), AccessLogSettings.MIN_FLUSH_INTERVAL_MS,
+                AccessLogSettings.MAX_FLUSH_INTERVAL_MS,
+                () -> new IllegalArgumentException("accessLog.flushIntervalMs 越界：" + settings.flushIntervalMs()));
+        if (settings.isEnabled()) {
+            settings.toCoreSettings();
+        }
+    }
+
+    private static void validateSync(GatewayConfig config) {
+        GlobalSyncSettings settings = GatewayConfigMapper.toSyncSettings(config);
+        ConfigSyncSettings.Mode mode = settings.resolvedMode();
+        Checks.inRange(settings.redisPort(), 1, 65_535,
+                () -> new IllegalArgumentException("sync.redisPort 必须在 1~65535 之间：" + settings.redisPort()));
+        Checks.isTrue(settings.redisDatabase() >= 0,
+                () -> new IllegalArgumentException("sync.redisDatabase 不能为负数：" + settings.redisDatabase()));
+        Checks.isTrue(settings.pollIntervalMs() >= 0L,
+                () -> new IllegalArgumentException("sync.pollIntervalMs 不能为负数：" + settings.pollIntervalMs()));
+        if (!settings.isEnabled()) {
+            return;
+        }
+        ConfigSyncSettings core = settings.toCoreSettings();
+        if (mode == ConfigSyncSettings.Mode.REDIS) {
+            settings.toRedisClientOptions();
+        } else if (mode == ConfigSyncSettings.Mode.POSTGRES) {
+            Checks.isTrue(PG_CHANNEL_PATTERN.matcher(core.channel()).matches(),
+                    () -> new IllegalArgumentException("sync.channel 不是合法的 PostgreSQL 标识符：" + core.channel()));
+            settings.resolvePostgresConfig(config.toStorageConfig());
         }
     }
 

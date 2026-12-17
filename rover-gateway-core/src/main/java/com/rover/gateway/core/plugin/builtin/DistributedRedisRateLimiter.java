@@ -2,7 +2,7 @@ package com.rover.gateway.core.plugin.builtin;
 
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.redis.AsyncRedisClient;
-import com.rover.gateway.core.redis.RespValue;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -273,18 +273,27 @@ public final class DistributedRedisRateLimiter implements AutoCloseable {
         }
     }
 
-    private Decision parseDecision(RespValue response) {
-        if (response == null || response.isNull()) {
-            throw new IllegalStateException("Redis 限流脚本返回空响应");
-        }
-        List<RespValue> elements = response.asList();
+    private Decision parseDecision(List<Object> elements) {
         if (elements == null || elements.size() < EXPECTED_RESULT_SIZE) {
-            throw new IllegalStateException("Redis 限流脚本返回元素数量不足: " + response);
+            throw new IllegalStateException("Redis 限流脚本返回元素数量不足: " + elements);
         }
-        boolean allowed = elements.get(0).asLong() == 1L;
-        long remaining = Math.max(0L, elements.get(1).asLong());
-        long retryAfterMillis = Math.max(0L, elements.get(2).asLong());
+        boolean allowed = toLong(elements.get(0)) == 1L;
+        long remaining = Math.max(0L, toLong(elements.get(1)));
+        long retryAfterMillis = Math.max(0L, toLong(elements.get(2)));
         return new Decision(allowed, remaining, retryAfterMillis, false);
+    }
+
+    private static long toLong(Object value) {
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        if (value instanceof byte[] bytes) {
+            return Long.parseLong(new String(bytes, StandardCharsets.UTF_8));
+        }
+        if (value != null) {
+            return Long.parseLong(value.toString());
+        }
+        throw new IllegalStateException("Redis 限流脚本返回空数值元素");
     }
 
     private Decision applyFallback(String localKey, Throwable cause) {

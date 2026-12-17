@@ -11,6 +11,7 @@ import com.rover.common.util.Checks;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewayRuntimeConfigManager;
+import com.rover.gateway.core.config.GlobalSyncSettings;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.ServiceDiscoveryLoader;
 import com.rover.gateway.core.filter.FilterSettings;
@@ -20,6 +21,7 @@ import com.rover.gateway.core.proxy.HttpProxyClient;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteOverlayStore;
 import com.rover.gateway.core.runtime.GatewayRuntime;
+import com.rover.gateway.core.sync.ConfigSyncBus;
 import com.rover.gateway.core.tls.GatewayAlpnHandler;
 import com.rover.gateway.core.tls.OutboundTlsSupport;
 import com.rover.gateway.core.tls.SniCertRegistry;
@@ -58,7 +60,7 @@ import lombok.extern.slf4j.Slf4j;
  * Description: 启动 Gateway HTTP 服务，按发现模式组装过滤器链
  */
 @Slf4j
-public class GatewayHttpServer {
+public class GatewayHttpServer implements AutoCloseable {
 
     /**
      * 停机时排空 SSE / WebSocket 的总时限。各连接在前一半时间内随机错开结束（避免同一刻集体重连），
@@ -126,6 +128,8 @@ public class GatewayHttpServer {
     private EventLoopGroup workerGroup;
     private EventExecutorGroup bizGroup;
     private Channel serverChannel;
+    @Getter
+    private volatile ConfigSyncBus configSyncBus;
 
     /** 最简构造：仅指定端口，其余用默认值。 */
     public GatewayHttpServer(int port) {
@@ -201,41 +205,18 @@ public class GatewayHttpServer {
 
     /** 全参数构造（含 YAML 观测开关与 EventLoop 分发；新代码推荐使用 {@link #builder(int)}）。 */
     public GatewayHttpServer(
-            int port,
-            List<RouteConfig> routes,
-            int maxContentLengthBytes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            String loadBalanceStrategy,
-            CorsSettings corsSettings,
-            String bindHost,
-            String adminToken,
-            boolean adminEnabled,
-            boolean metricsEnabled,
-            int metricsWindowSeconds,
-            boolean traceEnabled,
-            long traceSlowThresholdMillis,
-            double traceSampleRate,
-            boolean dispatchOnEventLoop) {
-        this(builder(port)
-                .routes(routes)
-                .maxContentLengthBytes(maxContentLengthBytes)
-                .connectTimeoutMillis(connectTimeoutMillis)
-                .requestTimeoutMillis(requestTimeoutMillis)
-                .filterSettings(filterSettings)
-                .discoverySettings(discoverySettings)
-                .loadBalanceStrategy(loadBalanceStrategy)
-                .corsSettings(corsSettings)
-                .bindHost(bindHost)
-                .adminToken(adminToken)
-                .adminEnabled(adminEnabled)
-                .metricsEnabled(metricsEnabled)
-                .metricsWindowSeconds(metricsWindowSeconds)
-                .traceEnabled(traceEnabled)
-                .traceSlowThresholdMillis(traceSlowThresholdMillis)
-                .traceSampleRate(traceSampleRate)
+            int port, List<RouteConfig> routes, int maxContentLengthBytes, int connectTimeoutMillis,
+            int requestTimeoutMillis, FilterSettings filterSettings, DiscoverySettings discoverySettings,
+            String loadBalanceStrategy, CorsSettings corsSettings, String bindHost, String adminToken,
+            boolean adminEnabled, boolean metricsEnabled, int metricsWindowSeconds, boolean traceEnabled,
+            long traceSlowThresholdMillis, double traceSampleRate, boolean dispatchOnEventLoop) {
+        this(builder(port).routes(routes).maxContentLengthBytes(maxContentLengthBytes)
+                .connectTimeoutMillis(connectTimeoutMillis).requestTimeoutMillis(requestTimeoutMillis)
+                .filterSettings(filterSettings).discoverySettings(discoverySettings)
+                .loadBalanceStrategy(loadBalanceStrategy).corsSettings(corsSettings).bindHost(bindHost)
+                .adminToken(adminToken).adminEnabled(adminEnabled).metricsEnabled(metricsEnabled)
+                .metricsWindowSeconds(metricsWindowSeconds).traceEnabled(traceEnabled)
+                .traceSlowThresholdMillis(traceSlowThresholdMillis).traceSampleRate(traceSampleRate)
                 .dispatchOnEventLoop(dispatchOnEventLoop));
     }
 
@@ -419,6 +400,7 @@ public class GatewayHttpServer {
             applyNativeServerOptions(bootstrap, io, options);
 
             serverChannel = bootstrap.bind(bindHost, port).sync().channel();
+            startConfigSyncBus();
             warnIfAdminTokenBlank();
             log.info("Rover Gateway {} server listening on {}:{}, ioTransport={}, workerThreads={}, "
                             + "reusePort={}, tcpFastOpen={}, discovery={}, tlsEnabled={}, sslProvider={}, "
@@ -466,7 +448,47 @@ public class GatewayHttpServer {
         } catch (Exception ex) {
             log.warn("关闭服务发现失败", ex);
         }
+        stopConfigSyncBus();
         runtime.close();
+    }
+
+    @Override
+    public void close() {
+        shutdown();
+    }
+
+    private void startConfigSyncBus() {
+        GlobalSyncSettings sync = options.syncSettings();
+        if (sync == null || !sync.isEnabled()) {
+            return;
+        }
+        RouteOverlayStore overlayStore = runtime.getRouteOverlayStore();
+        ConfigSyncBus bus = sync.createBus(options.storage(), () -> {
+            RouteOverlayStore.AppliedState state = overlayStore.loadOrNull();
+            return state == null ? -1L : state.revision();
+        });
+        this.configSyncBus = bus;
+        runtime.getRouteTable().attachConfigSyncBus(bus);
+        bus.start();
+        log.info("已启动并挂载多节点配置同步总线: mode={}, nodeId={}", sync.resolvedMode(), bus.nodeId());
+    }
+
+    private void stopConfigSyncBus() {
+        ConfigSyncBus bus = this.configSyncBus;
+        this.configSyncBus = null;
+        if (bus == null) {
+            return;
+        }
+        try {
+            runtime.getRouteTable().detachConfigSyncBus();
+        } catch (Exception ex) {
+            log.warn("卸载配置同步总线失败", ex);
+        }
+        try {
+            bus.close();
+        } catch (Exception ex) {
+            log.warn("关闭配置同步总线失败", ex);
+        }
     }
 
     private void initChildPipeline(SocketChannel ch, int inboundIdleSeconds) {

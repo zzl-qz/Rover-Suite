@@ -12,7 +12,7 @@ import java.util.Map;
 import java.util.function.Function;
 
 /**
- * Gateway 运行期传输、连接池、流控与长连接准入的不可变强类型配置。
+ * Gateway 运行期传输、连接池、流控、全局异步访问日志与多节点配置同步的不可变强类型配置。
  *
  * <p>设计约束：仅在边界入口（{@link #fromSystemProperties()} 或 bootstrap YAML 合并处）
  * 解析环境变量与 {@code -D} 属性；core 内部各组件只消费本对象，不再隐式读写全局 {@code System.properties}。
@@ -44,70 +44,43 @@ public record GatewayOptions(
         List<RoutePluginFactory> customPlugins,
         int workerThreads,
         boolean reusePort,
-        int tcpFastOpen) {
+        int tcpFastOpen,
+        GlobalAccessLogSettings accessLogSettings,
+        GlobalSyncSettings syncSettings) {
 
     /** 是否启用原生 SO_REUSEPORT（Linux Epoll / macOS KQueue 生效，默认 false）。 */
     public static final String REUSE_PORT_PROPERTY = "rover.gateway.server.reusePort";
     /** TCP_FASTOPEN 队列长度；0=关闭，正数在支持的原生传输下启用。 */
     public static final String TCP_FAST_OPEN_PROPERTY = "rover.gateway.server.tcpFastOpen";
 
-    /** 兼容旧 22 参构造器（未配置 pluginConfigs / customPlugins / workerThreads / reusePort / tcpFastOpen）。 */
+    /** 兼容旧 22 参构造器。 */
     public GatewayOptions(
-            String ioTransport,
-            int bizThreads,
-            int maxInflight,
-            int inboundIdleTimeoutSeconds,
-            int requestIdleTimeoutSeconds,
-            boolean dispatchOnEventLoop,
-            String proxyOutbound,
-            int maxConnectionsPerEventLoop,
-            int maxPendingAcquires,
-            int outboundIdleTimeoutSeconds,
-            int streamIdleTimeoutSeconds,
-            int maxSseConnections,
-            int maxWebSocketConnections,
-            int webSocketMaxFramePayloadBytes,
-            long streamDrainJitterMillis,
-            long streamReconcileIntervalMillis,
-            int maxStreamsPerIp,
-            int streamConnectRatePerSecond,
-            int streamConnectBurst,
-            int streamRetryAfterSeconds,
-            List<String> trustedProxies,
-            DatabaseConfig storage) {
+            String ioTransport, int bizThreads, int maxInflight, int inboundIdleTimeoutSeconds,
+            int requestIdleTimeoutSeconds, boolean dispatchOnEventLoop, String proxyOutbound,
+            int maxConnectionsPerEventLoop, int maxPendingAcquires, int outboundIdleTimeoutSeconds,
+            int streamIdleTimeoutSeconds, int maxSseConnections, int maxWebSocketConnections,
+            int webSocketMaxFramePayloadBytes, long streamDrainJitterMillis, long streamReconcileIntervalMillis,
+            int maxStreamsPerIp, int streamConnectRatePerSecond, int streamConnectBurst,
+            int streamRetryAfterSeconds, List<String> trustedProxies, DatabaseConfig storage) {
         this(ioTransport, bizThreads, maxInflight, inboundIdleTimeoutSeconds, requestIdleTimeoutSeconds,
                 dispatchOnEventLoop, proxyOutbound, maxConnectionsPerEventLoop, maxPendingAcquires,
                 outboundIdleTimeoutSeconds, streamIdleTimeoutSeconds, maxSseConnections,
                 maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
                 streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
                 streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
-                Map.of(), List.of(), 0, false, 0);
+                Map.of(), List.of(), 0, false, 0,
+                GlobalAccessLogSettings.defaults(), GlobalSyncSettings.defaults());
     }
 
-    /** 兼容旧 24 参构造器（未配置 workerThreads / reusePort / tcpFastOpen）。 */
+    /** 兼容旧 24 参构造器。 */
     public GatewayOptions(
-            String ioTransport,
-            int bizThreads,
-            int maxInflight,
-            int inboundIdleTimeoutSeconds,
-            int requestIdleTimeoutSeconds,
-            boolean dispatchOnEventLoop,
-            String proxyOutbound,
-            int maxConnectionsPerEventLoop,
-            int maxPendingAcquires,
-            int outboundIdleTimeoutSeconds,
-            int streamIdleTimeoutSeconds,
-            int maxSseConnections,
-            int maxWebSocketConnections,
-            int webSocketMaxFramePayloadBytes,
-            long streamDrainJitterMillis,
-            long streamReconcileIntervalMillis,
-            int maxStreamsPerIp,
-            int streamConnectRatePerSecond,
-            int streamConnectBurst,
-            int streamRetryAfterSeconds,
-            List<String> trustedProxies,
-            DatabaseConfig storage,
+            String ioTransport, int bizThreads, int maxInflight, int inboundIdleTimeoutSeconds,
+            int requestIdleTimeoutSeconds, boolean dispatchOnEventLoop, String proxyOutbound,
+            int maxConnectionsPerEventLoop, int maxPendingAcquires, int outboundIdleTimeoutSeconds,
+            int streamIdleTimeoutSeconds, int maxSseConnections, int maxWebSocketConnections,
+            int webSocketMaxFramePayloadBytes, long streamDrainJitterMillis, long streamReconcileIntervalMillis,
+            int maxStreamsPerIp, int streamConnectRatePerSecond, int streamConnectBurst,
+            int streamRetryAfterSeconds, List<String> trustedProxies, DatabaseConfig storage,
             Map<String, Map<String, Map<String, Object>>> pluginConfigs,
             List<RoutePluginFactory> customPlugins) {
         this(ioTransport, bizThreads, maxInflight, inboundIdleTimeoutSeconds, requestIdleTimeoutSeconds,
@@ -116,10 +89,11 @@ public record GatewayOptions(
                 maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
                 streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
                 streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
-                pluginConfigs, customPlugins, 0, false, 0);
+                pluginConfigs, customPlugins, 0, false, 0,
+                GlobalAccessLogSettings.defaults(), GlobalSyncSettings.defaults());
     }
 
-    /** 兼容旧 25 参构造器（未配置 reusePort / tcpFastOpen）。 */
+    /** 兼容旧 25 参构造器。 */
     public GatewayOptions(
             String ioTransport, int bizThreads, int maxInflight, int inboundIdleTimeoutSeconds,
             int requestIdleTimeoutSeconds, boolean dispatchOnEventLoop, String proxyOutbound,
@@ -136,7 +110,29 @@ public record GatewayOptions(
                 maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
                 streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
                 streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
-                pluginConfigs, customPlugins, workerThreads, false, 0);
+                pluginConfigs, customPlugins, workerThreads, false, 0,
+                GlobalAccessLogSettings.defaults(), GlobalSyncSettings.defaults());
+    }
+
+    /** 兼容旧 27 参构造器（未配置 accessLogSettings / syncSettings）。 */
+    public GatewayOptions(
+            String ioTransport, int bizThreads, int maxInflight, int inboundIdleTimeoutSeconds,
+            int requestIdleTimeoutSeconds, boolean dispatchOnEventLoop, String proxyOutbound,
+            int maxConnectionsPerEventLoop, int maxPendingAcquires, int outboundIdleTimeoutSeconds,
+            int streamIdleTimeoutSeconds, int maxSseConnections, int maxWebSocketConnections,
+            int webSocketMaxFramePayloadBytes, long streamDrainJitterMillis, long streamReconcileIntervalMillis,
+            int maxStreamsPerIp, int streamConnectRatePerSecond, int streamConnectBurst,
+            int streamRetryAfterSeconds, List<String> trustedProxies, DatabaseConfig storage,
+            Map<String, Map<String, Map<String, Object>>> pluginConfigs,
+            List<RoutePluginFactory> customPlugins, int workerThreads, boolean reusePort, int tcpFastOpen) {
+        this(ioTransport, bizThreads, maxInflight, inboundIdleTimeoutSeconds, requestIdleTimeoutSeconds,
+                dispatchOnEventLoop, proxyOutbound, maxConnectionsPerEventLoop, maxPendingAcquires,
+                outboundIdleTimeoutSeconds, streamIdleTimeoutSeconds, maxSseConnections,
+                maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
+                streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
+                streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
+                pluginConfigs, customPlugins, workerThreads, reusePort, tcpFastOpen,
+                GlobalAccessLogSettings.defaults(), GlobalSyncSettings.defaults());
     }
 
     public GatewayOptions {
@@ -173,6 +169,8 @@ public record GatewayOptions(
         customPlugins = customPlugins == null || customPlugins.isEmpty() ? List.of() : List.copyOf(customPlugins);
         workerThreads = Math.max(0, workerThreads);
         tcpFastOpen = Math.max(0, tcpFastOpen);
+        accessLogSettings = accessLogSettings == null ? GlobalAccessLogSettings.defaults() : accessLogSettings;
+        syncSettings = syncSettings == null ? GlobalSyncSettings.defaults() : syncSettings;
     }
 
     /** 全出厂默认值，不读取任何 JVM 系统属性。 */
@@ -182,7 +180,6 @@ public record GatewayOptions(
 
     /**
      * 边界入口：从 JVM {@code -D} 系统属性与默认值合并构造一份快照。
-     * 未显式传入 {@link GatewayOptions} 的旧构造器或单测会通过这里读取 {@code -D} 覆盖。
      */
     public static GatewayOptions fromSystemProperties() {
         return builder()
@@ -241,6 +238,8 @@ public record GatewayOptions(
                         GatewaySystemProperties.STREAM_RETRY_AFTER_SECONDS,
                         GatewayDefaults.STREAM_RETRY_AFTER_SECONDS))
                 .trustedProxies(splitCsv(System.getProperty(GatewaySystemProperties.TRUSTED_PROXIES)))
+                .accessLogSettings(GlobalAccessLogSettings.fromSystemProperties())
+                .syncSettings(GlobalSyncSettings.fromSystemProperties())
                 .build();
     }
 
@@ -355,6 +354,8 @@ public record GatewayOptions(
         private int workerThreads = 0;
         private boolean reusePort = false;
         private int tcpFastOpen = 0;
+        private GlobalAccessLogSettings accessLogSettings = GlobalAccessLogSettings.defaults();
+        private GlobalSyncSettings syncSettings = GlobalSyncSettings.defaults();
 
         private Builder() {
         }
@@ -387,6 +388,8 @@ public record GatewayOptions(
             this.workerThreads = source.workerThreads;
             this.reusePort = source.reusePort;
             this.tcpFastOpen = source.tcpFastOpen;
+            this.accessLogSettings = source.accessLogSettings;
+            this.syncSettings = source.syncSettings;
         }
 
         public Builder ioTransport(String value) {
@@ -530,11 +533,18 @@ public record GatewayOptions(
             return this;
         }
 
-        public Builder registerPlugin(
-                String name,
-                int priority,
-                Function<Map<String, Object>, RoutePlugin> creator) {
+        public Builder registerPlugin(String name, int priority, Function<Map<String, Object>, RoutePlugin> creator) {
             return registerPlugin(RoutePluginFactory.of(name, priority, creator));
+        }
+
+        public Builder accessLogSettings(GlobalAccessLogSettings value) {
+            this.accessLogSettings = value == null ? GlobalAccessLogSettings.defaults() : value;
+            return this;
+        }
+
+        public Builder syncSettings(GlobalSyncSettings value) {
+            this.syncSettings = value == null ? GlobalSyncSettings.defaults() : value;
+            return this;
         }
 
         public GatewayOptions build() {
@@ -545,7 +555,8 @@ public record GatewayOptions(
                     maxWebSocketConnections, webSocketMaxFramePayloadBytes, streamDrainJitterMillis,
                     streamReconcileIntervalMillis, maxStreamsPerIp, streamConnectRatePerSecond,
                     streamConnectBurst, streamRetryAfterSeconds, trustedProxies, storage,
-                    pluginConfigs, customPlugins, workerThreads, reusePort, tcpFastOpen);
+                    pluginConfigs, customPlugins, workerThreads, reusePort, tcpFastOpen,
+                    accessLogSettings, syncSettings);
         }
     }
 }

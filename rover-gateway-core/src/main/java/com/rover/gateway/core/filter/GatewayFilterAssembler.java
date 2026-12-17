@@ -7,6 +7,7 @@ import com.rover.common.spi.loadbalance.LoadBalancer;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.circuit.InstanceCircuitBreaker;
 import com.rover.gateway.core.filter.ratelimit.RateLimitFilter;
+import com.rover.gateway.core.logging.AsyncAccessLogWriter;
 import com.rover.gateway.core.metrics.MetricsFilter;
 import com.rover.gateway.core.metrics.MetricsRegistry;
 import com.rover.gateway.core.plugin.RoutePluginFilter;
@@ -49,7 +50,8 @@ public class GatewayFilterAssembler {
             MetricsRegistry metricsRegistry,
             InstanceCircuitBreaker circuitBreaker,
             RouteInstanceIsolationStore isolationStore,
-            Supplier<RoutePluginSnapshot> pluginSnapshotSupplier) {
+            Supplier<RoutePluginSnapshot> pluginSnapshotSupplier,
+            AsyncAccessLogWriter accessLogWriter) {
 
         public Dependencies(
                 RouteMatcher routeMatcher,
@@ -61,7 +63,21 @@ public class GatewayFilterAssembler {
                 InstanceCircuitBreaker circuitBreaker,
                 RouteInstanceIsolationStore isolationStore) {
             this(routeMatcher, proxyClient, discoveryType, serviceDiscovery, loadBalancer,
-                    metricsRegistry, circuitBreaker, isolationStore, null);
+                    metricsRegistry, circuitBreaker, isolationStore, null, null);
+        }
+
+        public Dependencies(
+                RouteMatcher routeMatcher,
+                HttpProxyClient proxyClient,
+                DiscoveryType discoveryType,
+                ServiceDiscovery serviceDiscovery,
+                LoadBalancer loadBalancer,
+                MetricsRegistry metricsRegistry,
+                InstanceCircuitBreaker circuitBreaker,
+                RouteInstanceIsolationStore isolationStore,
+                Supplier<RoutePluginSnapshot> pluginSnapshotSupplier) {
+            this(routeMatcher, proxyClient, discoveryType, serviceDiscovery, loadBalancer,
+                    metricsRegistry, circuitBreaker, isolationStore, pluginSnapshotSupplier, null);
         }
     }
 
@@ -70,7 +86,10 @@ public class GatewayFilterAssembler {
         Map<String, Filter> filters = new LinkedHashMap<>();
 
         if (settings == null || settings.isAccessLog()) {
-            register(filters, new AccessLogFilter());
+            AsyncAccessLogWriter writer = deps.accessLogWriter();
+            register(filters, writer != null
+                    ? new AccessLogFilter(writer, writer.settings())
+                    : new AccessLogFilter());
         } else {
             log.info("访问日志过滤器已关闭 (filters.accessLog=false)");
         }

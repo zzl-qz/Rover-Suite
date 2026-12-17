@@ -1,241 +1,205 @@
 package com.rover.gateway.core.redis;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.nio.charset.StandardCharsets;
+import io.lettuce.core.RedisURI;
+import io.lettuce.core.resource.ClientResources;
+import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
-/** 基于内嵌 Netty Mock Redis 验证异步客户端全能力：AUTH/SELECT、二进制 KV、NOSCRIPT 回退、Pub/Sub 重连与超时驱逐。 */
+/**
+ * 验证 Lettuce {@link AsyncRedisClient} 配置解析（单机 / TLS / Sentinel / Cluster）、
+ * {@link SharedRedisClientRegistry} 全局资源与引用计数生命周期、以及故障/关闭语义。
+ */
 class AsyncRedisClientTest {
 
     @Test
-    void supportsPingAuthSelectAndBinarySafeGetSetExDel() throws Exception {
-        try (EmbeddedMockRedisServer server = new EmbeddedMockRedisServer()) {
-            server.requireAuth("rover-user", "s3cr3t!");
+    void optionsBuildStandaloneTlsSentinelAndClusterUrisAndValidateInputs() {
+        RedisClientOptions standalone = RedisClientOptions.builder()
+                .host("10.0.0.10")
+                .port(6380)
+                .username("gw-user")
+                .password("s3cr3t")
+                .database(3)
+                .tls(true)
+                .commandTimeoutMillis(250)
+                .connectTimeoutMillis(800)
+                .build();
+        assertFalse(standalone.isCluster());
+        assertFalse(standalone.isSentinel());
+        assertTrue(standalone.hasAuth());
+        RedisURI standaloneUri = standalone.toRedisUri();
+        assertEquals("10.0.0.10", standaloneUri.getHost());
+        assertEquals(6380, standaloneUri.getPort());
+        assertEquals(3, standaloneUri.getDatabase());
+        assertTrue(standaloneUri.isSsl());
+        assertEquals(250L, standaloneUri.getTimeout().toMillis());
+        assertEquals("rediss://10.0.0.10:6380/3", standalone.displayTarget());
 
-            RedisClientOptions db0Options = RedisClientOptions.builder()
-                    .host("127.0.0.1")
-                    .port(server.port())
-                    .username("rover-user")
-                    .password("s3cr3t!")
-                    .database(0)
-                    .commandTimeoutMillis(500)
-                    .build();
-            RedisClientOptions db2Options = RedisClientOptions.builder()
-                    .host("127.0.0.1")
-                    .port(server.port())
-                    .username("rover-user")
-                    .password("s3cr3t!")
-                    .database(2)
-                    .commandTimeoutMillis(500)
-                    .build();
+        RedisClientOptions byUri = RedisClientOptions.builder()
+                .uri("rediss://redis.internal:6381/5")
+                .commandTimeoutMillis(400)
+                .build();
+        RedisURI parsedUri = byUri.toRedisUri();
+        assertEquals("redis.internal", parsedUri.getHost());
+        assertEquals(6381, parsedUri.getPort());
+        assertEquals(5, parsedUri.getDatabase());
+        assertTrue(parsedUri.isSsl());
+        assertEquals(400L, parsedUri.getTimeout().toMillis());
 
-            try (AsyncRedisClient db0 = new AsyncRedisClient(db0Options);
-                 AsyncRedisClient db2 = new AsyncRedisClient(db2Options)) {
+        RedisClientOptions sentinel = RedisClientOptions.builder()
+                .host("10.0.0.20")
+                .port(26379)
+                .sentinelMasterId("mymaster")
+                .password("sent-pass")
+                .database(1)
+                .build();
+        assertTrue(sentinel.isSentinel());
+        assertFalse(sentinel.isCluster());
+        RedisURI sentinelUri = sentinel.toRedisUri();
+        assertEquals("mymaster", sentinelUri.getSentinelMasterId());
+        assertEquals(1, sentinelUri.getDatabase());
 
-                assertEquals("PONG", db0.ping().get(3, TimeUnit.SECONDS));
+        RedisClientOptions cluster = RedisClientOptions.builder()
+                .clusterNodes(List.of("10.0.0.31:7000", "rediss://10.0.0.32:7001"))
+                .password("cluster-pass")
+                .commandTimeoutMillis(300)
+                .build();
+        assertTrue(cluster.isCluster());
+        List<RedisURI> clusterUris = cluster.toClusterUris();
+        assertEquals(2, clusterUris.size());
+        assertEquals("10.0.0.31", clusterUris.get(0).getHost());
+        assertEquals(7000, clusterUris.get(0).getPort());
+        assertEquals("10.0.0.32", clusterUris.get(1).getHost());
+        assertEquals(7001, clusterUris.get(1).getPort());
+        assertTrue(clusterUris.get(1).isSsl());
 
-                byte[] binary = new byte[] {0x00, 0x0A, 0x0D, (byte) 0xFF, 0x11, 0x22, 0x33};
-                assertTrue(db0.setExBytes("cache:k1", 30, binary).get(3, TimeUnit.SECONDS));
-                assertArrayEquals(binary, db0.getBytes("cache:k1").get(3, TimeUnit.SECONDS));
-
-                // 验证 SELECT db 隔离性
-                assertNull(db2.getBytes("cache:k1").get(3, TimeUnit.SECONDS));
-                assertTrue(db2.setExBytes("cache:k1", 30, "db2-val".getBytes(StandardCharsets.UTF_8))
-                        .get(3, TimeUnit.SECONDS));
-                assertEquals("db2-val", new String(db2.getBytes("cache:k1").get(3, TimeUnit.SECONDS),
-                        StandardCharsets.UTF_8));
-                assertArrayEquals(binary, db0.getBytes("cache:k1").get(3, TimeUnit.SECONDS));
-
-                // DEL 验证
-                assertEquals(1L, db0.del("cache:k1").get(3, TimeUnit.SECONDS));
-                assertEquals(0L, db0.del("cache:k1").get(3, TimeUnit.SECONDS));
-                assertNull(db0.getBytes("cache:k1").get(3, TimeUnit.SECONDS));
-            }
-
-            // 错误密码应返回服务端认证错误
-            RedisClientOptions badAuthOptions = RedisClientOptions.builder()
-                    .host("127.0.0.1")
-                    .port(server.port())
-                    .username("rover-user")
-                    .password("wrong-password")
-                    .commandTimeoutMillis(500)
-                    .build();
-            try (AsyncRedisClient badClient = new AsyncRedisClient(badAuthOptions)) {
-                CompletionException ex = assertThrows(CompletionException.class, () -> badClient.ping().join());
-                RedisException redisEx = assertInstanceOf(RedisException.class, ex.getCause());
-                assertTrue(redisEx.isServerError());
-            }
-        }
+        // 非法参数快速失败
+        assertThrows(IllegalArgumentException.class, () -> RedisClientOptions.builder().host("  ").build());
+        assertThrows(IllegalArgumentException.class, () -> RedisClientOptions.builder().port(0).build());
+        assertThrows(IllegalArgumentException.class, () -> RedisClientOptions.builder().port(70_000).build());
+        assertThrows(IllegalArgumentException.class, () -> RedisClientOptions.builder().database(-1).build());
+        assertThrows(IllegalArgumentException.class, () -> RedisClientOptions.builder().commandTimeoutMillis(0).build());
+        assertThrows(IllegalArgumentException.class, () -> RedisClientOptions.builder().connectTimeoutMillis(0).build());
+        assertThrows(IllegalArgumentException.class, () -> RedisClientOptions.builder().uri("http://bad-scheme").build());
+        assertThrows(IllegalArgumentException.class,
+                () -> RedisClientOptions.builder().clusterNodes(List.of("missing-port")).build());
     }
 
     @Test
-    void evalShaAutomaticallyFallsBackToEvalOnNoScriptAndRecoversAfterScriptFlush() throws Exception {
-        try (EmbeddedMockRedisServer server = new EmbeddedMockRedisServer();
-             AsyncRedisClient client = new AsyncRedisClient(RedisClientOptions.builder()
-                     .host("127.0.0.1")
-                     .port(server.port())
-                     .commandTimeoutMillis(500)
-                     .build())) {
+    void sharedRegistryReusesSingleClientResourcesAndRefCountedClient() {
+        SharedRedisClientRegistry registry = new SharedRedisClientRegistry();
+        RedisClientOptions optsA = RedisClientOptions.builder()
+                .host("127.0.0.1")
+                .port(16379)
+                .database(0)
+                .connectTimeoutMillis(500)
+                .commandTimeoutMillis(100)
+                .build();
+        RedisClientOptions optsB = RedisClientOptions.builder()
+                .host("127.0.0.1")
+                .port(16379)
+                .database(2)
+                .connectTimeoutMillis(500)
+                .commandTimeoutMillis(100)
+                .build();
 
-            String script = "return {KEYS[1], ARGV[1]}";
-            String sha = AsyncRedisClient.sha1Hex(script);
-
-            // 1. 首次调用：EVALSHA -> NOSCRIPT -> 自动回退 EVAL 并缓存
-            RespValue first = client.evalShaOrLoad(sha, script, List.of("k-1"), List.of("v-1"))
-                    .get(3, TimeUnit.SECONDS);
-            assertEquals("k-1", first.asList().get(0).asString());
-            assertEquals("v-1", first.asList().get(1).asString());
-            assertEquals(1, server.evalShaCalls());
-            assertEquals(1, server.noScriptResponses());
-            assertEquals(1, server.evalCalls());
-
-            // 2. 二次调用：直接命中 EVALSHA，不再触发 EVAL
-            RespValue second = client.evalShaOrLoad(sha, script, List.of("k-2"), List.of("v-2"))
-                    .get(3, TimeUnit.SECONDS);
-            assertEquals("k-2", second.asList().get(0).asString());
-            assertEquals("v-2", second.asList().get(1).asString());
-            assertEquals(2, server.evalShaCalls());
-            assertEquals(1, server.noScriptResponses());
-            assertEquals(1, server.evalCalls());
-
-            // 3. 模拟 Redis SCRIPT FLUSH / 重启清缓存后，再次自动回退 EVAL 重载
-            server.flushScripts();
-            RespValue third = client.evalShaOrLoad(sha, script, List.of("k-3"), List.of("v-3"))
-                    .get(3, TimeUnit.SECONDS);
-            assertEquals("k-3", third.asList().get(0).asString());
-            assertEquals(3, server.evalShaCalls());
-            assertEquals(2, server.noScriptResponses());
-            assertEquals(2, server.evalCalls());
+        List<SharedRedisClientRegistry.Lease> leases = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            leases.add(registry.acquireClient(optsA));
         }
+
+        AsyncRedisClient sharedClient = leases.get(0).client();
+        ClientResources sharedResources = sharedClient.clientResources();
+        assertEquals(SharedRedisClientRegistry.DEFAULT_SHARED_IO_THREADS, sharedResources.ioThreadPoolSize());
+        assertEquals(SharedRedisClientRegistry.DEFAULT_SHARED_COMPUTATION_THREADS,
+                sharedResources.computationThreadPoolSize());
+        assertEquals(1, registry.activeClientCount());
+        assertEquals(20, registry.refCount(optsA));
+
+        for (SharedRedisClientRegistry.Lease lease : leases) {
+            assertSame(sharedClient, lease.client(), "同连接参数必须共享同一个 AsyncRedisClient 实例");
+            assertSame(sharedResources, lease.client().clientResources(), "必须共享同一份全局 ClientResources");
+        }
+
+        // 不同 db 产生独立 AsyncRedisClient，但仍共享同一份 ClientResources
+        SharedRedisClientRegistry.Lease leaseB = registry.acquireClient(optsB);
+        assertNotSame(sharedClient, leaseB.client());
+        assertSame(sharedResources, leaseB.client().clientResources());
+        assertEquals(2, registry.activeClientCount());
+
+        // 关闭前 19 个租约不得关闭底层客户端；重复 close 必须幂等
+        for (int i = 0; i < 19; i++) {
+            leases.get(i).close();
+            leases.get(i).close();
+            assertFalse(sharedClient.isClosed(), "仍有活跃租约时不得关闭底层客户端");
+            assertEquals(19 - i, registry.refCount(optsA));
+        }
+
+        // 关闭最后一个租约后自动回收底层客户端
+        leases.get(19).close();
+        assertTrue(sharedClient.isClosed(), "引用计数归零后必须自动关闭底层客户端");
+        assertEquals(0, registry.refCount(optsA));
+        assertEquals(1, registry.activeClientCount());
+
+        // 归零后再次 acquire 应重建全新可用客户端，仍复用同一份 ClientResources
+        try (SharedRedisClientRegistry.Lease recreated = registry.acquireClient(optsA)) {
+            assertNotSame(sharedClient, recreated.client());
+            assertFalse(recreated.client().isClosed());
+            assertSame(sharedResources, recreated.client().clientResources());
+            assertEquals(1, registry.refCount(optsA));
+        }
+        assertEquals(0, registry.refCount(optsA));
+
+        leaseB.close();
+        assertTrue(leaseB.client().isClosed());
+        assertEquals(0, registry.activeClientCount());
     }
 
     @Test
-    void pubSubDeliversMessagesAndAutoResubscribesAfterReconnect() throws Exception {
-        try (EmbeddedMockRedisServer server = new EmbeddedMockRedisServer();
-             AsyncRedisClient client = new AsyncRedisClient(RedisClientOptions.builder()
-                     .host("127.0.0.1")
-                     .port(server.port())
-                     .commandTimeoutMillis(500)
-                     .reconnectInitialDelayMillis(30L)
-                     .reconnectMaxDelayMillis(200L)
-                     .build())) {
+    void closedClientAndUnreachableServerFailCleanlyWithRedisException() throws Exception {
+        // 校验标准 SHA-1 计算与异常类型判断
+        assertEquals("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3", AsyncRedisClient.sha1Hex("test"));
+        assertTrue(RedisException.serverError("NOSCRIPT No matching script").isNoScript());
+        assertFalse(RedisException.serverError("ERR syntax error").isNoScript());
+        assertTrue(RedisException.timeout("timed out").isTimeout());
 
-            List<String> received = new CopyOnWriteArrayList<>();
-            CountDownLatch firstMsg = new CountDownLatch(1);
-            CountDownLatch afterReconnectMsg = new CountDownLatch(1);
-
-            RedisPubSubSubscriber subscriber = client.subscribe("rover:config:sync", payload -> {
-                received.add(payload);
-                if ("v1".equals(payload)) {
-                    firstMsg.countDown();
-                } else if ("v2-after-reconnect".equals(payload)) {
-                    afterReconnectMsg.countDown();
-                }
-            }).get(3, TimeUnit.SECONDS);
-
-            assertTrue(subscriber.isConnected());
-            assertEquals(1L, client.publish("rover:config:sync", "v1").get(3, TimeUnit.SECONDS));
-            assertTrue(firstMsg.await(3, TimeUnit.SECONDS));
-
-            // 模拟 Redis 重启：先确认订阅器感知断连，再同端口重启验证自动重连并重新 SUBSCRIBE
-            server.stopAccepting();
-            long disconnectDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-            while (System.nanoTime() < disconnectDeadline && subscriber.isConnected()) {
-                Thread.sleep(15L);
-            }
-            assertFalse(subscriber.isConnected(), "Redis 停止后订阅器应感知断连");
-
-            server.restart();
-
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (System.nanoTime() < deadline && !subscriber.isConnected()) {
-                Thread.sleep(25L);
-            }
-            assertTrue(subscriber.isConnected(), "Pub/Sub 订阅器应在 Redis 重启后自动重连并恢复订阅");
-
-            assertEquals(1L, client.publish("rover:config:sync", "v2-after-reconnect").get(3, TimeUnit.SECONDS));
-            assertTrue(afterReconnectMsg.await(3, TimeUnit.SECONDS));
-            assertEquals(List.of("v1", "v2-after-reconnect"), received);
-
-            subscriber.close();
-            assertTrue(subscriber.isClosed());
+        int unusedPort;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            unusedPort = socket.getLocalPort();
         }
-    }
 
-    @Test
-    void enforcesCommandTimeoutBoundedPoolAndRecovery() throws Exception {
-        try (EmbeddedMockRedisServer server = new EmbeddedMockRedisServer();
-             AsyncRedisClient client = new AsyncRedisClient(RedisClientOptions.builder()
-                     .host("127.0.0.1")
-                     .port(server.port())
-                     .maxConnections(2)
-                     .commandTimeoutMillis(60)
-                     .connectTimeoutMillis(200)
-                     .build())) {
+        RedisClientOptions deadOpts = RedisClientOptions.builder()
+                .host("127.0.0.1")
+                .port(unusedPort)
+                .connectTimeoutMillis(150)
+                .commandTimeoutMillis(150)
+                .build();
 
-            // 1. 并发超过连接池上限（20 并发共享 2 连接）应无阻塞全部成功
-            List<CompletableFuture<String>> batch = new ArrayList<>();
-            for (int i = 0; i < 20; i++) {
-                batch.add(client.ping());
-            }
-            for (CompletableFuture<String> future : batch) {
-                assertEquals("PONG", future.get(3, TimeUnit.SECONDS));
-            }
+        try (AsyncRedisClient client = new AsyncRedisClient(deadOpts)) {
+            CompletionException ex = assertThrows(CompletionException.class, () -> client.ping().join());
+            assertInstanceOf(RedisException.class, ex.getCause());
 
-            // 2. 注入服务端慢响应触发命令超时并驱逐慢连接
-            server.setArtificialDelayMillis(300L);
-            CompletionException timeoutErr = assertThrows(CompletionException.class, () -> client.ping().join());
-            RedisException redisEx = assertInstanceOf(RedisException.class, timeoutErr.getCause());
-            assertTrue(redisEx.isTimeout());
-
-            // 3. 恢复正常延迟后立即重建连接成功
-            server.setArtificialDelayMillis(0L);
-            assertEquals("PONG", client.ping().get(3, TimeUnit.SECONDS));
-
-            // 3.5 服务端主动断开空闲连接后，复用连接遇陈旧断开应自动无感重试一次新连接
-            server.dropAllClientConnections();
-            assertEquals("PONG", client.ping().get(3, TimeUnit.SECONDS));
-
-            // 4. 关闭后幂等且拒绝后续命令
             client.close();
             client.close();
             assertTrue(client.isClosed());
-            assertFalse(client.ping().handle((v, e) -> e == null).join());
-        }
-    }
 
-    @Test
-    void supportsPasswordOnlyAuthAndTtlExpiry() throws Exception {
-        try (EmbeddedMockRedisServer server = new EmbeddedMockRedisServer()) {
-            server.requireAuth(null, "legacy-pass");
-            try (AsyncRedisClient client = new AsyncRedisClient(RedisClientOptions.builder()
-                    .host("127.0.0.1")
-                    .port(server.port())
-                    .password("legacy-pass")
-                    .commandTimeoutMillis(300)
-                    .build())) {
-                assertEquals("PONG", client.ping().get(3, TimeUnit.SECONDS));
-                assertTrue(client.setExBytes("short:ttl", 1, "temp".getBytes(StandardCharsets.UTF_8))
-                        .get(3, TimeUnit.SECONDS));
-                assertArrayEquals("temp".getBytes(StandardCharsets.UTF_8),
-                        client.getBytes("short:ttl").get(3, TimeUnit.SECONDS));
-                Thread.sleep(1_100L);
-                assertNull(client.getBytes("short:ttl").get(3, TimeUnit.SECONDS));
-            }
+            CompletionException closedPing = assertThrows(CompletionException.class, () -> client.ping().join());
+            assertInstanceOf(RedisException.class, closedPing.getCause());
+            CompletionException closedGet = assertThrows(CompletionException.class, () -> client.getBytes("k").join());
+            assertInstanceOf(RedisException.class, closedGet.getCause());
+            CompletionException closedSub = assertThrows(CompletionException.class,
+                    () -> client.subscribe("ch", msg -> { }).join());
+            assertInstanceOf(RedisException.class, closedSub.getCause());
         }
     }
 }

@@ -8,6 +8,8 @@ import com.rover.common.spi.loadbalance.LoadBalancer;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewaySystemProperties;
+import com.rover.gateway.core.config.GlobalAccessLogSettings;
+import com.rover.gateway.core.config.GlobalSyncSettings;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
@@ -276,6 +278,16 @@ public class GatewayConfig {
         return GatewayConfigMapper.toOtlpSettings(this);
     }
 
+    /** 把 yml 与 -D 合并后的全局异步访问日志配置转为不可变 GlobalAccessLogSettings。 */
+    public GlobalAccessLogSettings toAccessLogSettings() {
+        return GatewayConfigMapper.toAccessLogSettings(this);
+    }
+
+    /** 把 yml 与 -D 合并后的多节点配置同步配置转为不可变 GlobalSyncSettings。 */
+    public GlobalSyncSettings toSyncSettings() {
+        return GatewayConfigMapper.toSyncSettings(this);
+    }
+
     GatewayProperties gatewayProperties() {
         if (rover == null) {
             rover = new RoverProperties();
@@ -295,6 +307,8 @@ public class GatewayConfig {
         fill(gateway::getTls, gateway::setTls, TlsProperties::new);
         fill(gateway::getHealthCheck, gateway::setHealthCheck, HealthCheckProperties::new);
         fill(gateway::getOtlp, gateway::setOtlp, OtlpProperties::new);
+        fill(gateway::getAccessLog, gateway::setAccessLog, AccessLogProperties::new);
+        fill(gateway::getSync, gateway::setSync, SyncProperties::new);
         fill(gateway::getStorage, gateway::setStorage, StorageProperties::new);
         fill(gateway::getPluginConfigs, gateway::setPluginConfigs, LinkedHashMap::new);
         return gateway;
@@ -349,6 +363,8 @@ public class GatewayConfig {
         private TlsProperties tls = new TlsProperties();
         private HealthCheckProperties healthCheck = new HealthCheckProperties();
         private OtlpProperties otlp = new OtlpProperties();
+        private AccessLogProperties accessLog = new AccessLogProperties();
+        private SyncProperties sync = new SyncProperties();
         private StorageProperties storage = new StorageProperties();
         /** 可复用命名插件组合（模板）：key 为组合 ID，value 为 插件名 -> 插件参数表。 */
         private Map<String, Map<String, Map<String, Object>>> pluginConfigs = new LinkedHashMap<>();
@@ -437,6 +453,49 @@ public class GatewayConfig {
         private long flushIntervalMillis = OtlpSettings.DEFAULT_FLUSH_INTERVAL_MILLIS;
         private int queueCapacity = OtlpSettings.DEFAULT_QUEUE_CAPACITY;
         private long timeoutMillis = OtlpSettings.DEFAULT_TIMEOUT_MILLIS;
+    }
+
+    @Data
+    public static class AccessLogProperties {
+        private Boolean enabled;
+        private String sink;
+        private String filePath;
+        private Integer maxFileSizeMb;
+        private Integer maxBackups;
+        private String httpEndpoint;
+        private Boolean alwaysLogErrors;
+        private Long slowThresholdMs;
+        private Double sampleRate;
+        private Integer maxQueueSize;
+        private Integer batchSize;
+        private Integer flushIntervalMs;
+        private List<String> includeHeaders = new ArrayList<>();
+        private List<String> redactHeaders = new ArrayList<>();
+
+        public boolean isEnabled() {
+            return Boolean.TRUE.equals(enabled);
+        }
+    }
+
+    @Data
+    public static class SyncProperties {
+        private Boolean enabled;
+        /** redis | postgresql | polling */
+        private String type;
+        private String nodeId;
+        private String channel;
+        private String redisHost;
+        private Integer redisPort;
+        private String redisPassword;
+        private Integer redisDatabase;
+        private String pgUrl;
+        private String pgUsername;
+        private String pgPassword;
+        private Long pollIntervalMs;
+
+        public boolean isEnabled() {
+            return Boolean.TRUE.equals(enabled);
+        }
     }
 
     @Data

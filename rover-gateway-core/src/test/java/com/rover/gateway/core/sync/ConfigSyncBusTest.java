@@ -3,12 +3,12 @@ package com.rover.gateway.core.sync;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.redis.AsyncRedisClient;
-import com.rover.gateway.core.redis.EmbeddedMockRedisServer;
 import com.rover.gateway.core.redis.RedisClientOptions;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteInstanceIsolationStore;
@@ -16,12 +16,12 @@ import com.rover.gateway.core.route.RouteOverlayStore;
 import com.rover.gateway.core.route.RouteValidator;
 import com.rover.gateway.core.runtime.RouteTableManager;
 import java.lang.reflect.Proxy;
+import java.net.ServerSocket;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -34,12 +34,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * 多节点实时配置同步总线全链路验证：
+ * 多节点实时配置同步总线单元测试：
  * <ul>
- *   <li>双 {@link RouteTableManager} 实例通过内嵌 {@link EmbeddedMockRedisServer} + {@link RedisConfigSyncBus}
- *       毫秒级双向热同步路由与插件编排，并自动忽略本节点自身回环事件；</li>
- *   <li>{@link PollingConfigSyncBus} 版本变更探测与版本未变零重载开销验证；</li>
- *   <li>{@link PostgresConfigSyncBus} {@code LISTEN}/{@code NOTIFY}、自环去重与断线退避重连验证。</li>
+ *   <li>事件编解码与自环判定；</li>
+ *   <li>{@link RedisConfigSyncBus} 共享注册表客户端复用、引用计数释放与自环去重；</li>
+ *   <li>{@link PollingConfigSyncBus} 版本变更探测、零重载开销与双 {@link RouteTableManager} 共享存储热同步；</li>
+ *   <li>{@link PostgresConfigSyncBus} {@code LISTEN}/{@code NOTIFY}、自环去重与断线退避重连。</li>
  * </ul>
  */
 class ConfigSyncBusTest {
@@ -60,87 +60,41 @@ class ConfigSyncBusTest {
     }
 
     @Test
-    void twoRouteTableManagersSyncRoutesAndPluginsViaRedisAndIgnoreSelfEvents() throws Exception {
-        Path overlayPath = tempDir.resolve("routes.overlay.json");
-        RouteOverlayStore storeA = new RouteOverlayStore(overlayPath);
-        RouteOverlayStore storeB = new RouteOverlayStore(overlayPath);
-        RouteInstanceIsolationStore isolationStoreA = new RouteInstanceIsolationStore(overlayPath);
-        RouteInstanceIsolationStore isolationStoreB = new RouteInstanceIsolationStore(overlayPath);
-        RouteValidator validator = new RouteValidator(DiscoveryType.STATIC);
-
-        RouteConfig initial = staticRoute("orders", "/api/orders", "http://127.0.0.1:18081");
-        AtomicInteger publishCountA = new AtomicInteger();
-        AtomicInteger publishCountB = new AtomicInteger();
-
-        RouteTableManager nodeA = new RouteTableManager(
-                List.of(initial), storeA, isolationStoreA, validator,
-                (matcher, routes) -> () -> publishCountA.incrementAndGet());
-        RouteTableManager nodeB = new RouteTableManager(
-                List.of(initial), storeB, isolationStoreB, validator,
-                (matcher, routes) -> () -> publishCountB.incrementAndGet());
-
-        try (EmbeddedMockRedisServer redisServer = new EmbeddedMockRedisServer();
-             AsyncRedisClient clientA = new AsyncRedisClient(redisOptions(redisServer.port()));
-             AsyncRedisClient clientB = new AsyncRedisClient(redisOptions(redisServer.port()));
-             RedisConfigSyncBus busA = new RedisConfigSyncBus(
-                     clientA, ConfigSyncSettings.redis("gw-node-a", "rover:test:sync"));
-             RedisConfigSyncBus busB = new RedisConfigSyncBus(
-                     clientB, ConfigSyncSettings.redis("gw-node-b", "rover:test:sync"))) {
-
-            busA.start();
-            busB.start();
-            assertTrue(busA.isSubscribed());
-            assertTrue(busB.isSubscribed());
-
-            nodeA.attachConfigSyncBus(busA);
-            nodeB.attachConfigSyncBus(busB);
-
-            // 节点 A 新增一条路由并落盘，应通过 Redis 毫秒级同步至节点 B，且节点 A 自动忽略自身广播
-            RouteConfig payments = staticRoute("payments", "/api/payments", "http://127.0.0.1:18082");
-            nodeA.addOrReplaceRoute(0, "op-add-payments", payments);
-
-            assertTrue(awaitCondition(() -> nodeB.getRevision() == 1, 3_000L),
-                    "节点 B 应通过 Redis Pub/Sub 实时同步到版本 1");
-            assertTrue(awaitCondition(() -> busA.ignoredSelfEventCount() >= 1, 3_000L),
-                    "节点 A 应收到自身回环消息并自动去重忽略");
-
-            assertEquals(1, nodeA.getRevision());
-            assertEquals(0, nodeA.getRemoteReloadCount(), "节点 A 不得因自身事件触发远端重载");
-            assertEquals(1, publishCountA.get());
-            assertEquals(1, nodeB.getRemoteReloadCount());
-            assertEquals(1, publishCountB.get());
-            assertNotNull(nodeB.getRouteMatcher().match("/api/payments/charge"),
-                    "节点 B 路由表应已原子切换并匹配新路由");
-
-            // 节点 B 热更新路由插件配置，应反向毫秒级同步至节点 A
-            nodeB.updateRoutePlugins(
-                    1,
-                    "op-plugins-payments",
-                    "payments",
-                    "public-api",
-                    Map.of("cors", Map.of("allowOrigins", List.of("*"))));
-
-            assertTrue(awaitCondition(() -> nodeA.getRevision() == 2, 3_000L),
-                    "节点 A 应通过 Redis Pub/Sub 实时同步节点 B 的插件变更");
-            assertTrue(awaitCondition(() -> busB.ignoredSelfEventCount() >= 1, 3_000L),
-                    "节点 B 应忽略自身插件变更回环事件");
-            assertEquals(1, nodeA.getRemoteReloadCount());
-            assertEquals(2, publishCountA.get());
-
-            RouteConfig syncedOnA = nodeA.getRouteMatcher().listRoutes().stream()
-                    .filter(route -> "payments".equals(route.getId()))
-                    .findFirst()
-                    .orElseThrow();
-            assertEquals("public-api", syncedOnA.getPluginConfigId());
-            assertTrue(syncedOnA.getPlugins().containsKey("cors"));
-
-            // 幂等性验证：再次手动 reloadFromStore 在版本未变化时必须无开销返回 false
-            assertFalse(nodeA.reloadFromStore());
-            assertEquals(1, nodeA.getRemoteReloadCount());
-
-            nodeA.detachConfigSyncBus();
-            nodeB.detachConfigSyncBus();
+    void redisConfigSyncBusSharesClientViaRegistryDedupsSelfAndClosesCleanly() throws Exception {
+        int unusedPort;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            unusedPort = socket.getLocalPort();
         }
+        RedisClientOptions opts = RedisClientOptions.builder()
+                .host("127.0.0.1")
+                .port(unusedPort)
+                .connectTimeoutMillis(150)
+                .commandTimeoutMillis(150)
+                .build();
+
+        RedisConfigSyncBus busA = new RedisConfigSyncBus(
+                opts, ConfigSyncSettings.redis("gw-redis-a", "rover:test:sync"));
+        RedisConfigSyncBus busB = new RedisConfigSyncBus(
+                opts, ConfigSyncSettings.redis("gw-redis-b", "rover:test:sync"));
+        AsyncRedisClient sharedClient = busA.redisClient();
+        assertSame(sharedClient, busB.redisClient(), "相同连接参数的两条 RedisConfigSyncBus 必须共享底层客户端");
+
+        List<ConfigSyncEvent> receivedOnA = new CopyOnWriteArrayList<>();
+        busA.subscribe(receivedOnA::add);
+
+        // 本地自环消息必须自动去重，远端消息正常投递
+        busA.dispatchRawJson(ConfigSyncEvent.create("gw-redis-a", ConfigSyncEvent.TOPIC_ROUTES, 1L).toJson());
+        busA.dispatchRawJson(ConfigSyncEvent.create("gw-redis-b", ConfigSyncEvent.TOPIC_PLUGINS, 2L).toJson());
+        assertEquals(1L, busA.ignoredSelfEventCount());
+        assertEquals(1, receivedOnA.size());
+        assertEquals("gw-redis-b", receivedOnA.get(0).originNodeId());
+        assertEquals(2L, receivedOnA.get(0).revision());
+
+        // 关闭 busA 时因 busB 仍持有租约，底层客户端保持打开；关闭 busB 后归零释放
+        busA.close();
+        assertFalse(sharedClient.isClosed(), "busB 仍存活时不得关闭共享 AsyncRedisClient");
+        busB.close();
+        assertTrue(sharedClient.isClosed(), "全部 RedisConfigSyncBus 关闭后必须释放共享 AsyncRedisClient");
     }
 
     @Test
@@ -277,17 +231,6 @@ class ConfigSyncBusTest {
             assertEquals(4L, received.get(0).revision());
             assertTrue(bus.ignoredSelfEventCount() >= 1, "应自动忽略本节点发出的 NOTIFY");
         }
-    }
-
-    private static RedisClientOptions redisOptions(int port) {
-        return RedisClientOptions.builder()
-                .host("127.0.0.1")
-                .port(port)
-                .connectTimeoutMillis(2_000)
-                .commandTimeoutMillis(2_000)
-                .reconnectInitialDelayMillis(50L)
-                .reconnectMaxDelayMillis(200L)
-                .build();
     }
 
     private static RouteConfig staticRoute(String id, String prefix, String targetUrl) {

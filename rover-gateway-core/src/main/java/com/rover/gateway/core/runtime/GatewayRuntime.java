@@ -11,6 +11,7 @@ import com.rover.common.util.Checks;
 import com.rover.gateway.core.config.GatewayConfigActionStore;
 import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.config.GatewayRuntimeConfigManager;
+import com.rover.gateway.core.config.GlobalAccessLogSettings;
 import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.FilterSettings;
@@ -24,6 +25,7 @@ import com.rover.gateway.core.health.HealthCheckSettings;
 import com.rover.gateway.core.health.InstanceHealthTracker;
 import com.rover.gateway.core.loadbalance.LoadBalancerFactory;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
+import com.rover.gateway.core.logging.AsyncAccessLogWriter;
 import com.rover.gateway.core.metrics.MetricsRegistry;
 import com.rover.gateway.core.metrics.MetricsSettings;
 import com.rover.gateway.core.plugin.RoutePluginCompiler;
@@ -76,6 +78,7 @@ public class GatewayRuntime {
     private final TraceSettings traceSettings = new TraceSettings();
     private final OtlpSettings otlpSettings;
     private final OtlpTraceExporter otlpExporter;
+    private final AsyncAccessLogWriter accessLogWriter;
     private final ServiceDiscovery serviceDiscovery;
     private final GatewayFilterAssembler assembler = new GatewayFilterAssembler();
     private final InstanceCircuitBreaker circuitBreaker;
@@ -112,16 +115,14 @@ public class GatewayRuntime {
             FilterSettings filterSettings, DiscoverySettings discoverySettings, ServiceDiscovery serviceDiscovery,
             GatewayRuntimeConfigManager configManager, String adminToken) {
         this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
-                serviceDiscovery, configManager, adminToken, new RouteOverlayStore(),
-                GatewayOptions.fromSystemProperties());
+                serviceDiscovery, configManager, adminToken, new RouteOverlayStore());
     }
 
     public GatewayRuntime(int port, List<RouteConfig> routes, int connectTimeoutMillis, int requestTimeoutMillis,
             FilterSettings filterSettings, DiscoverySettings discoverySettings, ServiceDiscovery serviceDiscovery,
             GatewayRuntimeConfigManager configManager, String adminToken, RouteOverlayStore routeOverlayStore) {
         this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
-                serviceDiscovery, configManager, adminToken, routeOverlayStore,
-                GatewayOptions.fromSystemProperties());
+                serviceDiscovery, configManager, adminToken, routeOverlayStore, GatewayOptions.fromSystemProperties());
     }
 
     public GatewayRuntime(int port, List<RouteConfig> routes, int connectTimeoutMillis, int requestTimeoutMillis,
@@ -130,7 +131,7 @@ public class GatewayRuntime {
             GatewayOptions options) {
         this(port, routes, connectTimeoutMillis, requestTimeoutMillis, filterSettings, discoverySettings,
                 serviceDiscovery, configManager, adminToken, routeOverlayStore, options,
-                HealthCheckSettings.defaults());
+                HealthCheckSettings.defaults(), OtlpSettings.defaults());
     }
 
     public GatewayRuntime(int port, List<RouteConfig> routes, int connectTimeoutMillis, int requestTimeoutMillis,
@@ -215,6 +216,10 @@ public class GatewayRuntime {
                 this.healthCheckSettings, this.healthTracker, this::collectAllUpstreamInstances);
         try {
             this.otlpExporter = this.otlpSettings.enabled() ? new OtlpTraceExporter(this.otlpSettings) : null;
+            GlobalAccessLogSettings accessLog = this.options.accessLogSettings();
+            this.accessLogWriter = (accessLog != null && accessLog.isEnabled())
+                    ? new AsyncAccessLogWriter(accessLog.toCoreSettings())
+                    : null;
         } catch (RuntimeException ex) {
             closeResourcesQuietly();
             throw ex;
@@ -571,6 +576,9 @@ public class GatewayRuntime {
             LoadBalancerFactory.shutdown();
         }
         proxyClient.close();
+        if (accessLogWriter != null) {
+            accessLogWriter.close();
+        }
         routeOverlayStore.operations().close();
         instanceIsolationStore.close();
         configActionStore.close();
@@ -605,7 +613,8 @@ public class GatewayRuntime {
                         metricsRegistry,
                         filterSettings.getCircuitBreaker().isEnabled() ? circuitBreaker : null,
                         instanceIsolationStore,
-                        pluginSnapshotRef::get)));
+                        pluginSnapshotRef::get,
+                        accessLogWriter)));
     }
 
     /** 收集当前所有静态与服务发现路由下的上游实例，供主动健康检查器去重探测。 */

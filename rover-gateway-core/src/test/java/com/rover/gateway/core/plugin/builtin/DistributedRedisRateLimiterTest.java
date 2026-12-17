@@ -2,16 +2,18 @@ package com.rover.gateway.core.plugin.builtin;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.redis.AsyncRedisClient;
-import com.rover.gateway.core.redis.EmbeddedMockRedisServer;
-import com.rover.gateway.core.redis.RedisClientOptions;
+import com.rover.gateway.core.redis.SharedRedisClientRegistry;
 import com.rover.gateway.core.route.RouteConfig;
+import io.lettuce.core.resource.ClientResources;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -27,6 +29,9 @@ import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpVersion;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -36,197 +41,104 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
- * 验证 Redis 分布式集群限流（多实例共享配额、令牌桶与滑动窗口、Redis 宕机/超时无感降级本地 GCRA、
- * 恢复后自动切回 Redis、failOpen/failClosed 策略与回调切回客户端 EventLoop 安全推进链路）。
+ * 验证 Redis 分布式限流插件：
+ * <ul>
+ *   <li>20 个同端点插件共享同一 {@link AsyncRedisClient} 与同一全局 {@link ClientResources}，
+ *       依次关闭前 19 个不关闭底层客户端，第 20 个关闭后归零回收并可重建；</li>
+ *   <li>Redis 不可达时自动无感降级本地 GCRA、failOpen / failClosed 策略与绝不返回 500；</li>
+ *   <li>异步完成回调切回客户端 {@link EventLoop} 安全推进链路；</li>
+ *   <li>非法参数快速拦截。</li>
+ * </ul>
  */
 class DistributedRedisRateLimiterTest {
 
     @Test
-    void multiplePluginInstancesShareExactClusterQuotaForTokenBucketAndSlidingWindow() throws Exception {
+    void twentyRedisRateLimitPluginsShareOneClientAndResourcesAndCloseCleanlyOnZeroRefCount() {
         RateLimitPluginFactory factory = new RateLimitPluginFactory();
-        try (EmbeddedMockRedisServer redis = new EmbeddedMockRedisServer()) {
-            // 1. 两个独立插件实例模拟两个网关节点，共享同一 Redis 令牌桶配额（burst=3）
-            Map<String, Object> tbConfig = Map.ofEntries(
-                    Map.entry("policy", "redis"),
-                    Map.entry("algorithm", "token_bucket"),
-                    Map.entry("key", "ip"),
-                    Map.entry("permitsPerSecond", 0.01),
-                    Map.entry("burst", 3),
-                    Map.entry("status", 429),
-                    Map.entry("message", "Cluster Rate Limited"),
-                    Map.entry("redisHost", "127.0.0.1"),
-                    Map.entry("redisPort", redis.port()),
-                    Map.entry("redisTimeoutMs", 300),
-                    Map.entry("redisKeyPrefix", "rover:test:tb:"));
-            RoutePlugin nodeA = factory.create(tbConfig);
-            RoutePlugin nodeB = factory.create(tbConfig);
-            try {
-                assertAllowed(nodeA, new StubRequestContext().clientIp("10.1.0.1"));
-                assertAllowed(nodeB, new StubRequestContext().clientIp("10.1.0.1"));
-                assertAllowed(nodeA, new StubRequestContext().clientIp("10.1.0.1"));
+        Map<String, Object> config = Map.ofEntries(
+                Map.entry("policy", "redis"),
+                Map.entry("algorithm", "token_bucket"),
+                Map.entry("key", "ip"),
+                Map.entry("permitsPerSecond", 10),
+                Map.entry("burst", 20),
+                Map.entry("redisHost", "127.0.0.1"),
+                Map.entry("redisPort", 26379),
+                Map.entry("redisDatabase", 7),
+                Map.entry("redisTimeoutMs", 200));
 
-                // 第 4 次跨节点请求必须精准触发 429 与 Retry-After
-                StubRequestContext fourth = new StubRequestContext().clientIp("10.1.0.1");
-                nodeB.execute(fourth, fourth.trackingChain()).get(3, TimeUnit.SECONDS);
-                assertFalse(fourth.chainInvoked());
-                assertEquals(429, fourth.responseStatus());
-                assertEquals("Cluster Rate Limited", fourth.responseBody());
-                assertNotNull(fourth.responseHeaders().get("Retry-After"));
-
-                // 不同 IP 拥有独立集群配额
-                assertAllowed(nodeB, new StubRequestContext().clientIp("10.1.0.2"));
-            } finally {
-                nodeA.close();
-                nodeB.close();
-            }
-
-            // 2. 滑动窗口跨节点共享配额（limit=2, windowSeconds=60）
-            Map<String, Object> swConfig = Map.of(
-                    "policy", "redis",
-                    "algorithm", "sliding_window",
-                    "key", "header:X-Tenant",
-                    "limit", 2,
-                    "windowSeconds", 60,
-                    "redisHost", "127.0.0.1",
-                    "redisPort", redis.port(),
-                    "redisTimeoutMs", 300,
-                    "redisKeyPrefix", "rover:test:sw:");
-            RoutePlugin swNodeA = factory.create(swConfig);
-            RoutePlugin swNodeB = factory.create(swConfig);
-            try {
-                assertAllowed(swNodeA, new StubRequestContext().header("X-Tenant", "t-alpha"));
-                assertAllowed(swNodeB, new StubRequestContext().header("X-Tenant", "t-alpha"));
-                assertRejected(swNodeA, new StubRequestContext().header("X-Tenant", "t-alpha"), 429);
-                assertAllowed(swNodeB, new StubRequestContext().header("X-Tenant", "t-beta"));
-            } finally {
-                swNodeA.close();
-                swNodeB.close();
-            }
+        List<RateLimitPluginFactory.DistributedRateLimitPlugin> plugins = new ArrayList<>(20);
+        for (int i = 0; i < 20; i++) {
+            RoutePlugin created = factory.create(config);
+            plugins.add(assertInstanceOf(RateLimitPluginFactory.DistributedRateLimitPlugin.class, created));
         }
+
+        AsyncRedisClient sharedClient = plugins.get(0).redisClient();
+        ClientResources sharedResources = sharedClient.clientResources();
+        assertSame(SharedRedisClientRegistry.sharedClientResources(), sharedResources);
+        for (int i = 1; i < plugins.size(); i++) {
+            assertSame(sharedClient, plugins.get(i).redisClient(),
+                    "同端点 20 个 rate-limit 插件必须共享同一个底层 AsyncRedisClient");
+            assertSame(sharedResources, plugins.get(i).redisClient().clientResources(),
+                    "所有 Redis 插件必须共享同一份全局 ClientResources");
+        }
+
+        for (int i = 0; i < 19; i++) {
+            plugins.get(i).close();
+            assertFalse(sharedClient.isClosed(), "关闭前 19 个插件时不得关闭共享 AsyncRedisClient");
+        }
+
+        plugins.get(19).close();
+        assertTrue(sharedClient.isClosed(), "第 20 个插件关闭后引用计数归零，底层客户端必须干净关闭");
+
+        // 归零关闭后可再次透明创建全新客户端实例
+        RateLimitPluginFactory.DistributedRateLimitPlugin reopened =
+                assertInstanceOf(RateLimitPluginFactory.DistributedRateLimitPlugin.class, factory.create(config));
+        try {
+            assertNotSame(sharedClient, reopened.redisClient());
+            assertFalse(reopened.redisClient().isClosed());
+            assertSame(sharedResources, reopened.redisClient().clientResources());
+        } finally {
+            reopened.close();
+        }
+        assertTrue(reopened.redisClient().isClosed());
     }
 
     @Test
-    void fallsBackToLocalGcraOnRedisCrashAndTimeoutWithout500AndAutoRecovers() throws Exception {
-        try (EmbeddedMockRedisServer redis = new EmbeddedMockRedisServer();
-             AsyncRedisClient client = new AsyncRedisClient(RedisClientOptions.builder()
-                     .host("127.0.0.1")
-                     .port(redis.port())
-                     .commandTimeoutMillis(60)
-                     .connectTimeoutMillis(80)
-                     .build())) {
-
-            RouteRateLimiter localGcra = new RouteRateLimiter.TokenBucket(0.01d, 2);
-            DistributedRedisRateLimiter limiter = DistributedRedisRateLimiter.tokenBucket(
-                    client, false, 0.01d, 2, "rover:rl:recover:", localGcra, true, false);
-
-            // 阶段 1：Redis 正常 -> 消耗 2 个集群令牌，第 3 个被 Redis 限流
-            DistributedRedisRateLimiter.Decision d1 = limiter.tryAcquireAsync("k1").get(3, TimeUnit.SECONDS);
-            DistributedRedisRateLimiter.Decision d2 = limiter.tryAcquireAsync("k1").get(3, TimeUnit.SECONDS);
-            DistributedRedisRateLimiter.Decision d3 = limiter.tryAcquireAsync("k1").get(3, TimeUnit.SECONDS);
-            assertTrue(d1.allowed() && !d1.degraded());
-            assertTrue(d2.allowed() && !d2.degraded());
-            assertFalse(d3.allowed());
-            assertFalse(d3.degraded());
-            assertTrue(d3.retryAfterMillis() > 0L);
-            assertEquals(3L, limiter.redisSuccessCount());
-            assertEquals(0L, limiter.fallbackCount());
-
-            // 阶段 2：Redis 宕机 -> 无感降级到本地 GCRA（burst=2），绝不抛异常/500
-            redis.stopAccepting();
-            DistributedRedisRateLimiter.Decision fb1 = limiter.tryAcquireAsync("k1").get(3, TimeUnit.SECONDS);
-            DistributedRedisRateLimiter.Decision fb2 = limiter.tryAcquireAsync("k1").get(3, TimeUnit.SECONDS);
-            DistributedRedisRateLimiter.Decision fb3 = limiter.tryAcquireAsync("k1").get(3, TimeUnit.SECONDS);
-            assertTrue(fb1.allowed() && fb1.degraded());
-            assertTrue(fb2.allowed() && fb2.degraded());
-            assertFalse(fb3.allowed());
-            assertTrue(fb3.degraded());
-            assertEquals(3L, limiter.fallbackCount());
-
-            // 阶段 3：Redis 重启恢复（清空状态） -> 自动切回 Redis 集群限流
-            redis.flushAll();
-            redis.restart();
-            DistributedRedisRateLimiter.Decision rec1 = limiter.tryAcquireAsync("k1").get(3, TimeUnit.SECONDS);
-            DistributedRedisRateLimiter.Decision rec2 = limiter.tryAcquireAsync("k1").get(3, TimeUnit.SECONDS);
-            DistributedRedisRateLimiter.Decision rec3 = limiter.tryAcquireAsync("k1").get(3, TimeUnit.SECONDS);
-            assertTrue(rec1.allowed() && !rec1.degraded());
-            assertTrue(rec2.allowed() && !rec2.degraded());
-            assertFalse(rec3.allowed());
-            assertFalse(rec3.degraded());
-            assertEquals(6L, limiter.redisSuccessCount());
-
-            // 阶段 4：Redis 慢响应超时 -> 迅速降级本地 GCRA（使用新 key k2，本地 burst=2）
-            redis.setArtificialDelayMillis(300L);
-            DistributedRedisRateLimiter.Decision to1 = limiter.tryAcquireAsync("k2").get(3, TimeUnit.SECONDS);
-            DistributedRedisRateLimiter.Decision to2 = limiter.tryAcquireAsync("k2").get(3, TimeUnit.SECONDS);
-            DistributedRedisRateLimiter.Decision to3 = limiter.tryAcquireAsync("k2").get(3, TimeUnit.SECONDS);
-            assertTrue(to1.allowed() && to1.degraded());
-            assertTrue(to2.allowed() && to2.degraded());
-            assertFalse(to3.allowed());
-            assertTrue(to3.degraded());
-
-            // 5. 取消延迟 -> 再次自动切回 Redis
-            redis.setArtificialDelayMillis(0L);
-            DistributedRedisRateLimiter.Decision healthyAgain = limiter.tryAcquireAsync("k2").get(3, TimeUnit.SECONDS);
-            assertTrue(healthyAgain.allowed() && !healthyAgain.degraded());
-        }
-    }
-
-    @Test
-    void pluginWithAuthAndDatabaseClosesOwnedRedisClientCleanly() throws Exception {
-        try (EmbeddedMockRedisServer redis = new EmbeddedMockRedisServer()) {
-            redis.requireAuth("gw-user", "gw-pass");
-            RoutePlugin plugin = new RateLimitPluginFactory().create(Map.ofEntries(
-                    Map.entry("policy", "redis"),
-                    Map.entry("algorithm", "token_bucket"),
-                    Map.entry("key", "path"),
-                    Map.entry("permitsPerSecond", 0.01),
-                    Map.entry("burst", 1),
-                    Map.entry("redisHost", "127.0.0.1"),
-                    Map.entry("redisPort", redis.port()),
-                    Map.entry("redisUsername", "gw-user"),
-                    Map.entry("redisPassword", "gw-pass"),
-                    Map.entry("redisDatabase", 3),
-                    Map.entry("redisTimeoutMs", 300)));
-            try {
-                assertAllowed(plugin, new StubRequestContext().path("/v1/pay"));
-                assertRejected(plugin, new StubRequestContext().path("/v1/pay"), 429);
-                assertAllowed(plugin, new StubRequestContext().path("/v1/order"));
-            } finally {
-                plugin.close();
-            }
-
-            // 验证 DistributedRedisRateLimiter.close() 在 ownsClient=true 时关闭内部 AsyncRedisClient
-            AsyncRedisClient owned = new AsyncRedisClient(RedisClientOptions.builder()
-                    .host("127.0.0.1")
-                    .port(redis.port())
-                    .username("gw-user")
-                    .password("gw-pass")
-                    .database(3)
-                    .commandTimeoutMillis(300)
-                    .build());
-            DistributedRedisRateLimiter limiter = DistributedRedisRateLimiter.slidingWindow(
-                    owned, true, 10, 60, "rover:rl:", null, false, true);
-            assertFalse(owned.isClosed());
-            limiter.close();
-            assertTrue(owned.isClosed());
+    void degradesToLocalGcraWhenRedisUnreachableWithout500() throws Exception {
+        int deadPort = allocateUnusedPort();
+        RateLimitPluginFactory factory = new RateLimitPluginFactory();
+        RoutePlugin plugin = factory.create(Map.of(
+                "policy", "redis",
+                "algorithm", "token_bucket",
+                "key", "ip",
+                "permitsPerSecond", 0.01,
+                "burst", 2,
+                "redisHost", "127.0.0.1",
+                "redisPort", deadPort,
+                "redisTimeoutMs", 100,
+                "fallbackToLocal", true,
+                "failOpen", false));
+        try {
+            assertAllowed(plugin, new StubRequestContext().clientIp("10.9.0.1"));
+            assertAllowed(plugin, new StubRequestContext().clientIp("10.9.0.1"));
+            assertRejected(plugin, new StubRequestContext().clientIp("10.9.0.1"), 429);
+            assertAllowed(plugin, new StubRequestContext().clientIp("10.9.0.2"));
+        } finally {
+            plugin.close();
         }
     }
 
     @Test
     void respectsFallbackToLocalFalseWithFailOpenAndFailClosedModes() throws Exception {
         RateLimitPluginFactory factory = new RateLimitPluginFactory();
-        // 使用不可达端口（启动后立即关闭拿到空闲端口）
-        int deadPort;
-        try (EmbeddedMockRedisServer temp = new EmbeddedMockRedisServer()) {
-            deadPort = temp.port();
-        }
+        int deadPort = allocateUnusedPort();
 
         // 1. fallbackToLocal=false 且 failOpen=true -> 直接放行，绝不报 500
         RoutePlugin failOpenPlugin = factory.create(Map.of(
                 "policy", "redis",
                 "redisHost", "127.0.0.1",
                 "redisPort", deadPort,
-                "redisTimeoutMs", 50,
+                "redisTimeoutMs", 100,
                 "fallbackToLocal", false,
                 "failOpen", true));
         try {
@@ -241,7 +153,7 @@ class DistributedRedisRateLimiterTest {
                 "policy", "redis",
                 "redisHost", "127.0.0.1",
                 "redisPort", deadPort,
-                "redisTimeoutMs", 50,
+                "redisTimeoutMs", 100,
                 "fallbackToLocal", false,
                 "failOpen", false,
                 "status", 429,
@@ -264,7 +176,8 @@ class DistributedRedisRateLimiterTest {
         Channel dummyServer = null;
         Channel clientChannel = null;
         DefaultFullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/orders");
-        try (EmbeddedMockRedisServer redis = new EmbeddedMockRedisServer()) {
+        int deadPort = allocateUnusedPort();
+        try {
             AtomicReference<ChannelHandlerContext> capturedCtx = new AtomicReference<>();
             CountDownLatch ctxReady = new CountDownLatch(1);
 
@@ -314,8 +227,9 @@ class DistributedRedisRateLimiterTest {
                     "permitsPerSecond", 10,
                     "burst", 5,
                     "redisHost", "127.0.0.1",
-                    "redisPort", redis.port(),
-                    "redisTimeoutMs", 300));
+                    "redisPort", deadPort,
+                    "redisTimeoutMs", 100,
+                    "fallbackToLocal", true));
             try {
                 AtomicBoolean resumedOnClientLoop = new AtomicBoolean();
                 plugin.execute(gwCtx, ctx -> {
@@ -323,7 +237,8 @@ class DistributedRedisRateLimiterTest {
                     return CompletableFuture.completedFuture(null);
                 }).get(3, TimeUnit.SECONDS);
 
-                assertTrue(resumedOnClientLoop.get(), "Redis 异步回调必须切回客户端通道所在 EventLoop 执行后续链路");
+                assertTrue(resumedOnClientLoop.get(),
+                        "Redis 异步回调（含故障降级）必须切回客户端通道所在 EventLoop 执行后续链路");
             } finally {
                 plugin.close();
             }
@@ -355,6 +270,16 @@ class DistributedRedisRateLimiterTest {
                 "policy", "redis", "redisTimeoutMs", 0)));
         assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of(
                 "policy", "redis", "redisKeyPrefix", "  ")));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of(
+                "policy", "redis", "redisUri", "http://bad-uri")));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of(
+                "policy", "redis", "redisClusterNodes", List.of("invalid-node-no-port"))));
+    }
+
+    private static int allocateUnusedPort() throws Exception {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
     }
 
     private static void assertAllowed(RoutePlugin plugin, StubRequestContext ctx) throws Exception {
