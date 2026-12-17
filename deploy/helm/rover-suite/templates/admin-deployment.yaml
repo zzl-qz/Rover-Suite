@@ -42,6 +42,10 @@ spec:
           env:
             - name: ROVER_STRICT_SECURITY
               value: {{ .Values.global.strictSecurity | quote }}
+            - name: ROVER_CLUSTER_LEASE_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: JAVA_OPTS
               value: "-XX:+UseContainerSupport -Xms{{ .Values.admin.jvm.xms }} -Xmx{{ .Values.admin.jvm.xmx }} -XX:+UseG1GC -Djava.io.tmpdir=/tmp {{ .Values.admin.jvm.extraOpts }}"
             - name: ROVER_ADMIN_TOKEN

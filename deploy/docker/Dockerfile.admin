@@ -1,12 +1,12 @@
 FROM maven:3.9-eclipse-temurin-17 AS build
 WORKDIR /src
 COPY . .
-# 固定构件名（finalName=app），版本号变化不影响后面的 COPY。
-RUN mvn -pl rover-admin -am -DskipTests package
+# 仅构建精简后的纯控制面 rover-admin 及其依赖模块，固定构件名（finalName=app）。
+RUN mvn -B -pl rover-admin -am -DskipTests package
 
 FROM eclipse-temurin:17-jre
 WORKDIR /app
 COPY --from=build /src/rover-admin/target/app.jar app.jar
 COPY deploy/docker/config/application.yml config/application.yml
-EXPOSE 9090
+EXPOSE 9090 9091
 ENTRYPOINT ["java", "-jar", "app.jar"]

@@ -320,6 +320,13 @@ admin:
       passwordKey: "db-password"
       maxPoolSize: 10
 
+  # Distributed HA leader lease (shared via external MySQL/PostgreSQL when replicaCount > 1)
+  clusterLease:
+    enabled: true
+    name: "rover-admin-leader"
+    ttlSeconds: 15
+    renewIntervalSeconds: 5
+
   jvm:
     xms: "256m"
     xmx: "512m"

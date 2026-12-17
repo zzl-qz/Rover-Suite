@@ -12,7 +12,7 @@ rover:
   admin:
     gateway-url: http://10.0.10.12:80
     nameserver-manage-url: http://10.0.10.11:8889
-    # 持久化存储（日志库 / 控制台账号 / 安全策略 / Agent 状态库共用）：
+    # 持久化存储（日志库 / 控制台账号 / 安全策略 / 集群租约共用）：
     # 默认内置 SQLite 单文件（零配置）；多节点或集中式部署可切为 MySQL 或 PostgreSQL。
     storage:
       # 可选：sqlite（默认） | mysql | postgresql（别名 pg） | h2（历史兼容）
@@ -32,6 +32,14 @@ rover:
       # max-pool-size: 10
     # 当前 Admin 只有一个管理 token，需与所管理的两端一致。
     admin-token: "REPLACE_WITH_LONG_MANAGEMENT_TOKEN"
+  cluster:
+    # 多节点 HA 分布式租约（与共享 MySQL/PostgreSQL 配合使用，支持主备选主与租约状态查询 /api/cluster/lease）
+    lease:
+      enabled: ${ROVER_CLUSTER_LEASE_ENABLED:true}
+      node-id: "${ROVER_CLUSTER_LEASE_NODE_ID:}"
+      name: "${ROVER_CLUSTER_LEASE_NAME:rover-admin-leader}"
+      ttl-seconds: ${ROVER_CLUSTER_LEASE_TTL_SECONDS:15}
+      renew-interval-seconds: ${ROVER_CLUSTER_LEASE_RENEW_INTERVAL_SECONDS:5}
 
 management:
   server:

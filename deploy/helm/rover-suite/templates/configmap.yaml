@@ -178,6 +178,13 @@ data:
           password: "${ROVER_ADMIN_DB_PASSWORD}"
           max-pool-size: {{ .Values.admin.storage.external.maxPoolSize }}
           {{- end }}
+      cluster:
+        lease:
+          enabled: {{ .Values.admin.clusterLease.enabled }}
+          node-id: "${ROVER_CLUSTER_LEASE_NODE_ID:}"
+          name: {{ .Values.admin.clusterLease.name | quote }}
+          ttl-seconds: {{ .Values.admin.clusterLease.ttlSeconds }}
+          renew-interval-seconds: {{ .Values.admin.clusterLease.renewIntervalSeconds }}
     management:
       server:
         address: "0.0.0.0"

@@ -3,9 +3,9 @@ name: CI
 # 主仓在 Gitee，这份工作流跑在 GitHub 镜像上，负责给出构建与测试反馈。
 on:
   push:
-    branches: [dev, main]
+    branches: [dev, main, master]
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, master]
   workflow_dispatch:
 
 permissions:
@@ -30,6 +30,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
       - name: Cache Maven repository
         uses: actions/cache@v4
         with:
@@ -37,17 +42,17 @@ jobs:
           key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
           restore-keys: ${{ runner.os }}-m2-
 
-      # 网关、注册中心与 Agent 的单元/集成测试。
+      # 全仓 11 个 Maven 模块（根 parent + 10 个子模块）的 Checkstyle 与单元/集成测试。
       # Windows 上需要短 socket 路径，Ubuntu 不需要额外设置。
-      - name: Run gateway, nameserver and agent tests
+      - name: Run Checkstyle and Maven tests
         run: >
           mvn -B -ntp
-          -pl rover-common,rover-nameserver-core,rover-gateway-core,rover-agent-core,rover-agent-runtime
-          test
+          checkstyle:check test
+          -Drover.admin.gateway-url=http://127.0.0.1:19999
 
-      # Admin 依赖 Spring AI，需要联网解析；单独一步便于定位失败来源。
-      - name: Run admin tests
-        run: mvn -B -ntp -pl rover-admin -am test
+      # Admin 控制面前端 JS 单元测试（路由、插件中心、指标、列表页）。
+      - name: Run rover-admin JS tests
+        run: node --test rover-admin/src/test/js/*.test.cjs
 
       - name: Upload surefire reports on failure
         if: failure()

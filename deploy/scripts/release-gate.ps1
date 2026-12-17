@@ -1,7 +1,6 @@
 param(
     [string]$OutputDirectory = "artifacts/release-gate",
     [switch]$SkipBuild,
-    [switch]$SkipFaultReplay,
     [string]$MavenCommand,
     [string]$JavaCommand
 )
@@ -48,7 +47,7 @@ if (Test-Path -LiteralPath $wrapperCache) {
 $maven = if ($MavenCommand) { Resolve-Tool $MavenCommand @() } else { Resolve-Tool 'mvn' $mavenCandidates }
 if (-not $python) { Add-Blocked 'tool-python' "Required tool 'python' was not found on PATH." }
 if (-not $node) { Add-Blocked 'tool-node' "Required tool 'node' was not found on PATH." }
-if ((-not $SkipBuild -or -not $SkipFaultReplay) -and -not $java -and $env:JAVA_HOME) { Add-Blocked 'tool-java' "Java was not found under JAVA_HOME '$env:JAVA_HOME'." }
+if (-not $SkipBuild -and -not $java -and $env:JAVA_HOME) { Add-Blocked 'tool-java' "Java was not found under JAVA_HOME '$env:JAVA_HOME'." }
 if (-not $SkipBuild -and -not $maven) { Add-Blocked 'tool-maven' "Required tool 'mvn' was not found on PATH, MAVEN_HOME, or the Maven Wrapper cache." }
 
 function Invoke-Gate([string]$Name, [string]$File, [string]$Program, [string[]]$Arguments) {
@@ -83,39 +82,29 @@ function Invoke-Gate([string]$Name, [string]$File, [string]$Program, [string[]]$
 
 if ($SkipBuild) {
     $summary.Add([pscustomobject]@{name='unit-and-integration-tests';status='SKIPPED';reason='-SkipBuild supplied';log=$null})
-    if (-not $SkipFaultReplay) {
-        $summary.Add([pscustomobject]@{name='isolated-gateway-fault-replay';status='BLOCKED';reason='A fresh replay requires freshly built artifacts; omit -SkipBuild or pass -SkipFaultReplay.';log=$null})
-    }
 } else {
     if ($maven -and $java) {
-        $buildPassed = Invoke-Gate 'unit-and-integration-tests' 'maven-verify.log' $maven @('-B','-ntp','-pl','rover-admin,rover-gateway-test/backend,rover-nameserver-bootstrap,rover-gateway-bootstrap','-am','clean','verify')
+        [void](Invoke-Gate 'unit-and-integration-tests' 'maven-verify.log' $maven @('-B','-ntp','checkstyle:check','verify','-Drover.admin.gateway-url=http://127.0.0.1:19999'))
     } else {
-        $buildPassed = $false
         Add-Blocked 'unit-and-integration-tests' 'Maven or Java executable is unavailable.'
     }
 }
 
-if ($python) {
-    [void](Invoke-Gate 'replay-integrity-and-failure-injection' 'python-replay-tests.log' $python @('-m','unittest','deploy/scripts/test_agent_fault_replay.py'))
-} else {
-    Add-Blocked 'replay-integrity-and-failure-injection' 'Python executable is unavailable.'
-}
 if ($node) {
-    [void](Invoke-Gate 'workbench-hypothesis-contract' 'node-hypotheses.log' $node @('deploy/scripts/test_workbench_hypotheses.cjs'))
-    [void](Invoke-Gate 'workbench-release-timeline' 'node-timeline.log' $node @('deploy/scripts/test_workbench_timeline.cjs'))
+    $jsTests = Get-ChildItem -Path (Join-Path $root 'rover-admin/src/test/js') -Filter '*.test.cjs' -File | Sort-Object Name | Select-Object -ExpandProperty FullName
+    if ($jsTests) {
+        [void](Invoke-Gate 'admin-ui-js-tests' 'node-admin-tests.log' $node (@('--test') + $jsTests))
+    }
 } else {
-    Add-Blocked 'workbench-contract-tests' 'Node executable is unavailable.'
+    Add-Blocked 'admin-ui-js-tests' 'Node executable is unavailable.'
 }
-if ($SkipFaultReplay) {
-    $summary.Add([pscustomobject]@{name='isolated-gateway-fault-replay';status='SKIPPED';reason='-SkipFaultReplay supplied';log=$null})
-} elseif ($SkipBuild) {
-    # Already marked BLOCKED above; never replay against stale artifacts.
-} elseif (-not $SkipBuild -and -not $buildPassed) {
-    Add-Blocked 'isolated-gateway-fault-replay' 'Required Maven build did not pass.'
-} elseif (-not $python -or -not $java) {
-    Add-Blocked 'isolated-gateway-fault-replay' 'Python or Java executable is unavailable.'
+
+if ($python) {
+    if (Test-Path -LiteralPath (Join-Path $root 'ext-runners/python-runner') -PathType Container) {
+        [void](Invoke-Gate 'python-ext-runner-tests' 'python-runner-tests.log' $python @('-m','unittest','discover','-s','ext-runners/python-runner','-p','test_*.py'))
+    }
 } else {
-    [void](Invoke-Gate 'isolated-gateway-fault-replay' 'fault-replay.log' $python @('deploy/scripts/agent-fault-replay.py','--java',$java,'--require-durable-receipts','--require-single-admin-foundation','--require-evidence-contract','--require-change-timeline','--require-hypothesis-contract'))
+    Add-Blocked 'python-ext-runner-tests' 'Python executable is unavailable.'
 }
 
 $failed = @($summary | Where-Object status -in @('FAILED','BLOCKED')).Count -gt 0
