@@ -408,6 +408,171 @@ class Http2AndGrpcProxyIntegrationTest {
     }
 
     @Test
+    void emptyGetUsesSingleHeadersEndStreamFrameAndLargePayloadTransfersCleanly() throws Exception {
+        AtomicInteger upstreamConnections = new AtomicInteger();
+        AtomicInteger emptyGetHeadersEndStream = new AtomicInteger();
+        AtomicInteger emptyGetDataFrames = new AtomicInteger();
+        EventLoopGroup boss = new NioEventLoopGroup(1);
+        EventLoopGroup worker = new NioEventLoopGroup(2);
+        Channel serverChannel = new ServerBootstrap()
+                .group(boss, worker)
+                .channel(NioServerSocketChannel.class)
+                .childHandler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(SocketChannel socket) {
+                        upstreamConnections.incrementAndGet();
+                        socket.pipeline()
+                                .addLast(Http2FrameCodecBuilder.forServer().build())
+                                .addLast(new Http2MultiplexHandler(new ChannelInitializer<Channel>() {
+                                    @Override
+                                    protected void initChannel(Channel stream) {
+                                        stream.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+                                            private Http2Headers reqHeaders;
+                                            private final ByteArrayOutputStream body = new ByteArrayOutputStream();
+
+                                            @Override
+                                            public void channelRead(ChannelHandlerContext ctx, Object msg) {
+                                                try {
+                                                    if (msg instanceof Http2HeadersFrame hf) {
+                                                        reqHeaders = hf.headers();
+                                                        if ("GET".contentEquals(reqHeaders.method())
+                                                                && hf.isEndStream()) {
+                                                            emptyGetHeadersEndStream.incrementAndGet();
+                                                        }
+                                                        if (hf.isEndStream()) {
+                                                            reply(ctx, reqHeaders, body.toByteArray());
+                                                        }
+                                                    } else if (msg instanceof Http2DataFrame df) {
+                                                        if (reqHeaders != null
+                                                                && "GET".contentEquals(reqHeaders.method())) {
+                                                            emptyGetDataFrames.incrementAndGet();
+                                                        }
+                                                        ByteBuf content = df.content();
+                                                        byte[] bytes = new byte[content.readableBytes()];
+                                                        content.readBytes(bytes);
+                                                        body.writeBytes(bytes);
+                                                        if (df.isEndStream()) {
+                                                            reply(ctx, reqHeaders, body.toByteArray());
+                                                        }
+                                                    }
+                                                } finally {
+                                                    ReferenceCountUtil.release(msg);
+                                                }
+                                            }
+
+                                            private void reply(
+                                                    ChannelHandlerContext ctx, Http2Headers headers, byte[] payload) {
+                                                byte[] resp = "GET".contentEquals(headers.method())
+                                                        ? ("ok:" + headers.path()).getBytes(StandardCharsets.UTF_8)
+                                                        : payload;
+                                                Http2Headers rh = new DefaultHttp2Headers()
+                                                        .status("200")
+                                                        .set("content-type", "application/octet-stream");
+                                                ctx.write(new DefaultHttp2HeadersFrame(rh, false));
+                                                ctx.writeAndFlush(new DefaultHttp2DataFrame(
+                                                        Unpooled.wrappedBuffer(resp), true));
+                                            }
+                                        });
+                                    }
+                                }));
+                    }
+                })
+                .bind("127.0.0.1", 0)
+                .sync()
+                .channel();
+        H2TestServer upstream = new H2TestServer(boss, worker, serverChannel);
+
+        int gwPort = freePort();
+        RouteConfig route = route("h2c-fast", "/fast", "h2c://127.0.0.1:" + upstream.port());
+        GatewayHttpServer gateway = buildGateway(gwPort, List.of(route), TlsSettings.disabled());
+        H2TestClient client = null;
+        try {
+            gateway.start();
+            client = connectH2Client("127.0.0.1", gwPort, null);
+
+            // 1. 连续 + 并发空体 GET：命中缓存父连接同步快路径，上游仅收到单帧 HEADERS(END_STREAM)，零 DATA 帧
+            for (int i = 0; i < 15; i++) {
+                Http2Headers hdrs = new DefaultHttp2Headers()
+                        .method("GET")
+                        .scheme("http")
+                        .authority("127.0.0.1:" + gwPort)
+                        .path("/fast/get/" + i);
+                H2Reply reply = client.sendEmpty(hdrs).get(5, TimeUnit.SECONDS);
+                assertEquals("200", reply.status());
+                assertEquals("ok:/fast/get/" + i, new String(reply.body(), StandardCharsets.UTF_8));
+            }
+            assertEquals(15, emptyGetHeadersEndStream.get(), "每个空体 GET 都应以单帧 HEADERS(END_STREAM) 到达上游");
+            assertEquals(0, emptyGetDataFrames.get(), "空体 GET 不应产生额外空 DATA 帧");
+            assertEquals(1, upstreamConnections.get());
+
+            // 2. 大包 POST（256 KiB，超过默认 65 KiB 流控窗口）：验证放大后的 1 MiB 流窗口与 4 MiB 连接窗口无停顿透传
+            byte[] largePayload = new byte[256 * 1024];
+            for (int i = 0; i < largePayload.length; i++) {
+                largePayload[i] = (byte) (i * 31 + 7);
+            }
+            Http2Headers postHdrs = new DefaultHttp2Headers()
+                    .method("POST")
+                    .scheme("http")
+                    .authority("127.0.0.1:" + gwPort)
+                    .path("/fast/large");
+            H2Reply largeReply = client.sendUnary(postHdrs, largePayload).get(10, TimeUnit.SECONDS);
+            assertEquals("200", largeReply.status());
+            assertArrayEquals(largePayload, largeReply.body());
+        } finally {
+            if (client != null) {
+                client.close();
+            }
+            gateway.shutdown();
+            upstream.close();
+        }
+    }
+
+    @Test
+    void sharedTimeoutWheelEnforcesHttp2AndGrpcDeadlines() throws Exception {
+        // 永不响应的上游，验证共享时间轮及时触发 HTTP/2 504 与 gRPC DEADLINE_EXCEEDED(4)
+        H2TestServer hangingUpstream = startH2Server(null, new AtomicInteger(), (ctx, headers, body) -> {
+            // intentionally do not reply
+        });
+
+        int gwPort = freePort();
+        RouteConfig h2Route = route("h2-timeout", "/slow-h2", "h2c://127.0.0.1:" + hangingUpstream.port());
+        h2Route.setRequestTimeoutMillis(200);
+        RouteConfig grpcRoute = route("grpc-timeout", "/demo.Slow", "grpc://127.0.0.1:" + hangingUpstream.port());
+        grpcRoute.setRequestTimeoutMillis(200);
+
+        GatewayHttpServer gateway = buildGateway(gwPort, List.of(h2Route, grpcRoute), TlsSettings.disabled());
+        H2TestClient client = null;
+        try {
+            gateway.start();
+            client = connectH2Client("127.0.0.1", gwPort, null);
+
+            H2Reply h2Timeout = client.sendEmpty(new DefaultHttp2Headers()
+                    .method("GET")
+                    .scheme("http")
+                    .authority("127.0.0.1:" + gwPort)
+                    .path("/slow-h2/ping")).get(5, TimeUnit.SECONDS);
+            assertEquals("504", h2Timeout.status());
+
+            H2Reply grpcTimeout = client.sendUnary(new DefaultHttp2Headers()
+                            .method("POST")
+                            .scheme("http")
+                            .authority("127.0.0.1:" + gwPort)
+                            .path("/demo.Slow/Call")
+                            .set("content-type", HttpConstants.MEDIA_TYPE_GRPC)
+                            .set("te", "trailers"),
+                    wrapGrpcFrame("wait".getBytes(StandardCharsets.UTF_8))).get(5, TimeUnit.SECONDS);
+            assertEquals("200", grpcTimeout.status());
+            assertEquals("4", grpcTimeout.effectiveGrpcStatus(), "gRPC 超时应返回 DEADLINE_EXCEEDED(4)");
+        } finally {
+            if (client != null) {
+                client.close();
+            }
+            gateway.shutdown();
+            hangingUpstream.close();
+        }
+    }
+
+    @Test
     void routeValidatorAcceptsHttp2AndGrpcSchemesOnNettyAndRejectsOnJdk() {
         RouteValidator nettyValidator = new RouteValidator(DiscoveryType.STATIC, "netty");
         for (String scheme : List.of("h2", "h2c", "grpc", "grpcs")) {
@@ -635,9 +800,23 @@ class Http2AndGrpcProxyIntegrationTest {
     }
 
     private record H2TestClient(EventLoopGroup group, Channel parent) {
+        CompletableFuture<H2Reply> sendEmpty(Http2Headers headers) throws Exception {
+            CompletableFuture<H2Reply> replyFuture = new CompletableFuture<>();
+            Http2StreamChannel stream = openUnaryReplyStream(replyFuture);
+            stream.writeAndFlush(new DefaultHttp2HeadersFrame(headers, true));
+            return replyFuture;
+        }
+
         CompletableFuture<H2Reply> sendUnary(Http2Headers headers, byte[] body) throws Exception {
             CompletableFuture<H2Reply> replyFuture = new CompletableFuture<>();
-            Http2StreamChannel stream = new Http2StreamChannelBootstrap(parent)
+            Http2StreamChannel stream = openUnaryReplyStream(replyFuture);
+            stream.write(new DefaultHttp2HeadersFrame(headers, false));
+            stream.writeAndFlush(new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(body), true));
+            return replyFuture;
+        }
+
+        private Http2StreamChannel openUnaryReplyStream(CompletableFuture<H2Reply> replyFuture) throws Exception {
+            return new Http2StreamChannelBootstrap(parent)
                     .handler(new ChannelInitializer<Channel>() {
                         @Override
                         protected void initChannel(Channel ch) {
@@ -688,9 +867,6 @@ class Http2AndGrpcProxyIntegrationTest {
                     .open()
                     .sync()
                     .getNow();
-            stream.write(new DefaultHttp2HeadersFrame(headers, false));
-            stream.writeAndFlush(new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(body), true));
-            return replyFuture;
         }
 
         Http2StreamChannel openBidiStream(

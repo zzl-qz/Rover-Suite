@@ -1,12 +1,13 @@
 package com.rover.gateway.core.proxy;
 
 import com.rover.gateway.core.config.GatewayOptions;
-import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.server.IoTransport;
 import com.rover.gateway.core.tls.OutboundTlsSupport;
 import io.netty.bootstrap.Bootstrap;
+import io.netty.channel.AdaptiveRecvByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
@@ -14,15 +15,21 @@ import io.netty.channel.ChannelOption;
 import io.netty.channel.ConnectTimeoutException;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.SocketChannel;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.handler.codec.http2.DefaultHttp2WindowUpdateFrame;
+import io.netty.handler.codec.http2.Http2FrameCodec;
 import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
 import io.netty.handler.codec.http2.Http2GoAwayFrame;
 import io.netty.handler.codec.http2.Http2MultiplexHandler;
+import io.netty.handler.codec.http2.Http2Settings;
+import io.netty.handler.codec.http2.Http2Stream;
 import io.netty.handler.codec.http2.Http2StreamChannel;
 import io.netty.handler.codec.http2.Http2StreamChannelBootstrap;
 import io.netty.handler.codec.http2.Http2StreamFrameToHttpObjectCodec;
@@ -31,44 +38,65 @@ import io.netty.handler.ssl.ApplicationProtocolNegotiationHandler;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.ReferenceCountUtil;
-import io.netty.util.concurrent.ScheduledFuture;
+import io.netty.util.Timeout;
+import io.netty.util.concurrent.Future;
 import java.io.IOException;
 import java.net.ConnectException;
-import java.net.URI;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 import lombok.extern.slf4j.Slf4j;
 
 /**
  * Netty HTTP/2 与 gRPC 出站多路复用客户端：
  * <ul>
  *   <li>支持明文 Prior Knowledge（{@code h2c://} / {@code grpc://}）与 TLS ALPN {@code h2}（{@code h2://} / {@code grpcs://}）；</li>
- *   <li>按 {@code (EventLoop, host, port, tls)} 复用单条父连接承载并发多流，自动合并并发建连请求并响应 {@code GOAWAY} 平滑重连；</li>
- *   <li>与入站共用 EventLoop，支持 gRPC 一元、服务端流、客户端流与双向流实时透传及 Trailing Headers 完整保真。</li>
+ *   <li>按 {@code (EventLoop, host, port, tls)} 复用单条父连接与缓存的 {@link Http2StreamChannelBootstrap}，
+ *       活跃父连接命中时走同步直连快路径并响应 {@code GOAWAY} 平滑重连；</li>
+ *   <li>与入站共用 EventLoop，复用全局 {@code @Sharable} 编解码器与共享时间轮，支持单帧空体请求、
+ *       gRPC 全模式流式透传及 Trailing Headers 完整保真。</li>
  * </ul>
  */
 @Slf4j
 final class NettyHttp2UpstreamClient {
 
+    /** 单条出站 HTTP/2 流初始流控窗口：1 MiB（默认 65 KiB 的 16 倍）。 */
+    static final int INITIAL_STREAM_WINDOW_BYTES = 1024 * 1024;
+    /** 出站 HTTP/2 连接级流控窗口：4 MiB。 */
+    static final int CONNECTION_WINDOW_BYTES = 4 * 1024 * 1024;
+    /** 出站单帧最大载荷：64 KiB。 */
+    static final int MAX_FRAME_SIZE_BYTES = 65_536;
+    /** 单父连接最大并发流数。 */
+    static final long MAX_CONCURRENT_STREAMS = 1024L;
+    /** 全局复用 @Sharable 出站 HTTP/2 <-> HTTP/1.1 帧转换编解码器。 */
+    static final Http2StreamFrameToHttpObjectCodec SHARED_CLIENT_CODEC =
+            new Http2StreamFrameToHttpObjectCodec(false);
+
+    private static final int RCVBUF_MIN_BYTES = 2048;
+    private static final int RCVBUF_INITIAL_BYTES = 16 * 1024;
+    private static final int RCVBUF_MAX_BYTES = 64 * 1024;
+    private static final WriteBufferWaterMark WRITE_BUFFER_WATER_MARK =
+            new WriteBufferWaterMark(64 * 1024, 256 * 1024);
+
     /** gRPC 状态码：DEADLINE_EXCEEDED（对应 504 网关超时）。 */
     private static final int GRPC_STATUS_DEADLINE_EXCEEDED = 4;
     /** gRPC 状态码：UNAVAILABLE（对应 502 上游不可达）。 */
     private static final int GRPC_STATUS_UNAVAILABLE = 14;
+    private static final ChannelHandler DISCARD_INBOUND_STREAM_HANDLER = new DiscardInboundStreamHandler();
 
     private final int connectTimeoutMillis;
     private final int idleTimeoutSeconds;
     private final int streamIdleTimeoutSeconds;
     private final AtomicLong requestTimeoutMillis;
-    private final AtomicInteger inFlight = new AtomicInteger();
+    private final LongAdder inFlight = new LongAdder();
     private final IoTransport ioTransport;
     private final OutboundTlsSupport.Holder outboundTls;
-    private final ConcurrentHashMap<ConnectionKey, CompletableFuture<Channel>> connections = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ConnectionKey, ParentConnection> connections = new ConcurrentHashMap<>();
+    private final UpstreamTimeoutWheel timeoutWheel;
     private volatile EventLoopGroup fallbackGroup;
 
     NettyHttp2UpstreamClient(int connectTimeoutMillis, int requestTimeoutMillis, GatewayOptions options) {
@@ -79,10 +107,14 @@ final class NettyHttp2UpstreamClient {
         this.streamIdleTimeoutSeconds = effective.streamIdleTimeoutSeconds();
         this.ioTransport = IoTransport.resolve(effective.ioTransport());
         this.outboundTls = OutboundTlsSupport.resolveOrDefault();
+        this.timeoutWheel = new UpstreamTimeoutWheel(
+                "rover-http2-timeout",
+                UpstreamTimeoutWheel.DEFAULT_TICK_MILLIS,
+                UpstreamTimeoutWheel.DEFAULT_TICKS_PER_WHEEL);
     }
 
     int getInFlightCount() {
-        return inFlight.get();
+        return Math.max(0, (int) inFlight.sum());
     }
 
     void setRequestTimeoutMillis(long timeoutMillis) {
@@ -91,20 +123,16 @@ final class NettyHttp2UpstreamClient {
 
     /** 发起一次 HTTP/2 / gRPC 多路复用出站流转发。 */
     CompletableFuture<HttpProxyClient.ProxyResult> forwardAsync(
-            ChannelHandlerContext clientCtx,
-            HttpRequest request,
-            String targetUrl,
-            InboundBodyPipe body,
-            boolean writeClientError,
-            ProxyOptions options) {
+            ChannelHandlerContext clientCtx, HttpRequest request, String targetUrl,
+            InboundBodyPipe body, boolean writeClientError, ProxyOptions options) {
         long startNanos = System.nanoTime();
         ProxyOptions effectiveOptions = options == null ? ProxyOptions.NONE : options;
         boolean grpc = ProxyHeaderSupport.isGrpcRequest(request);
         String effectiveTargetUrl;
-        URI uri;
+        ParsedTarget target;
         try {
             effectiveTargetUrl = ProxyHeaderSupport.resolveTargetUrl(targetUrl, effectiveOptions.rewrittenRequestUri());
-            uri = parseTarget(effectiveTargetUrl);
+            target = parseTarget(effectiveTargetUrl);
         } catch (Exception err) {
             if (writeClientError) {
                 body.abort();
@@ -113,45 +141,62 @@ final class NettyHttp2UpstreamClient {
                     handleError(clientCtx, err, targetUrl, startNanos, writeClientError, grpc));
         }
 
-        boolean tls = GatewaySystemProperties.isTlsScheme(uri.getScheme());
-        int port = uri.getPort() > 0 ? uri.getPort() : (tls ? 443 : 80);
         EventLoop loop = outboundLoop(clientCtx);
-        ConnectionKey key = new ConnectionKey(loop, uri.getHost(), port, tls);
+        ConnectionKey key = new ConnectionKey(loop, target.host(), target.port(), target.tls());
 
-        inFlight.incrementAndGet();
+        inFlight.increment();
         CompletableFuture<HttpProxyClient.ProxyResult> result = new CompletableFuture<>();
-        AtomicReference<StreamExchange> exchangeRef = new AtomicReference<>();
+        NettyHttp2StreamHandler.StreamExchange exchange = new NettyHttp2StreamHandler.StreamExchange(
+                clientCtx, request, effectiveTargetUrl, target, body, writeClientError, grpc,
+                effectiveOptions, effectiveOptions.streamIdleOr(streamIdleTimeoutSeconds), startNanos, result);
 
-        body.whenAborted(() -> onInboundAborted(exchangeRef, loop, result, body, startNanos));
-        if (result.isDone()) {
+        body.whenAborted(() -> onInboundAborted(exchange, loop));
+        if (exchange.done.get()) {
             return result;
         }
 
-        acquireParentChannel(key).whenComplete((parent, err) -> {
-            if (err != null) {
-                if (writeClientError) {
-                    body.abort();
-                }
-                finish(result, handleError(clientCtx, err, effectiveTargetUrl, startNanos, writeClientError, grpc));
+        // 活跃父连接同步直连快路径：跳过 CompletableFuture.whenComplete 包装分配
+        ParentConnection parent = connections.get(key);
+        if (parent == null || !parent.isReady()) {
+            parent = acquireParentConnection(key);
+        }
+        if (parent.isReady()) {
+            openStreamAndSend(key, parent, exchange);
+            return result;
+        }
+
+        ParentConnection pending = parent;
+        pending.readyFuture.whenComplete((ch, err) -> {
+            if (exchange.done.get()) {
                 return;
             }
-            openStreamAndSend(
-                    key, parent, clientCtx, request, effectiveTargetUrl, uri, port, tls,
-                    grpc, body, writeClientError, effectiveOptions, startNanos, result, exchangeRef);
+            if (err != null) {
+                fail(exchange, err);
+                return;
+            }
+            openStreamAndSend(key, pending, exchange);
         });
         return result;
     }
 
-    /** 关闭全部 HTTP/2 父连接与备用事件循环组。 */
+    /** 关闭全部 HTTP/2 父连接、共享时间轮与备用事件循环组。 */
     void close() {
-        for (CompletableFuture<Channel> future : connections.values()) {
-            future.whenComplete((ch, err) -> {
-                if (ch != null && ch.isOpen()) {
+        for (ParentConnection conn : connections.values()) {
+            Channel ch = conn.channel;
+            if (ch != null) {
+                if (ch.isOpen()) {
                     ch.close();
                 }
-            });
+            } else {
+                conn.readyFuture.whenComplete((c, err) -> {
+                    if (c != null && c.isOpen()) {
+                        c.close();
+                    }
+                });
+            }
         }
         connections.clear();
+        timeoutWheel.stop();
         EventLoopGroup group = fallbackGroup;
         if (group != null) {
             group.shutdownGracefully(0, 2, TimeUnit.SECONDS);
@@ -159,7 +204,7 @@ final class NettyHttp2UpstreamClient {
         }
     }
 
-    void succeed(StreamExchange exchange, int statusCode) {
+    void succeed(NettyHttp2StreamHandler.StreamExchange exchange, int statusCode) {
         if (!exchange.done.compareAndSet(false, true)) {
             return;
         }
@@ -169,7 +214,7 @@ final class NettyHttp2UpstreamClient {
                 statusCode, ProxyHeaderSupport.elapsedMillis(exchange.startNanos)));
     }
 
-    void fail(StreamExchange exchange, Throwable cause) {
+    void fail(NettyHttp2StreamHandler.StreamExchange exchange, Throwable cause) {
         if (!exchange.done.compareAndSet(false, true)) {
             return;
         }
@@ -185,161 +230,182 @@ final class NettyHttp2UpstreamClient {
                 exchange.startNanos, exchange.writeClientError, exchange.grpc));
     }
 
-    void touchStreamIdleTimeout(StreamExchange exchange) {
+    void touchStreamIdleTimeout(NettyHttp2StreamHandler.StreamExchange exchange) {
         int idleSeconds = exchange.streamIdleSeconds;
         if (idleSeconds <= 0 || exchange.done.get() || exchange.stream == null) {
             return;
         }
-        ScheduledFuture<?> previous = exchange.streamIdleTimeout;
+        Timeout previous = exchange.streamIdleTimeout;
         if (previous != null) {
-            previous.cancel(false);
+            previous.cancel();
         }
-        exchange.streamIdleTimeout = exchange.stream.eventLoop().schedule(
-                () -> fail(exchange, new TimeoutException("HTTP/2 stream idle timeout")),
-                idleSeconds,
-                TimeUnit.SECONDS);
+        try {
+            exchange.streamIdleTimeout = scheduleStreamTimeout(
+                    exchange, idleSeconds, TimeUnit.SECONDS, "HTTP/2 stream idle timeout");
+        } catch (IllegalStateException timerStopped) {
+            fail(exchange, timerStopped);
+        }
     }
 
     private void openStreamAndSend(
+            ConnectionKey key, ParentConnection parentConn, NettyHttp2StreamHandler.StreamExchange exchange) {
+        if (exchange.done.get()) {
+            return;
+        }
+        Channel parent = parentConn.channel;
+        Http2StreamChannelBootstrap streamBootstrap = parentConn.streamBootstrap;
+        if (parent == null || streamBootstrap == null || !parent.isActive()) {
+            connections.remove(key, parentConn);
+            fail(exchange, new IOException("HTTP/2 parent connection closed"));
+            return;
+        }
+
+        Future<Http2StreamChannel> openFuture = streamBootstrap.open();
+        if (openFuture.isDone() && parent.eventLoop().inEventLoop()) {
+            onStreamOpened(key, parentConn, exchange, openFuture);
+        } else {
+            openFuture.addListener((Future<Http2StreamChannel> f) ->
+                    onStreamOpened(key, parentConn, exchange, f));
+        }
+    }
+
+    private void onStreamOpened(
             ConnectionKey key,
-            Channel parent,
-            ChannelHandlerContext clientCtx,
-            HttpRequest request,
-            String targetUrl,
-            URI uri,
-            int port,
-            boolean tls,
-            boolean grpc,
-            InboundBodyPipe body,
-            boolean writeClientError,
-            ProxyOptions options,
-            long startNanos,
-            CompletableFuture<HttpProxyClient.ProxyResult> result,
-            AtomicReference<StreamExchange> exchangeRef) {
-        if (result.isDone()) {
+            ParentConnection parentConn,
+            NettyHttp2StreamHandler.StreamExchange exchange,
+            Future<Http2StreamChannel> f) {
+        if (!f.isSuccess()) {
+            connections.remove(key, parentConn);
+            fail(exchange, f.cause());
             return;
         }
-        if (!parent.isActive()) {
-            evictConnection(key, parent);
-            if (writeClientError) {
-                body.abort();
-            }
-            finish(result, handleError(clientCtx, new IOException("HTTP/2 parent connection closed"),
-                    targetUrl, startNanos, writeClientError, grpc));
+        Http2StreamChannel stream = f.getNow();
+        exchange.stream = stream;
+        if (exchange.done.get() || exchange.body.isAborted()) {
+            stream.close();
+            return;
+        }
+        if (!stream.isActive()) {
+            connections.remove(key, parentConn);
+            fail(exchange, new IOException("HTTP/2 stream closed before send"));
             return;
         }
 
-        StreamExchange exchange = new StreamExchange(
-                clientCtx, request, targetUrl, body, writeClientError, grpc,
-                options, options.streamIdleOr(streamIdleTimeoutSeconds), startNanos, result);
-        exchangeRef.set(exchange);
+        stream.pipeline().addLast("h2Stream", new NettyHttp2StreamHandler(this, exchange));
 
-        Http2StreamChannelBootstrap streamBootstrap = new Http2StreamChannelBootstrap(parent);
-        streamBootstrap.handler(new ChannelInitializer<Channel>() {
-            @Override
-            protected void initChannel(Channel ch) {
-                ch.pipeline()
-                        .addLast("h2ToHttp", new Http2StreamFrameToHttpObjectCodec(false))
-                        .addLast("h2Stream", new NettyHttp2StreamHandler(NettyHttp2UpstreamClient.this, exchange));
-            }
-        });
-
-        streamBootstrap.open().addListener((io.netty.util.concurrent.Future<Http2StreamChannel> f) -> {
-            if (!f.isSuccess()) {
-                evictConnection(key, parent);
-                fail(exchange, f.cause());
+        long timeoutMs = exchange.options.requestTimeoutOr(requestTimeoutMillis.get());
+        if (timeoutMs > 0) {
+            String msg = exchange.grpc ? "gRPC request deadline exceeded" : "HTTP/2 upstream request timeout";
+            try {
+                exchange.timeout = scheduleStreamTimeout(exchange, timeoutMs, TimeUnit.MILLISECONDS, msg);
+            } catch (IllegalStateException timerStopped) {
+                fail(exchange, timerStopped);
                 return;
             }
-            Http2StreamChannel stream = f.getNow();
-            exchange.stream = stream;
-            if (exchange.done.get() || body.isAborted()) {
-                stream.close();
-                return;
-            }
+        }
 
-            long timeoutMs = options.requestTimeoutOr(requestTimeoutMillis.get());
-            if (!grpc && timeoutMs > 0) {
-                exchange.timeout = stream.eventLoop().schedule(
-                        () -> fail(exchange, new TimeoutException("HTTP/2 upstream request timeout")),
-                        timeoutMs,
-                        TimeUnit.MILLISECONDS);
-            } else if (grpc && timeoutMs > 0) {
-                exchange.timeout = stream.eventLoop().schedule(
-                        () -> fail(exchange, new TimeoutException("gRPC request deadline exceeded")),
-                        timeoutMs,
-                        TimeUnit.MILLISECONDS);
-            }
-
-            DefaultHttpRequest outbound = ProxyHeaderSupport.buildHttp2OutboundRequest(
-                    clientCtx, request, uri, port, tls, options.requestContext());
+        if (NettyHttp2StreamHandler.isEmptyHttp2Request(exchange.inbound, exchange.grpc)) {
+            DefaultFullHttpRequest outbound = NettyHttp2StreamHandler.buildHttp2EmptyOutboundRequest(
+                    exchange.clientCtx, exchange.inbound, exchange.target, exchange.options.requestContext());
+            exchange.outboundFlushed = true;
             stream.writeAndFlush(outbound).addListener((ChannelFutureListener) wf -> {
                 if (!wf.isSuccess()) {
                     fail(exchange, wf.cause());
                 }
             });
+            exchange.body.attachDiscard();
+            return;
+        }
 
-            body.attach(chunk -> writeChunkToStream(exchange, stream, chunk));
+        DefaultHttpRequest outbound = NettyHttp2StreamHandler.buildHttp2OutboundRequest(
+                exchange.clientCtx, exchange.inbound, exchange.target, exchange.options.requestContext(), exchange.grpc);
+        stream.write(outbound).addListener((ChannelFutureListener) wf -> {
+            if (!wf.isSuccess()) {
+                fail(exchange, wf.cause());
+            }
         });
+        exchange.body.attach(chunk -> writeChunkToStream(exchange, stream, chunk));
+        // 若 body 尚未有可排空分片（如双向流 gRPC 或慢客户端），立刻刷出 HEADERS 避免死锁
+        if (!exchange.outboundFlushed && !exchange.done.get() && stream.isActive()) {
+            exchange.outboundFlushed = true;
+            stream.flush();
+        }
     }
 
-    private void writeChunkToStream(StreamExchange exchange, Http2StreamChannel stream, HttpContent chunk) {
+    private void writeChunkToStream(
+            NettyHttp2StreamHandler.StreamExchange exchange, Http2StreamChannel stream, HttpContent chunk) {
         if (exchange.done.get() || !stream.isActive()) {
             chunk.release();
             return;
         }
-        boolean last = chunk instanceof LastHttpContent;
-        boolean flushNow = last || exchange.grpc || chunk.content().readableBytes() > 0;
-        Runnable send = () -> {
-            if (exchange.done.get() || !stream.isActive()) {
-                chunk.release();
-                return;
-            }
-            if (flushNow) {
-                stream.writeAndFlush(chunk).addListener((ChannelFutureListener) f -> {
-                    if (!f.isSuccess()) {
-                        fail(exchange, f.cause());
-                    }
-                });
-            } else {
-                stream.write(chunk);
-            }
-        };
+        boolean flushNow = chunk instanceof LastHttpContent || exchange.grpc || chunk.content().readableBytes() > 0;
         if (stream.eventLoop().inEventLoop()) {
-            send.run();
+            writeChunkOnEventLoop(exchange, stream, chunk, flushNow);
         } else {
-            stream.eventLoop().execute(send);
+            stream.eventLoop().execute(() -> writeChunkOnEventLoop(exchange, stream, chunk, flushNow));
         }
     }
 
-    private CompletableFuture<Channel> acquireParentChannel(ConnectionKey key) {
-        CompletableFuture<Channel> existing = connections.get(key);
-        if (existing != null) {
-            if (!existing.isDone()) {
-                return existing;
-            }
-            Channel ch = existing.getNow(null);
-            if (ch != null && ch.isActive()) {
-                return existing;
-            }
-            connections.remove(key, existing);
+    private void writeChunkOnEventLoop(
+            NettyHttp2StreamHandler.StreamExchange exchange,
+            Http2StreamChannel stream,
+            HttpContent chunk,
+            boolean flushNow) {
+        if (exchange.done.get() || !stream.isActive()) {
+            chunk.release();
+            return;
         }
-
-        CompletableFuture<Channel> created = new CompletableFuture<>();
-        CompletableFuture<Channel> raced = connections.putIfAbsent(key, created);
-        if (raced != null) {
-            return raced;
+        if (flushNow) {
+            exchange.outboundFlushed = true;
+            stream.writeAndFlush(chunk).addListener((ChannelFutureListener) f -> {
+                if (!f.isSuccess()) {
+                    fail(exchange, f.cause());
+                }
+            });
+        } else {
+            stream.write(chunk);
         }
-        connectParentChannel(key, created);
-        return created;
     }
 
-    private void connectParentChannel(ConnectionKey key, CompletableFuture<Channel> readyFuture) {
+    private Timeout scheduleStreamTimeout(
+            NettyHttp2StreamHandler.StreamExchange exchange, long delay, TimeUnit unit, String message) {
+        return timeoutWheel.scheduleOnEventLoop(
+                exchange.stream.eventLoop(), delay, unit, exchange.done::get,
+                () -> fail(exchange, new TimeoutException(message)));
+    }
+
+    private ParentConnection acquireParentConnection(ConnectionKey key) {
+        while (true) {
+            ParentConnection existing = connections.get(key);
+            if (existing != null) {
+                if (!existing.readyFuture.isDone() || existing.isReady()) {
+                    return existing;
+                }
+                connections.remove(key, existing);
+            }
+            ParentConnection created = new ParentConnection();
+            ParentConnection raced = connections.putIfAbsent(key, created);
+            if (raced == null) {
+                connectParentChannel(key, created);
+                return created;
+            }
+            if (!raced.readyFuture.isDone() || raced.isReady()) {
+                return raced;
+            }
+            connections.remove(key, raced);
+        }
+    }
+
+    private void connectParentChannel(ConnectionKey key, ParentConnection parentConn) {
         Bootstrap bootstrap = new Bootstrap()
                 .group(key.loop)
                 .channel(ioTransport.clientChannelClass())
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMillis)
                 .option(ChannelOption.TCP_NODELAY, true)
                 .option(ChannelOption.SO_KEEPALIVE, true)
+                .option(ChannelOption.RCVBUF_ALLOCATOR,
+                        new AdaptiveRecvByteBufAllocator(RCVBUF_MIN_BYTES, RCVBUF_INITIAL_BYTES, RCVBUF_MAX_BYTES))
+                .option(ChannelOption.WRITE_BUFFER_WATER_MARK, WRITE_BUFFER_WATER_MARK)
                 .remoteAddress(key.host, key.port)
                 .handler(new ChannelInitializer<SocketChannel>() {
                     @Override
@@ -349,70 +415,78 @@ final class NettyHttp2UpstreamClient {
                         }
                         if (key.tls) {
                             ch.pipeline().addLast("ssl", outboundTls.newHttp2SslHandler(ch.alloc(), key.host, key.port));
-                            ch.pipeline().addLast("alpn", new ClientAlpnHandler(key, readyFuture));
+                            ch.pipeline().addLast("alpn", new ClientAlpnHandler(key, parentConn));
                         } else {
-                            installClientHttp2Pipeline(ch, key, readyFuture);
+                            installClientHttp2Pipeline(ch, key, parentConn, true);
                         }
                     }
                 });
 
         bootstrap.connect().addListener((ChannelFutureListener) cf -> {
             if (!cf.isSuccess()) {
-                connections.remove(key, readyFuture);
-                readyFuture.completeExceptionally(cf.cause());
+                connections.remove(key, parentConn);
+                parentConn.failReady(cf.cause());
             }
         });
     }
 
-    private void installClientHttp2Pipeline(Channel ch, ConnectionKey key, CompletableFuture<Channel> readyOnActive) {
-        ch.pipeline().addLast("h2FrameCodec", Http2FrameCodecBuilder.forClient().build());
-        ch.pipeline().addLast("h2Multiplex", new Http2MultiplexHandler(new ChannelInboundHandlerAdapter() {
-            @Override
-            public void channelRead(ChannelHandlerContext ctx, Object msg) {
-                ReferenceCountUtil.release(msg);
-            }
-        }));
-        ch.pipeline().addLast("h2ParentLifecycle", new ParentLifecycleHandler(key, readyOnActive));
+    private Http2FrameCodec installClientHttp2Pipeline(
+            Channel ch, ConnectionKey key, ParentConnection parentConn, boolean markReadyOnActive) {
+        Http2FrameCodec frameCodec = buildClientFrameCodec();
+        ch.pipeline().addLast("h2FrameCodec", frameCodec);
+        ch.pipeline().addLast("h2Multiplex", new Http2MultiplexHandler(DISCARD_INBOUND_STREAM_HANDLER));
+        ch.pipeline().addLast("h2ParentLifecycle",
+                new ParentLifecycleHandler(key, parentConn, frameCodec, markReadyOnActive));
+        return frameCodec;
     }
 
-    private void evictConnection(ConnectionKey key, Channel ch) {
-        CompletableFuture<Channel> current = connections.get(key);
-        if (current != null && current.isDone() && current.getNow(null) == ch) {
-            connections.remove(key, current);
+    static Http2FrameCodec buildClientFrameCodec() {
+        Http2Settings settings = Http2Settings.defaultSettings()
+                .initialWindowSize(INITIAL_STREAM_WINDOW_BYTES)
+                .maxFrameSize(MAX_FRAME_SIZE_BYTES)
+                .maxConcurrentStreams(MAX_CONCURRENT_STREAMS);
+        return Http2FrameCodecBuilder.forClient().initialSettings(settings).build();
+    }
+
+    private static void expandConnectionWindow(Channel ch, Http2FrameCodec frameCodec) {
+        Http2Stream connectionStream = frameCodec.connection().connectionStream();
+        int currentWindow = frameCodec.connection().local().flowController().initialWindowSize(connectionStream);
+        int delta = CONNECTION_WINDOW_BYTES - currentWindow;
+        if (delta > 0) {
+            ch.writeAndFlush(new DefaultHttp2WindowUpdateFrame(delta));
         }
     }
 
-    private void onInboundAborted(
-            AtomicReference<StreamExchange> exchangeRef,
-            EventLoop loop,
-            CompletableFuture<HttpProxyClient.ProxyResult> result,
-            InboundBodyPipe body,
-            long startNanos) {
-        StreamExchange exchange = exchangeRef.get();
-        if (exchange != null && exchange.done.compareAndSet(false, true)) {
+    private void onInboundAborted(NettyHttp2StreamHandler.StreamExchange exchange, EventLoop loop) {
+        if (exchange.done.compareAndSet(false, true)) {
             exchange.cancelTimeouts();
             Http2StreamChannel stream = exchange.stream;
             if (stream != null) {
-                loop.execute(() -> {
+                Runnable closeTask = () -> {
                     if (stream.isActive()) {
                         stream.close();
                     }
-                });
+                };
+                if (loop.inEventLoop()) {
+                    closeTask.run();
+                } else {
+                    try {
+                        loop.execute(closeTask);
+                    } catch (RejectedExecutionException ignored) {
+                        closeTask.run();
+                    }
+                }
             }
         }
-        int code = body != null && body.overflowed() ? 413 : 499;
-        finish(result, new HttpProxyClient.ProxyResult(
-                code, ProxyHeaderSupport.elapsedMillis(startNanos),
+        int code = exchange.body != null && exchange.body.overflowed() ? 413 : 499;
+        finish(exchange.result, new HttpProxyClient.ProxyResult(
+                code, ProxyHeaderSupport.elapsedMillis(exchange.startNanos),
                 false, false, "GATEWAY", "REQUEST_BODY", code == 413));
     }
 
     private HttpProxyClient.ProxyResult handleError(
-            ChannelHandlerContext ctx,
-            Throwable err,
-            String targetUrl,
-            long startNanos,
-            boolean writeClientError,
-            boolean grpc) {
+            ChannelHandlerContext ctx, Throwable err, String targetUrl,
+            long startNanos, boolean writeClientError, boolean grpc) {
         Throwable cause = unwrap(err);
         String safeTarget = ProxyHeaderSupport.redactTargetUrl(targetUrl);
         Integer startedStatus = ProxyHeaderSupport.responseStatus(ctx);
@@ -429,38 +503,30 @@ final class NettyHttp2UpstreamClient {
         String phase = HttpProxyClient.failurePhase(cause);
         if (cause instanceof TimeoutException) {
             log.warn("HTTP/2 proxy timeout, targetUrl={}", safeTarget);
-            writeErrorResponse(ctx, grpc, HttpResponseStatus.GATEWAY_TIMEOUT,
-                    GRPC_STATUS_DEADLINE_EXCEEDED, "后端请求超时");
+            writeErrorResponse(ctx, grpc, HttpResponseStatus.GATEWAY_TIMEOUT, GRPC_STATUS_DEADLINE_EXCEEDED, "后端请求超时");
             return HttpProxyClient.ProxyResult.gateway(
                     HttpResponseStatus.GATEWAY_TIMEOUT.code(), elapsed, false, true).failedAt(phase);
         }
         if (cause instanceof HttpProxyClient.ResponseTooLargeException) {
             log.warn("HTTP/2 proxy response too large, targetUrl={}", safeTarget);
-            writeErrorResponse(ctx, grpc, HttpResponseStatus.BAD_GATEWAY,
-                    GRPC_STATUS_UNAVAILABLE, "后端响应体超过网关上限");
+            writeErrorResponse(ctx, grpc, HttpResponseStatus.BAD_GATEWAY, GRPC_STATUS_UNAVAILABLE, "后端响应体超过网关上限");
             return HttpProxyClient.ProxyResult.gateway(
                     HttpResponseStatus.BAD_GATEWAY.code(), elapsed, false, false).failedAt(phase);
         }
         if (cause instanceof ConnectException || cause instanceof IllegalArgumentException || isConnectTimeout(cause)) {
             log.warn("HTTP/2 proxy connect failed, targetUrl={}", safeTarget, cause);
-            writeErrorResponse(ctx, grpc, HttpResponseStatus.BAD_GATEWAY,
-                    GRPC_STATUS_UNAVAILABLE, "后端连接失败");
+            writeErrorResponse(ctx, grpc, HttpResponseStatus.BAD_GATEWAY, GRPC_STATUS_UNAVAILABLE, "后端连接失败");
             return HttpProxyClient.ProxyResult.gateway(
                     HttpResponseStatus.BAD_GATEWAY.code(), elapsed, true, false).failedAt(phase);
         }
         log.warn("HTTP/2 proxy IO error, targetUrl={}", safeTarget, cause);
-        writeErrorResponse(ctx, grpc, HttpResponseStatus.BAD_GATEWAY,
-                GRPC_STATUS_UNAVAILABLE, "后端响应异常");
+        writeErrorResponse(ctx, grpc, HttpResponseStatus.BAD_GATEWAY, GRPC_STATUS_UNAVAILABLE, "后端响应异常");
         return HttpProxyClient.ProxyResult.gateway(
                 HttpResponseStatus.BAD_GATEWAY.code(), elapsed, true, false).failedAt(phase);
     }
 
     private static void writeErrorResponse(
-            ChannelHandlerContext ctx,
-            boolean grpc,
-            HttpResponseStatus httpStatus,
-            int grpcStatusCode,
-            String message) {
+            ChannelHandlerContext ctx, boolean grpc, HttpResponseStatus httpStatus, int grpcStatusCode, String message) {
         if (grpc && ProxyHeaderSupport.isHttp2Channel(ctx)) {
             ProxyHeaderSupport.writeGrpcError(ctx, grpcStatusCode, message);
             return;
@@ -470,16 +536,13 @@ final class NettyHttp2UpstreamClient {
 
     private void finish(CompletableFuture<HttpProxyClient.ProxyResult> result, HttpProxyClient.ProxyResult value) {
         if (result.complete(value)) {
-            inFlight.updateAndGet(v -> Math.max(0, v - 1));
+            inFlight.decrement();
         }
     }
 
     private EventLoop outboundLoop(ChannelHandlerContext clientCtx) {
         EventLoop loop = clientCtx.channel().eventLoop();
-        if (ioTransport.sameFamily(loop)) {
-            return loop;
-        }
-        return fallbackGroup().next();
+        return ioTransport.sameFamily(loop) ? loop : fallbackGroup().next();
     }
 
     private synchronized EventLoopGroup fallbackGroup() {
@@ -489,13 +552,9 @@ final class NettyHttp2UpstreamClient {
         return fallbackGroup;
     }
 
-    private static URI parseTarget(String targetUrl) {
-        URI uri = URI.create(targetUrl);
-        if (uri.getHost() == null || uri.getHost().isBlank()) {
-            throw new IllegalArgumentException("missing host");
-        }
-        GatewaySystemProperties.requireUpstreamScheme(uri.getScheme(), targetUrl, "netty");
-        return uri;
+    /** 基于 {@link ParsedTarget#parse(String)} 轻量解析 HTTP/2 与 gRPC 目标 URL，消灭热路径 {@link URI#create}。 */
+    static ParsedTarget parseTarget(String targetUrl) {
+        return NettyHttp2StreamHandler.parseTarget(targetUrl);
     }
 
     private static boolean isConnectTimeout(Throwable cause) {
@@ -516,58 +575,93 @@ final class NettyHttp2UpstreamClient {
     private static Throwable unwrap(Throwable err) {
         Throwable cause = err;
         while (cause.getCause() != null
-                && (cause instanceof ConnectTimeoutException
-                        || cause.getClass().getName().contains("Completion"))) {
+                && (cause instanceof ConnectTimeoutException || cause.getClass().getName().contains("Completion"))) {
             cause = cause.getCause();
         }
         return cause == null ? err : cause;
     }
 
+    @ChannelHandler.Sharable
+    private static final class DiscardInboundStreamHandler extends ChannelInboundHandlerAdapter {
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            ReferenceCountUtil.release(msg);
+        }
+    }
+
+    static final class ParentConnection {
+        final CompletableFuture<Channel> readyFuture = new CompletableFuture<>();
+        volatile Channel channel;
+        volatile Http2StreamChannelBootstrap streamBootstrap;
+
+        boolean isReady() {
+            Channel ch = channel;
+            return ch != null && ch.isActive() && streamBootstrap != null;
+        }
+
+        void markReady(Channel ch) {
+            this.streamBootstrap = new Http2StreamChannelBootstrap(ch).handler(SHARED_CLIENT_CODEC);
+            this.channel = ch;
+            this.readyFuture.complete(ch);
+        }
+
+        void failReady(Throwable cause) {
+            this.readyFuture.completeExceptionally(cause);
+        }
+    }
+
     private final class ClientAlpnHandler extends ApplicationProtocolNegotiationHandler {
         private final ConnectionKey key;
-        private final CompletableFuture<Channel> readyFuture;
+        private final ParentConnection parentConn;
 
-        ClientAlpnHandler(ConnectionKey key, CompletableFuture<Channel> readyFuture) {
+        ClientAlpnHandler(ConnectionKey key, ParentConnection parentConn) {
             super(ApplicationProtocolNames.HTTP_1_1);
             this.key = key;
-            this.readyFuture = readyFuture;
+            this.parentConn = parentConn;
         }
 
         @Override
         protected void configurePipeline(ChannelHandlerContext ctx, String protocol) {
             if (!ApplicationProtocolNames.HTTP_2.equals(protocol)) {
-                connections.remove(key, readyFuture);
-                IOException err = new IOException("upstream TLS ALPN did not negotiate h2: " + protocol);
-                readyFuture.completeExceptionally(err);
+                connections.remove(key, parentConn);
+                parentConn.failReady(new IOException("upstream TLS ALPN did not negotiate h2: " + protocol));
                 ctx.close();
                 return;
             }
-            installClientHttp2Pipeline(ctx.channel(), key, null);
-            readyFuture.complete(ctx.channel());
+            Http2FrameCodec frameCodec = installClientHttp2Pipeline(ctx.channel(), key, parentConn, false);
+            expandConnectionWindow(ctx.channel(), frameCodec);
+            parentConn.markReady(ctx.channel());
         }
 
         @Override
         protected void handshakeFailure(ChannelHandlerContext ctx, Throwable cause) {
-            connections.remove(key, readyFuture);
-            readyFuture.completeExceptionally(cause);
+            connections.remove(key, parentConn);
+            parentConn.failReady(cause);
             ctx.close();
         }
     }
 
     private final class ParentLifecycleHandler extends ChannelInboundHandlerAdapter {
         private final ConnectionKey key;
-        private final CompletableFuture<Channel> readyOnActive;
+        private final ParentConnection parentConn;
+        private final Http2FrameCodec frameCodec;
+        private final boolean markReadyOnActive;
 
-        ParentLifecycleHandler(ConnectionKey key, CompletableFuture<Channel> readyOnActive) {
+        ParentLifecycleHandler(
+                ConnectionKey key, ParentConnection parentConn,
+                Http2FrameCodec frameCodec, boolean markReadyOnActive) {
             this.key = key;
-            this.readyOnActive = readyOnActive;
+            this.parentConn = parentConn;
+            this.frameCodec = frameCodec;
+            this.markReadyOnActive = markReadyOnActive;
         }
 
         @Override
         public void channelActive(ChannelHandlerContext ctx) {
-            // 位于 h2FrameCodec 之后：此时 24 字节 HTTP/2 客户端前言与初始 SETTINGS 已写出，可安全开流
-            if (readyOnActive != null) {
-                readyOnActive.complete(ctx.channel());
+            // 位于 h2FrameCodec 之后：此时 24 字节 HTTP/2 客户端前言与初始 SETTINGS 已写出，放大连接窗口后可安全开流
+            if (markReadyOnActive) {
+                expandConnectionWindow(ctx.channel(), frameCodec);
+                parentConn.markReady(ctx.channel());
             }
             ctx.fireChannelActive();
         }
@@ -576,7 +670,7 @@ final class NettyHttp2UpstreamClient {
         public void channelRead(ChannelHandlerContext ctx, Object msg) {
             if (msg instanceof Http2GoAwayFrame) {
                 log.debug("收到上游 HTTP/2 GOAWAY，摘除父连接等待存量流自然结束: target={}:{}", key.host, key.port);
-                evictConnection(key, ctx.channel());
+                connections.remove(key, parentConn);
             }
             ReferenceCountUtil.release(msg);
         }
@@ -584,7 +678,7 @@ final class NettyHttp2UpstreamClient {
         @Override
         public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
             if (evt instanceof IdleStateEvent) {
-                evictConnection(key, ctx.channel());
+                connections.remove(key, parentConn);
                 ctx.close();
                 return;
             }
@@ -593,72 +687,24 @@ final class NettyHttp2UpstreamClient {
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
-            evictConnection(key, ctx.channel());
+            connections.remove(key, parentConn);
+            if (!parentConn.readyFuture.isDone()) {
+                parentConn.failReady(new IOException("HTTP/2 parent connection closed"));
+            }
             ctx.fireChannelInactive();
         }
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-            evictConnection(key, ctx.channel());
+            connections.remove(key, parentConn);
+            if (!parentConn.readyFuture.isDone()) {
+                parentConn.failReady(cause);
+            }
             log.debug("出站 HTTP/2 父连接异常: target={}:{}, reason={}", key.host, key.port, cause.getMessage());
             ctx.close();
         }
     }
 
     private record ConnectionKey(EventLoop loop, String host, int port, boolean tls) {
-    }
-
-    static final class StreamExchange {
-        final ChannelHandlerContext clientCtx;
-        final HttpRequest inbound;
-        final String targetUrl;
-        final InboundBodyPipe body;
-        final boolean writeClientError;
-        final boolean grpc;
-        final ProxyOptions options;
-        final int streamIdleSeconds;
-        final long startNanos;
-        final CompletableFuture<HttpProxyClient.ProxyResult> result;
-        final AtomicBoolean done = new AtomicBoolean();
-        volatile Http2StreamChannel stream;
-        volatile ScheduledFuture<?> timeout;
-        volatile ScheduledFuture<?> streamIdleTimeout;
-        volatile int statusCode = 502;
-        volatile boolean streaming;
-        int received;
-
-        StreamExchange(
-                ChannelHandlerContext clientCtx,
-                HttpRequest inbound,
-                String targetUrl,
-                InboundBodyPipe body,
-                boolean writeClientError,
-                boolean grpc,
-                ProxyOptions options,
-                int streamIdleSeconds,
-                long startNanos,
-                CompletableFuture<HttpProxyClient.ProxyResult> result) {
-            this.clientCtx = clientCtx;
-            this.inbound = inbound;
-            this.targetUrl = targetUrl;
-            this.body = body;
-            this.writeClientError = writeClientError;
-            this.grpc = grpc;
-            this.options = options;
-            this.streamIdleSeconds = streamIdleSeconds;
-            this.startNanos = startNanos;
-            this.result = result;
-        }
-
-        void cancelTimeouts() {
-            ScheduledFuture<?> reqTimeout = timeout;
-            if (reqTimeout != null) {
-                reqTimeout.cancel(false);
-            }
-            ScheduledFuture<?> idleTimeout = streamIdleTimeout;
-            if (idleTimeout != null) {
-                idleTimeout.cancel(false);
-            }
-        }
     }
 }
