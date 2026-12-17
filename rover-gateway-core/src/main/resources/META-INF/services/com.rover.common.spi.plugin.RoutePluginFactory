@@ -10,3 +10,5 @@ com.rover.gateway.core.plugin.builtin.RateLimitPluginFactory
 com.rover.gateway.core.plugin.builtin.HeaderRewritePluginFactory
 com.rover.gateway.core.plugin.builtin.ResponseRewritePluginFactory
 com.rover.gateway.core.plugin.builtin.TrafficMirrorPluginFactory
+com.rover.gateway.core.plugin.builtin.AccessLogPluginFactory
+com.rover.gateway.core.plugin.builtin.ResponseCompressPluginFactory
