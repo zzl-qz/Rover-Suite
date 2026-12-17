@@ -3,6 +3,7 @@ package com.rover.gateway.core.plugin.ext;
 import com.rover.common.util.Checks;
 import java.io.IOException;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -23,6 +24,21 @@ public final class ExtPluginClient implements AutoCloseable {
     private static final int QUEUE_MULTIPLIER = 16;
     private static final long WORKER_KEEP_ALIVE_SECONDS = 60L;
     private static final AtomicInteger CLIENT_SEQUENCE = new AtomicInteger();
+
+    private static final ExtPluginTransportPool.FrameHandler<ExtPluginResponse> RESPONSE_DECODER =
+            (type, buffer, offset, length) -> {
+                if (type == ExtPluginProtocol.TYPE_RESP_CALL) {
+                    return ExtPluginProtocol.decodeResponse(buffer, offset, length);
+                }
+                if (type == ExtPluginProtocol.TYPE_ERROR) {
+                    throw new ExtPluginProtocolException(
+                            "外部插件 Runner 返回错误: " + ExtPluginProtocol.decodeErrorMessage(buffer, offset, length));
+                }
+                throw new ExtPluginProtocolException("收到非预期的 RVRP 响应消息类型: " + type);
+            };
+
+    private static final ExtPluginTransportPool.FrameHandler<Boolean> PONG_DECODER =
+            (type, buffer, offset, length) -> type == ExtPluginProtocol.TYPE_PONG;
 
     private final ExtPluginEndpoint endpoint;
     private final int timeoutMillis;
@@ -61,6 +77,29 @@ public final class ExtPluginClient implements AutoCloseable {
         return future;
     }
 
+    /**
+     * 异步发送已预编码的完整 RVRP 请求帧（含 10B 帧头），供热路径插件跳过中间请求对象与二次拷贝。
+     */
+    public CompletableFuture<ExtPluginResponse> callAsyncFrame(ByteBuffer requestFrame) {
+        if (closed.get()) {
+            return CompletableFuture.failedFuture(new IOException("外部插件客户端已关闭"));
+        }
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        CompletableFuture<ExtPluginResponse> future = new CompletableFuture<>();
+        try {
+            ioExecutor.execute(() -> {
+                try {
+                    future.complete(callFrameWithDeadline(requestFrame, deadlineNanos));
+                } catch (Throwable ex) {
+                    future.completeExceptionally(ex);
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            future.completeExceptionally(new IOException("外部插件 I/O 队列饱和，拒绝调用", ex));
+        }
+        return future;
+    }
+
     /** 同步调用外部 Runner（主要用于测试与命令行工具，切勿在 Netty EventLoop 直接调用）。 */
     public ExtPluginResponse call(ExtPluginRequest request) throws IOException {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
@@ -77,11 +116,10 @@ public final class ExtPluginClient implements AutoCloseable {
         try {
             ioExecutor.execute(() -> {
                 try {
-                    ExtPluginProtocol.Frame frame = pool.exchange(
+                    ByteBuffer pingFrame = ExtPluginProtocol.encodeFrame(
                             ExtPluginProtocol.TYPE_PING,
-                            ExtPluginProtocol.EMPTY_PAYLOAD,
-                            deadlineNanos);
-                    future.complete(frame.type() == ExtPluginProtocol.TYPE_PONG);
+                            ExtPluginProtocol.EMPTY_PAYLOAD);
+                    future.complete(pool.exchangeFrame(pingFrame, deadlineNanos, PONG_DECODER));
                 } catch (Throwable ex) {
                     future.complete(Boolean.FALSE);
                 }
@@ -124,20 +162,18 @@ public final class ExtPluginClient implements AutoCloseable {
         if (System.nanoTime() >= deadlineNanos) {
             throw new SocketTimeoutException("外部插件请求在排队阶段已超时");
         }
-        byte[] payload = ExtPluginProtocol.encodeRequest(request);
-        ExtPluginProtocol.Frame responseFrame = pool.exchange(
-                ExtPluginProtocol.TYPE_REQ_CALL,
-                payload,
-                deadlineNanos);
-        if (responseFrame.type() == ExtPluginProtocol.TYPE_RESP_CALL) {
-            return ExtPluginProtocol.decodeResponse(responseFrame.payload());
+        ByteBuffer requestFrame = ExtPluginProtocol.encodeRequestFrame(request);
+        return pool.exchangeFrame(requestFrame, deadlineNanos, RESPONSE_DECODER);
+    }
+
+    private ExtPluginResponse callFrameWithDeadline(ByteBuffer requestFrame, long deadlineNanos) throws IOException {
+        if (closed.get()) {
+            throw new IOException("外部插件客户端已关闭");
         }
-        if (responseFrame.type() == ExtPluginProtocol.TYPE_ERROR) {
-            throw new ExtPluginProtocolException(
-                    "外部插件 Runner 返回错误: " + ExtPluginProtocol.decodeErrorMessage(responseFrame.payload()));
+        if (System.nanoTime() >= deadlineNanos) {
+            throw new SocketTimeoutException("外部插件请求在排队阶段已超时");
         }
-        throw new ExtPluginProtocolException(
-                "收到非预期的 RVRP 响应消息类型: " + responseFrame.type());
+        return pool.exchangeFrame(requestFrame, deadlineNanos, RESPONSE_DECODER);
     }
 
     private static ExecutorService createBoundedDaemonExecutor(int poolSize) {

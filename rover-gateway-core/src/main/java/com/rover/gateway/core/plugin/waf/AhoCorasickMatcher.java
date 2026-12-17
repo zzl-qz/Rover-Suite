@@ -16,9 +16,9 @@ import java.util.Map;
  * <ul>
  *   <li><b>绝对免疫 ReDoS</b>：编译期通过 BFS 补全所有失配转移（DFA 化）并压缩输出链，热路径每个字节仅执行一次查表，
  *       无回溯、无失配 while 循环，最坏时间复杂度严格为 O(input.length)，与规则条数及对抗载荷形态无关。</li>
- *   <li><b>热路径零堆分配</b>：平铺一维 {@code int[]} 转移表（纯 ASCII 规则集为 128 槽/状态，含非 ASCII 规则时自动升级为
- *       256 槽/状态的 UTF-8 字节表），在单次线性扫描内就地完成大小写折叠、URL 百分号解码（含单层双重编码 {@code %25XX}）、
- *       查询串 {@code +} 还原空格以及连续空白折叠。</li>
+ *   <li><b>极致缓存友好与热路径零分配</b>：编译期将 ASCII 大写 {@code 'A'..'Z'} 直接折叠进 DFA 转移表；
+ *       状态数小于 65,536 时使用紧凑 {@code char[]} 转移表将内存占用减半以提升 L1/L2 命中率；
+ *       运行时先利用 {@link String#indexOf(int, int)} 跳过无 {@code %} 路径的 URL 解码分支，进入纯 ASCII 紧循环。</li>
  * </ul>
  */
 public final class AhoCorasickMatcher {
@@ -30,9 +30,11 @@ public final class AhoCorasickMatcher {
     private static final int ASCII_UPPER_START = 'A';
     private static final int ASCII_UPPER_END = 'Z';
     private static final int ASCII_CASE_DELTA = 'a' - 'A';
+    private static final int COMPACT_STATE_LIMIT = 65536;
     private static final int NO_MATCH = -1;
 
-    private final int[] transitions;
+    private final char[] compactTransitions;
+    private final int[] wideTransitions;
     private final int[] outputs;
     private final WafRule[] rules;
     private final int stateShift;
@@ -40,13 +42,15 @@ public final class AhoCorasickMatcher {
     private final int stateCount;
 
     private AhoCorasickMatcher(
-            int[] transitions,
+            char[] compactTransitions,
+            int[] wideTransitions,
             int[] outputs,
             WafRule[] rules,
             int stateShift,
             boolean hasNonAsciiPatterns,
             int stateCount) {
-        this.transitions = transitions;
+        this.compactTransitions = compactTransitions;
+        this.wideTransitions = wideTransitions;
         this.outputs = outputs;
         this.rules = rules;
         this.stateShift = stateShift;
@@ -146,7 +150,22 @@ public final class AhoCorasickMatcher {
             }
         }
 
-        return new AhoCorasickMatcher(transitions, outputs, compiledRules, shift, nonAscii, totalStates);
+        // 编译期将 'A'..'Z' 转移直接折叠到对应小写字母，彻底消除热路径每字符的大小写分支。
+        for (int s = 0; s < totalStates; s++) {
+            int base = s << shift;
+            for (int upper = ASCII_UPPER_START; upper <= ASCII_UPPER_END; upper++) {
+                transitions[base + upper] = transitions[base + upper + ASCII_CASE_DELTA];
+            }
+        }
+
+        if (totalStates < COMPACT_STATE_LIMIT) {
+            char[] compact = new char[transitions.length];
+            for (int i = 0; i < transitions.length; i++) {
+                compact[i] = (char) transitions[i];
+            }
+            return new AhoCorasickMatcher(compact, null, outputs, compiledRules, shift, nonAscii, totalStates);
+        }
+        return new AhoCorasickMatcher(null, transitions, outputs, compiledRules, shift, nonAscii, totalStates);
     }
 
     /** 扫描完整文本（启用 URL 百分号解码，不将 '+' 视为空格，不限长度）。 */
@@ -188,7 +207,159 @@ public final class AhoCorasickMatcher {
             to = from + maxChars;
         }
 
-        final int[] trans = this.transitions;
+        boolean needsPercentDecode = false;
+        if (decodeUrl) {
+            if (text instanceof String str) {
+                int firstPercent = str.indexOf('%', from);
+                needsPercentDecode = firstPercent >= 0 && firstPercent < to;
+            } else {
+                needsPercentDecode = true;
+            }
+        }
+
+        if (compactTransitions != null) {
+            if (!needsPercentDecode) {
+                if (text instanceof String str) {
+                    return findFirstCompactNoPercent(str, from, to, plusAsSpace);
+                }
+                return findFirstCompactNoPercent(text, from, to, plusAsSpace);
+            }
+            return findFirstCompactWithPercent(text, from, to, plusAsSpace);
+        }
+        return findFirstWide(text, from, to, needsPercentDecode, plusAsSpace);
+    }
+
+    /** 自动机当前状态总数（用于测试与内存诊断）。 */
+    public int stateCount() {
+        return stateCount;
+    }
+
+    /** 已编译规则条数。 */
+    public int ruleCount() {
+        return rules.length;
+    }
+
+    /** 当前是否启用紧凑 16 位 {@code char[]} 转移表（状态数小于 65,536 时启用）。 */
+    boolean usesCompactTable() {
+        return compactTransitions != null;
+    }
+
+    private WafRule findFirstCompactNoPercent(String text, int from, int to, boolean plusAsSpace) {
+        final char[] trans = this.compactTransitions;
+        final int[] out = this.outputs;
+        final int shift = this.stateShift;
+        final boolean nonAsciiEnabled = this.hasNonAsciiPatterns;
+
+        int state = 0;
+        boolean prevSpace = false;
+        int i = from;
+        while (i < to) {
+            char ch = text.charAt(i++);
+            if (ch < ASCII_ALPHABET) {
+                if (ch > ' ' && (!plusAsSpace || ch != '+')) {
+                    prevSpace = false;
+                    state = trans[(state << shift) + ch];
+                    int hit = out[state];
+                    if (hit >= 0) {
+                        return rules[hit];
+                    }
+                } else if (isAsciiWhitespace(ch) || (plusAsSpace && ch == '+')) {
+                    if (prevSpace) {
+                        continue;
+                    }
+                    prevSpace = true;
+                    state = trans[(state << shift) + ' '];
+                    int hit = out[state];
+                    if (hit >= 0) {
+                        return rules[hit];
+                    }
+                } else {
+                    prevSpace = false;
+                    state = trans[(state << shift) + ch];
+                    int hit = out[state];
+                    if (hit >= 0) {
+                        return rules[hit];
+                    }
+                }
+            } else {
+                prevSpace = false;
+                if (!nonAsciiEnabled) {
+                    state = 0;
+                } else {
+                    int codePoint = ch;
+                    if (Character.isHighSurrogate(ch) && i < to && Character.isLowSurrogate(text.charAt(i))) {
+                        codePoint = Character.toCodePoint(ch, text.charAt(i));
+                        i++;
+                    }
+                    state = advanceUnicodeCompact(Character.toLowerCase(codePoint), state, trans, out, shift);
+                    if (state < 0) {
+                        return rules[-state - 1];
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private WafRule findFirstCompactNoPercent(CharSequence text, int from, int to, boolean plusAsSpace) {
+        final char[] trans = this.compactTransitions;
+        final int[] out = this.outputs;
+        final int shift = this.stateShift;
+        final boolean nonAsciiEnabled = this.hasNonAsciiPatterns;
+
+        int state = 0;
+        boolean prevSpace = false;
+        int i = from;
+        while (i < to) {
+            char ch = text.charAt(i++);
+            if (ch < ASCII_ALPHABET) {
+                if (ch > ' ' && (!plusAsSpace || ch != '+')) {
+                    prevSpace = false;
+                    state = trans[(state << shift) + ch];
+                    int hit = out[state];
+                    if (hit >= 0) {
+                        return rules[hit];
+                    }
+                } else if (isAsciiWhitespace(ch) || (plusAsSpace && ch == '+')) {
+                    if (prevSpace) {
+                        continue;
+                    }
+                    prevSpace = true;
+                    state = trans[(state << shift) + ' '];
+                    int hit = out[state];
+                    if (hit >= 0) {
+                        return rules[hit];
+                    }
+                } else {
+                    prevSpace = false;
+                    state = trans[(state << shift) + ch];
+                    int hit = out[state];
+                    if (hit >= 0) {
+                        return rules[hit];
+                    }
+                }
+            } else {
+                prevSpace = false;
+                if (!nonAsciiEnabled) {
+                    state = 0;
+                } else {
+                    int codePoint = ch;
+                    if (Character.isHighSurrogate(ch) && i < to && Character.isLowSurrogate(text.charAt(i))) {
+                        codePoint = Character.toCodePoint(ch, text.charAt(i));
+                        i++;
+                    }
+                    state = advanceUnicodeCompact(Character.toLowerCase(codePoint), state, trans, out, shift);
+                    if (state < 0) {
+                        return rules[-state - 1];
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private WafRule findFirstCompactWithPercent(CharSequence text, int from, int to, boolean plusAsSpace) {
+        final char[] trans = this.compactTransitions;
         final int[] out = this.outputs;
         final int shift = this.stateShift;
         final boolean nonAsciiEnabled = this.hasNonAsciiPatterns;
@@ -199,7 +370,7 @@ public final class AhoCorasickMatcher {
 
         while (i < to) {
             char ch = text.charAt(i);
-            if (decodeUrl && ch == '%' && i + 2 < to) {
+            if (ch == '%' && i + 2 < to) {
                 int hi = hexDigit(text.charAt(i + 1));
                 int lo = hexDigit(text.charAt(i + 2));
                 if (hi >= 0 && lo >= 0) {
@@ -215,16 +386,16 @@ public final class AhoCorasickMatcher {
                         }
                     }
                     if (decoded < ASCII_ALPHABET) {
-                        int folded = foldAsciiByte(decoded);
-                        if (folded == ' ') {
+                        if (isAsciiWhitespace(decoded)) {
                             if (prevSpace) {
                                 continue;
                             }
                             prevSpace = true;
+                            state = trans[(state << shift) + ' '];
                         } else {
                             prevSpace = false;
+                            state = trans[(state << shift) + decoded];
                         }
-                        state = trans[(state << shift) + folded];
                         int hit = out[state];
                         if (hit >= 0) {
                             return rules[hit];
@@ -247,17 +418,19 @@ public final class AhoCorasickMatcher {
 
             i++;
             if (ch < ASCII_ALPHABET) {
-                int rawByte = (plusAsSpace && ch == '+') ? ' ' : ch;
-                int folded = foldAsciiByte(rawByte);
-                if (folded == ' ') {
+                if (ch > ' ' && (!plusAsSpace || ch != '+')) {
+                    prevSpace = false;
+                    state = trans[(state << shift) + ch];
+                } else if (isAsciiWhitespace(ch) || (plusAsSpace && ch == '+')) {
                     if (prevSpace) {
                         continue;
                     }
                     prevSpace = true;
+                    state = trans[(state << shift) + ' '];
                 } else {
                     prevSpace = false;
+                    state = trans[(state << shift) + ch];
                 }
-                state = trans[(state << shift) + folded];
                 int hit = out[state];
                 if (hit >= 0) {
                     return rules[hit];
@@ -272,7 +445,7 @@ public final class AhoCorasickMatcher {
                         codePoint = Character.toCodePoint(ch, text.charAt(i));
                         i++;
                     }
-                    state = advanceUnicodeCodePoint(Character.toLowerCase(codePoint), state, trans, out, shift);
+                    state = advanceUnicodeCompact(Character.toLowerCase(codePoint), state, trans, out, shift);
                     if (state < 0) {
                         return rules[-state - 1];
                     }
@@ -282,23 +455,112 @@ public final class AhoCorasickMatcher {
         return null;
     }
 
-    /** 自动机当前状态总数（用于测试与内存诊断）。 */
-    public int stateCount() {
-        return stateCount;
+    private WafRule findFirstWide(
+            CharSequence text,
+            int from,
+            int to,
+            boolean decodeUrl,
+            boolean plusAsSpace) {
+        final int[] trans = this.wideTransitions;
+        final int[] out = this.outputs;
+        final int shift = this.stateShift;
+        final boolean nonAsciiEnabled = this.hasNonAsciiPatterns;
+
+        int state = 0;
+        boolean prevSpace = false;
+        int i = from;
+
+        while (i < to) {
+            char ch = text.charAt(i);
+            if (decodeUrl && ch == '%' && i + 2 < to) {
+                int hi = hexDigit(text.charAt(i + 1));
+                int lo = hexDigit(text.charAt(i + 2));
+                if (hi >= 0 && lo >= 0) {
+                    int decoded = (hi << 4) | lo;
+                    i += 3;
+                    if (decoded == '%' && i + 1 < to) {
+                        int hi2 = hexDigit(text.charAt(i));
+                        int lo2 = hexDigit(text.charAt(i + 1));
+                        if (hi2 >= 0 && lo2 >= 0) {
+                            decoded = (hi2 << 4) | lo2;
+                            i += 2;
+                        }
+                    }
+                    if (decoded < ASCII_ALPHABET) {
+                        if (isAsciiWhitespace(decoded)) {
+                            if (prevSpace) {
+                                continue;
+                            }
+                            prevSpace = true;
+                            state = trans[(state << shift) + ' '];
+                        } else {
+                            prevSpace = false;
+                            state = trans[(state << shift) + decoded];
+                        }
+                        int hit = out[state];
+                        if (hit >= 0) {
+                            return rules[hit];
+                        }
+                    } else {
+                        prevSpace = false;
+                        if (nonAsciiEnabled) {
+                            state = trans[(state << shift) + decoded];
+                            int hit = out[state];
+                            if (hit >= 0) {
+                                return rules[hit];
+                            }
+                        } else {
+                            state = 0;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            i++;
+            if (ch < ASCII_ALPHABET) {
+                if (ch > ' ' && (!plusAsSpace || ch != '+')) {
+                    prevSpace = false;
+                    state = trans[(state << shift) + ch];
+                } else if (isAsciiWhitespace(ch) || (plusAsSpace && ch == '+')) {
+                    if (prevSpace) {
+                        continue;
+                    }
+                    prevSpace = true;
+                    state = trans[(state << shift) + ' '];
+                } else {
+                    prevSpace = false;
+                    state = trans[(state << shift) + ch];
+                }
+                int hit = out[state];
+                if (hit >= 0) {
+                    return rules[hit];
+                }
+            } else {
+                prevSpace = false;
+                if (!nonAsciiEnabled) {
+                    state = 0;
+                } else {
+                    int codePoint = ch;
+                    if (Character.isHighSurrogate(ch) && i < to && Character.isLowSurrogate(text.charAt(i))) {
+                        codePoint = Character.toCodePoint(ch, text.charAt(i));
+                        i++;
+                    }
+                    state = advanceUnicodeWide(Character.toLowerCase(codePoint), state, trans, out, shift);
+                    if (state < 0) {
+                        return rules[-state - 1];
+                    }
+                }
+            }
+        }
+        return null;
     }
 
-    /** 已编译规则条数。 */
-    public int ruleCount() {
-        return rules.length;
-    }
-
-    /**
-     * 将单个非 ASCII Unicode 码点就地按 UTF-8 编码推进自动机（零字节数组分配）。
-     * 若命中规则，返回 {@code -(ruleIndex + 1)}；否则返回推进后的新状态号。
-     */
-    private static int advanceUnicodeCodePoint(int cp, int state, int[] trans, int[] out, int shift) {
+    /** 将单个非 ASCII Unicode 码点就地按 UTF-8 编码推进紧凑自动机（零字节数组分配）。 */
+    private static int advanceUnicodeCompact(int cp, int state, char[] trans, int[] out, int shift) {
         if (cp < 0x80) {
-            state = trans[(state << shift) + foldAsciiByte(cp)];
+            int sym = isAsciiWhitespace(cp) ? ' ' : cp;
+            state = trans[(state << shift) + sym];
             int hit = out[state];
             return hit >= 0 ? -(hit + 1) : state;
         }
@@ -341,15 +603,55 @@ public final class AhoCorasickMatcher {
         return hit >= 0 ? -(hit + 1) : state;
     }
 
-    /** 将 ASCII 大写字母折为小写，并将 Tab/CR/LF 统一归并为普通空格以抵御空白混淆。 */
-    private static int foldAsciiByte(int b) {
-        if (b >= ASCII_UPPER_START && b <= ASCII_UPPER_END) {
-            return b + ASCII_CASE_DELTA;
+    /** 将单个非 ASCII Unicode 码点就地按 UTF-8 编码推进 32 位自动机（零字节数组分配）。 */
+    private static int advanceUnicodeWide(int cp, int state, int[] trans, int[] out, int shift) {
+        if (cp < 0x80) {
+            int sym = isAsciiWhitespace(cp) ? ' ' : cp;
+            state = trans[(state << shift) + sym];
+            int hit = out[state];
+            return hit >= 0 ? -(hit + 1) : state;
         }
-        if (b == '\t' || b == '\r' || b == '\n') {
-            return ' ';
+        if (cp < 0x800) {
+            state = trans[(state << shift) + (0xC0 | (cp >> 6))];
+            if (out[state] >= 0) {
+                return -(out[state] + 1);
+            }
+            state = trans[(state << shift) + (0x80 | (cp & 0x3F))];
+            int hit = out[state];
+            return hit >= 0 ? -(hit + 1) : state;
         }
-        return b;
+        if (cp < 0x10000) {
+            state = trans[(state << shift) + (0xE0 | (cp >> 12))];
+            if (out[state] >= 0) {
+                return -(out[state] + 1);
+            }
+            state = trans[(state << shift) + (0x80 | ((cp >> 6) & 0x3F))];
+            if (out[state] >= 0) {
+                return -(out[state] + 1);
+            }
+            state = trans[(state << shift) + (0x80 | (cp & 0x3F))];
+            int hit = out[state];
+            return hit >= 0 ? -(hit + 1) : state;
+        }
+        state = trans[(state << shift) + (0xF0 | (cp >> 18))];
+        if (out[state] >= 0) {
+            return -(out[state] + 1);
+        }
+        state = trans[(state << shift) + (0x80 | ((cp >> 12) & 0x3F))];
+        if (out[state] >= 0) {
+            return -(out[state] + 1);
+        }
+        state = trans[(state << shift) + (0x80 | ((cp >> 6) & 0x3F))];
+        if (out[state] >= 0) {
+            return -(out[state] + 1);
+        }
+        state = trans[(state << shift) + (0x80 | (cp & 0x3F))];
+        int hit = out[state];
+        return hit >= 0 ? -(hit + 1) : state;
+    }
+
+    private static boolean isAsciiWhitespace(int b) {
+        return b == ' ' || b == '\t' || b == '\r' || b == '\n';
     }
 
     /** 解析单个十六进制字符，合法返回 0..15，否则返回 -1。 */
@@ -373,7 +675,7 @@ public final class AhoCorasickMatcher {
         boolean prevSpace = false;
         for (int i = 0; i < lower.length(); i++) {
             char ch = lower.charAt(i);
-            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (isAsciiWhitespace(ch)) {
                 if (!prevSpace) {
                     sb.append(' ');
                     prevSpace = true;

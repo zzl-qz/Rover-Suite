@@ -13,9 +13,13 @@ import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.plugin.ext.ExtPluginClient;
 import com.rover.gateway.core.plugin.ext.ExtPluginConf;
 import com.rover.gateway.core.plugin.ext.ExtPluginEndpoint;
-import com.rover.gateway.core.plugin.ext.ExtPluginRequest;
+import com.rover.gateway.core.plugin.ext.ExtPluginProtocol;
+import com.rover.gateway.core.plugin.ext.ExtPluginProtocolException;
 import com.rover.gateway.core.plugin.ext.ExtPluginResponse;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.EventLoop;
 import io.netty.handler.codec.http.HttpHeaders;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -24,13 +28,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.function.Function;
+import java.util.concurrent.RejectedExecutionException;
 import lombok.extern.slf4j.Slf4j;
 
 /**
  * 内置外部多语言插件前置执行工厂（{@code ext-plugin-pre-req}）：
  * 通过 RVRP v1 二进制帧 RPC 协议调用外部 Rust / Python / Go / C++ Runner，
  * 支持请求头改写、URI 改写、响应头改写、短路拦截以及故障降级策略。
+ *
+ * <p>并发与热路径保障：
+ * <ul>
+ *   <li>编译期预序列化静态 {@code conf} 片段，热路径直接流式编码请求帧（跳过全量头 Map 拷贝）；</li>
+ *   <li>异步 RPC 回调强制切回客户端通道所在 {@link EventLoop} 执行头改写、短路写回与后续链路恢复，
+ *       彻底杜绝工作线程跨线程修改 Netty {@link HttpHeaders} 与 {@link GatewayRequestContext}。</li>
+ * </ul>
  */
 @Slf4j
 public final class ExtPluginPreReqFactory implements RoutePluginFactory {
@@ -76,6 +87,12 @@ public final class ExtPluginPreReqFactory implements RoutePluginFactory {
         ExtPluginEndpoint endpoint = ExtPluginEndpoint.parse(socketRaw);
 
         List<ExtPluginConf> compiledConf = compileConf(config);
+        byte[] precompiledConfPrefix;
+        try {
+            precompiledConfPrefix = ExtPluginProtocol.precompileConfPrefix(compiledConf);
+        } catch (ExtPluginProtocolException ex) {
+            throw new IllegalArgumentException("配置项 'conf' 序列化失败: " + ex.getMessage(), ex);
+        }
 
         int timeoutMillis = Checks.inRange(
                 PluginConfigReader.intValue(config, "timeoutMillis", DEFAULT_TIMEOUT_MILLIS),
@@ -94,7 +111,7 @@ public final class ExtPluginPreReqFactory implements RoutePluginFactory {
         boolean allowDegradation = PluginConfigReader.boolValue(config, "allowDegradation", false);
 
         ExtPluginClient client = new ExtPluginClient(endpoint, timeoutMillis, poolSize);
-        return new ExtPluginPreReqPlugin(client, compiledConf, allowDegradation);
+        return new ExtPluginPreReqPlugin(client, precompiledConfPrefix, allowDegradation);
     }
 
     private static List<ExtPluginConf> compileConf(Map<String, Object> config) {
@@ -150,15 +167,15 @@ public final class ExtPluginPreReqFactory implements RoutePluginFactory {
     private static final class ExtPluginPreReqPlugin implements RoutePlugin {
 
         private final ExtPluginClient client;
-        private final List<ExtPluginConf> conf;
+        private final byte[] precompiledConfPrefix;
         private final boolean allowDegradation;
 
         private ExtPluginPreReqPlugin(
                 ExtPluginClient client,
-                List<ExtPluginConf> conf,
+                byte[] precompiledConfPrefix,
                 boolean allowDegradation) {
             this.client = client;
-            this.conf = conf;
+            this.precompiledConfPrefix = precompiledConfPrefix;
             this.allowDegradation = allowDegradation;
         }
 
@@ -167,27 +184,76 @@ public final class ExtPluginPreReqFactory implements RoutePluginFactory {
             if (context.isCompleted()) {
                 return CompletableFuture.completedFuture(null);
             }
-            ExtPluginRequest request = new ExtPluginRequest(
-                    conf,
-                    context.requestMethod(),
-                    context.requestPath(),
-                    context.requestUri(),
-                    context.clientIp(),
-                    extractHeaders(context));
+            HttpHeaders nettyHeaders = (context instanceof GatewayRequestContext gatewayContext
+                    && gatewayContext.getRequest() != null)
+                    ? gatewayContext.getRequest().headers()
+                    : null;
+            ByteBuffer requestFrame;
+            try {
+                requestFrame = ExtPluginProtocol.encodeRequestFrame(
+                        precompiledConfPrefix,
+                        context.requestMethod(),
+                        context.requestPath(),
+                        context.requestUri(),
+                        context.clientIp(),
+                        nettyHeaders);
+            } catch (ExtPluginProtocolException ex) {
+                return handleFailure(context, chain, ex);
+            }
 
-            return client.callAsync(request)
-                    .handle((response, error) -> {
-                        if (error != null) {
-                            return handleFailure(context, chain, error);
-                        }
-                        return applyResponse(context, chain, response);
-                    })
-                    .thenCompose(Function.identity());
+            EventLoop eventLoop = resolveEventLoop(context);
+            CompletableFuture<Void> result = new CompletableFuture<>();
+            client.callAsyncFrame(requestFrame).whenComplete((response, error) -> {
+                if (eventLoop != null && !eventLoop.inEventLoop()) {
+                    try {
+                        eventLoop.execute(() -> completeOnTargetThread(context, chain, response, error, result));
+                    } catch (RejectedExecutionException rejected) {
+                        result.completeExceptionally(rejected);
+                    }
+                } else {
+                    completeOnTargetThread(context, chain, response, error, result);
+                }
+            });
+            return result;
         }
 
         @Override
         public void close() {
             client.close();
+        }
+
+        private void completeOnTargetThread(
+                RequestContext context,
+                FilterChain chain,
+                ExtPluginResponse response,
+                Throwable error,
+                CompletableFuture<Void> result) {
+            if (context.isCompleted()) {
+                result.complete(null);
+                return;
+            }
+            try {
+                CompletableFuture<Void> next = error != null
+                        ? handleFailure(context, chain, error)
+                        : applyResponse(context, chain, response);
+                if (next == null) {
+                    result.complete(null);
+                    return;
+                }
+                if (next.isDone() && !next.isCompletedExceptionally()) {
+                    result.complete(null);
+                    return;
+                }
+                next.whenComplete((ignored, nextError) -> {
+                    if (nextError != null) {
+                        result.completeExceptionally(nextError);
+                    } else {
+                        result.complete(null);
+                    }
+                });
+            } catch (Throwable ex) {
+                result.completeExceptionally(ex);
+            }
         }
 
         private CompletableFuture<Void> handleFailure(
@@ -246,19 +312,14 @@ public final class ExtPluginPreReqFactory implements RoutePluginFactory {
             return chain.doFilter(context);
         }
 
-        private static Map<String, String> extractHeaders(RequestContext context) {
-            if (context instanceof GatewayRequestContext gatewayContext && gatewayContext.getRequest() != null) {
-                HttpHeaders httpHeaders = gatewayContext.getRequest().headers();
-                if (httpHeaders.isEmpty()) {
-                    return Map.of();
+        private static EventLoop resolveEventLoop(RequestContext context) {
+            if (context instanceof GatewayRequestContext gatewayContext) {
+                ChannelHandlerContext chc = gatewayContext.getChannelContext();
+                if (chc != null && chc.channel() != null) {
+                    return chc.channel().eventLoop();
                 }
-                Map<String, String> headers = new LinkedHashMap<>(httpHeaders.size());
-                for (Map.Entry<String, String> entry : httpHeaders) {
-                    headers.merge(entry.getKey(), entry.getValue(), (existing, added) -> existing + ", " + added);
-                }
-                return headers;
             }
-            return Map.of();
+            return null;
         }
 
         private static Throwable unwrap(Throwable error) {

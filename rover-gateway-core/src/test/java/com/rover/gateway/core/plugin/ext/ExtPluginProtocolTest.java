@@ -7,8 +7,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.gateway.core.plugin.builtin.ExtPluginPreReqFactory;
+import io.netty.handler.codec.http.DefaultHttpHeaders;
+import io.netty.handler.codec.http.HttpHeaders;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -241,6 +245,119 @@ class ExtPluginProtocolTest {
                 assertFalse(response.isStop());
                 assertEquals("ok", response.setHeaders().get("X-Drip"));
                 assertNull(response.rewriteUri());
+            }
+            serverThread.join(2_000);
+        }
+    }
+
+    @Test
+    void precompiledConfDirectFrameEncodingMatchesJsonSchemaAndMergesDuplicateHeaders() throws Exception {
+        byte[] confPrefix = ExtPluginProtocol.precompileConfPrefix(List.of(
+                new ExtPluginConf("py-tag", Map.of("tag", "v\"1\\test", "nested", Map.of("k", "中文🚀")))));
+        HttpHeaders httpHeaders = new DefaultHttpHeaders();
+        httpHeaders.add("Host", "api.example.com");
+        httpHeaders.add("X-Trace", "hop-1");
+        httpHeaders.add("X-Trace", "hop-2");
+        httpHeaders.add("X-Quote", "a\"b\\c\td");
+
+        ByteBuffer frame = ExtPluginProtocol.encodeRequestFrame(
+                confPrefix,
+                "POST",
+                "/api/v1/中文",
+                "/api/v1/中文?q=a\"b",
+                "10.0.0.9",
+                httpHeaders);
+
+        ExtPluginProtocol.FrameHeader header = ExtPluginProtocol.decodeHeader(
+                frame.slice(0, ExtPluginProtocol.HEADER_BYTES));
+        assertEquals(ExtPluginProtocol.TYPE_REQ_CALL, header.type());
+        assertEquals(frame.remaining() - ExtPluginProtocol.HEADER_BYTES, header.payloadLength());
+
+        byte[] payload = new byte[header.payloadLength()];
+        frame.position(ExtPluginProtocol.HEADER_BYTES);
+        frame.get(payload);
+
+        JsonNode root = new ObjectMapper().readTree(payload);
+        assertEquals("py-tag", root.get("conf").get(0).get("name").asText());
+        assertEquals("v\"1\\test", root.get("conf").get(0).get("value").get("tag").asText());
+        assertEquals("中文🚀", root.get("conf").get(0).get("value").get("nested").get("k").asText());
+        assertEquals("POST", root.get("method").asText());
+        assertEquals("/api/v1/中文", root.get("path").asText());
+        assertEquals("/api/v1/中文?q=a\"b", root.get("uri").asText());
+        assertEquals("10.0.0.9", root.get("clientIp").asText());
+        assertEquals("api.example.com", root.get("headers").get("Host").asText());
+        assertEquals("hop-1, hop-2", root.get("headers").get("X-Trace").asText());
+        assertEquals("a\"b\\c\td", root.get("headers").get("X-Quote").asText());
+    }
+
+    @Test
+    void streamingResponseDecoderHandlesOutOfOrderFieldsAndLargeFrames() throws Exception {
+        // 字段顺序任意（action 在最后）且包含未知扩展字段时流式解码器必须 100% 兼容
+        String outOfOrder = """
+                {
+                  "setHeaders": {"X-One": "1", "X-Two": "2"},
+                  "removeHeaders": ["X-Old"],
+                  "extraUnknown": {"nested": [1, 2, 3]},
+                  "action": "CONTINUE"
+                }
+                """;
+        ExtPluginResponse decoded = ExtPluginProtocol.decodeResponse(outOfOrder.getBytes(StandardCharsets.UTF_8));
+        assertFalse(decoded.isStop());
+        assertEquals(Map.of("X-One", "1", "X-Two", "2"), decoded.setHeaders());
+        assertEquals(List.of("X-Old"), decoded.removeHeaders());
+
+        // ERROR 帧解析优先取 message，回退 error 与纯文本
+        assertEquals("boom", ExtPluginProtocol.decodeErrorMessage("{\"error\":\"e\",\"message\":\"boom\"}"
+                .getBytes(StandardCharsets.UTF_8)));
+        assertEquals("fallback-err", ExtPluginProtocol.decodeErrorMessage("{\"error\":\"fallback-err\"}"
+                .getBytes(StandardCharsets.UTF_8)));
+        assertEquals("plain-text-error", ExtPluginProtocol.decodeErrorMessage("plain-text-error"
+                .getBytes(StandardCharsets.UTF_8)));
+
+        // > 4KiB 响应载荷经连接池大帧路径完整重装与连接复用
+        String largeVal = "v".repeat(6_000);
+        byte[] largeRespJson = ("{\"action\":\"continue\",\"setHeaders\":{\"X-Large\":\"" + largeVal + "\"}}")
+                .getBytes(StandardCharsets.UTF_8);
+        ByteBuffer largeFrameBuf = ExtPluginProtocol.encodeFrame(ExtPluginProtocol.TYPE_RESP_CALL, largeRespJson);
+        byte[] largeFrame = new byte[largeFrameBuf.remaining()];
+        largeFrameBuf.get(largeFrame);
+
+        byte[] smallRespJson = "{\"action\":\"continue\",\"setHeaders\":{\"X-Small\":\"ok\"}}"
+                .getBytes(StandardCharsets.UTF_8);
+        ByteBuffer smallFrameBuf = ExtPluginProtocol.encodeFrame(ExtPluginProtocol.TYPE_RESP_CALL, smallRespJson);
+        byte[] smallFrame = new byte[smallFrameBuf.remaining()];
+        smallFrameBuf.get(smallFrame);
+
+        try (ServerSocket server = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
+            Thread serverThread = new Thread(() -> {
+                try (Socket client = server.accept()) {
+                    InputStream in = client.getInputStream();
+                    OutputStream out = client.getOutputStream();
+                    for (byte[] reply : List.of(largeFrame, smallFrame)) {
+                        byte[] reqHeader = in.readNBytes(ExtPluginProtocol.HEADER_BYTES);
+                        int len = ByteBuffer.wrap(reqHeader).order(ByteOrder.BIG_ENDIAN).getInt(6);
+                        in.readNBytes(len);
+                        out.write(reply);
+                        out.flush();
+                    }
+                } catch (Exception ignored) {
+                    // 测试结束
+                }
+            });
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            ExtPluginEndpoint endpoint = ExtPluginEndpoint.parse("tcp://127.0.0.1:" + server.getLocalPort());
+            try (ExtPluginClient client = new ExtPluginClient(endpoint, 2_000, 1)) {
+                ExtPluginRequest req = new ExtPluginRequest(
+                        List.of(new ExtPluginConf("large", Map.of())),
+                        "GET", "/large", "/large", "127.0.0.1", Map.of());
+                ExtPluginResponse r1 = client.call(req);
+                assertEquals(largeVal, r1.setHeaders().get("X-Large"));
+
+                ExtPluginResponse r2 = client.call(req);
+                assertEquals("ok", r2.setHeaders().get("X-Small"));
+                assertEquals(1, client.transportPool().totalCreatedConnections());
             }
             serverThread.join(2_000);
         }

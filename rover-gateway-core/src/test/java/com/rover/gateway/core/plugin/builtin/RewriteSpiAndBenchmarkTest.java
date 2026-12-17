@@ -9,11 +9,16 @@ import com.rover.common.spi.plugin.ResponseHeaderOp;
 import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.common.spi.plugin.RoutePluginFactory;
+import com.rover.gateway.core.filter.GatewayRequestContext;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpVersion;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
+import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
 
 /** 验证 header-rewrite、response-rewrite、SPI 自动发现以及 10 万次热路径性能基线。 */
@@ -68,6 +73,22 @@ class RewriteSpiAndBenchmarkTest {
         StubRequestContext unmatched = new StubRequestContext().uri("/health");
         regexPlugin.execute(unmatched, unmatched.trackingChain()).join();
         assertEquals("/health", unmatched.requestUri());
+
+        // Netty GatewayRequestContext 快路径（AsciiString 头名/头值）等价验证
+        DefaultFullHttpRequest nettyReq = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.GET, "/api/v1/orders?page=3");
+        try {
+            nettyReq.headers().set("X-Secret", "drop-me");
+            nettyReq.headers().set("X-Tag", "v1");
+            GatewayRequestContext gwCtx = new GatewayRequestContext(null, nettyReq, "/api/v1/orders");
+            prefixPlugin.execute(gwCtx, c -> CompletableFuture.completedFuture(null)).join();
+            assertEquals("prod", nettyReq.headers().get("X-Env"));
+            assertEquals(List.of("v1", "v2"), nettyReq.headers().getAll("X-Tag"));
+            assertNull(nettyReq.headers().get("X-Secret"));
+            assertEquals("/v2/orders?page=3", gwCtx.requestUri());
+        } finally {
+            nettyReq.release();
+        }
     }
 
     @Test

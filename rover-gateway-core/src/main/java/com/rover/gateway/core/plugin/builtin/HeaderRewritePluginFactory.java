@@ -8,6 +8,9 @@ import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.common.spi.plugin.RoutePluginFactory;
 import com.rover.common.util.Checks;
+import com.rover.gateway.core.filter.GatewayRequestContext;
+import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.util.AsciiString;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -20,8 +23,8 @@ import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
- * 内置请求头与 URI 改写插件（{@code header-rewrite}）：编译期预打包为不可变数组与预编译正则，
- * 热路径顺序遍历数组改写请求头与转发 URI，零 Map 迭代器开销。
+ * 内置请求头与 URI 改写插件（{@code header-rewrite}）：编译期预打包为不可变 {@link AsciiString} 数组与预编译正则，
+ * 热路径直接复用 Netty {@link HttpHeaders} 缓存哈希改写请求头与转发 URI，零 Map 迭代器与冗余字符串分配。
  */
 public final class HeaderRewritePluginFactory implements RoutePluginFactory {
 
@@ -29,6 +32,8 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
     public static final int DEFAULT_PRIORITY = 400;
 
     private static final String[] EMPTY_STRINGS = new String[0];
+    private static final AsciiString[] EMPTY_ASCII = new AsciiString[0];
+    private static final CharSequence[] EMPTY_CHAR_SEQUENCES = new CharSequence[0];
     private static final PluginMetadata METADATA = PluginMetadata.of(
             NAME,
             DEFAULT_PRIORITY,
@@ -58,13 +63,13 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
 
         HeaderPairs setPairs = compilePairs(setMap, "set");
         HeaderPairs addPairs = compilePairs(addMap, "add");
-        String[] removeNames = compileRemovals(removeList);
+        RemovalHeaders removeHeaders = compileRemovals(removeList);
         PrefixRule prefixRule = parseUriPrefix(config);
         RegexRule regexRule = parseRegexUri(config);
 
         if (setPairs.names.length == 0
                 && addPairs.names.length == 0
-                && removeNames.length == 0
+                && removeHeaders.names.length == 0
                 && prefixRule == null
                 && regexRule == null) {
             return (context, chain) -> chain.doFilter(context);
@@ -72,9 +77,14 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
         return new HeaderRewritePlugin(
                 setPairs.names,
                 setPairs.values,
+                setPairs.asciiNames,
+                setPairs.compiledValues,
                 addPairs.names,
                 addPairs.values,
-                removeNames,
+                addPairs.asciiNames,
+                addPairs.compiledValues,
+                removeHeaders.names,
+                removeHeaders.asciiNames,
                 prefixRule == null ? null : prefixRule.from,
                 prefixRule == null ? null : prefixRule.to,
                 regexRule == null ? null : regexRule.pattern,
@@ -83,28 +93,48 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
 
     private static HeaderPairs compilePairs(Map<String, String> source, String field) {
         if (source.isEmpty()) {
-            return new HeaderPairs(EMPTY_STRINGS, EMPTY_STRINGS);
+            return new HeaderPairs(EMPTY_STRINGS, EMPTY_STRINGS, EMPTY_ASCII, EMPTY_CHAR_SEQUENCES);
         }
-        String[] names = new String[source.size()];
-        String[] values = new String[source.size()];
+        int size = source.size();
+        String[] names = new String[size];
+        String[] values = new String[size];
+        AsciiString[] asciiNames = new AsciiString[size];
+        CharSequence[] compiledValues = new CharSequence[size];
         int idx = 0;
         for (Map.Entry<String, String> entry : source.entrySet()) {
-            names[idx] = BuiltinPluginSupport.validateHeaderName(entry.getKey(), field);
-            values[idx] = BuiltinPluginSupport.validateHeaderValue(entry.getValue(), field);
+            String name = BuiltinPluginSupport.validateHeaderName(entry.getKey(), field);
+            String value = BuiltinPluginSupport.validateHeaderValue(entry.getValue(), field);
+            names[idx] = name;
+            values[idx] = value;
+            asciiNames[idx] = AsciiString.cached(name);
+            compiledValues[idx] = toCompiledHeaderValue(value);
             idx++;
         }
-        return new HeaderPairs(names, values);
+        return new HeaderPairs(names, values, asciiNames, compiledValues);
     }
 
-    private static String[] compileRemovals(List<String> removeList) {
+    private static RemovalHeaders compileRemovals(List<String> removeList) {
         if (removeList.isEmpty()) {
-            return EMPTY_STRINGS;
+            return new RemovalHeaders(EMPTY_STRINGS, EMPTY_ASCII);
         }
-        String[] names = new String[removeList.size()];
-        for (int i = 0; i < removeList.size(); i++) {
-            names[i] = BuiltinPluginSupport.validateHeaderName(removeList.get(i), "remove");
+        int size = removeList.size();
+        String[] names = new String[size];
+        AsciiString[] asciiNames = new AsciiString[size];
+        for (int i = 0; i < size; i++) {
+            String name = BuiltinPluginSupport.validateHeaderName(removeList.get(i), "remove");
+            names[i] = name;
+            asciiNames[i] = AsciiString.cached(name);
         }
-        return names;
+        return new RemovalHeaders(names, asciiNames);
+    }
+
+    private static CharSequence toCompiledHeaderValue(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            if (value.charAt(i) >= 0x80) {
+                return value;
+            }
+        }
+        return AsciiString.cached(value);
     }
 
     private static PrefixRule parseUriPrefix(Map<String, Object> config) {
@@ -289,7 +319,14 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
         return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
     }
 
-    private record HeaderPairs(String[] names, String[] values) {
+    private record HeaderPairs(
+            String[] names,
+            String[] values,
+            AsciiString[] asciiNames,
+            CharSequence[] compiledValues) {
+    }
+
+    private record RemovalHeaders(String[] names, AsciiString[] asciiNames) {
     }
 
     private record PrefixRule(String from, String to) {
@@ -302,9 +339,14 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
 
         private final String[] setNames;
         private final String[] setValues;
+        private final AsciiString[] setNamesAscii;
+        private final CharSequence[] setValuesCompiled;
         private final String[] addNames;
         private final String[] addValues;
+        private final AsciiString[] addNamesAscii;
+        private final CharSequence[] addValuesCompiled;
         private final String[] removeNames;
+        private final AsciiString[] removeNamesAscii;
         private final String uriPrefixFrom;
         private final String uriPrefixTo;
         private final Pattern regexPattern;
@@ -313,18 +355,28 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
         private HeaderRewritePlugin(
                 String[] setNames,
                 String[] setValues,
+                AsciiString[] setNamesAscii,
+                CharSequence[] setValuesCompiled,
                 String[] addNames,
                 String[] addValues,
+                AsciiString[] addNamesAscii,
+                CharSequence[] addValuesCompiled,
                 String[] removeNames,
+                AsciiString[] removeNamesAscii,
                 String uriPrefixFrom,
                 String uriPrefixTo,
                 Pattern regexPattern,
                 String regexReplacement) {
             this.setNames = setNames;
             this.setValues = setValues;
+            this.setNamesAscii = setNamesAscii;
+            this.setValuesCompiled = setValuesCompiled;
             this.addNames = addNames;
             this.addValues = addValues;
+            this.addNamesAscii = addNamesAscii;
+            this.addValuesCompiled = addValuesCompiled;
             this.removeNames = removeNames;
+            this.removeNamesAscii = removeNamesAscii;
             this.uriPrefixFrom = uriPrefixFrom;
             this.uriPrefixTo = uriPrefixTo;
             this.regexPattern = regexPattern;
@@ -333,14 +385,27 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
 
         @Override
         public CompletableFuture<Void> execute(RequestContext context, FilterChain chain) {
-            for (int i = 0; i < setNames.length; i++) {
-                context.setRequestHeader(setNames[i], setValues[i]);
-            }
-            for (int i = 0; i < addNames.length; i++) {
-                context.addRequestHeader(addNames[i], addValues[i]);
-            }
-            for (int i = 0; i < removeNames.length; i++) {
-                context.removeRequestHeader(removeNames[i]);
+            if (context instanceof GatewayRequestContext gatewayContext && gatewayContext.getRequest() != null) {
+                HttpHeaders headers = gatewayContext.getRequest().headers();
+                for (int i = 0; i < setNamesAscii.length; i++) {
+                    headers.set(setNamesAscii[i], setValuesCompiled[i]);
+                }
+                for (int i = 0; i < addNamesAscii.length; i++) {
+                    headers.add(addNamesAscii[i], addValuesCompiled[i]);
+                }
+                for (int i = 0; i < removeNamesAscii.length; i++) {
+                    headers.remove(removeNamesAscii[i]);
+                }
+            } else {
+                for (int i = 0; i < setNames.length; i++) {
+                    context.setRequestHeader(setNames[i], setValues[i]);
+                }
+                for (int i = 0; i < addNames.length; i++) {
+                    context.addRequestHeader(addNames[i], addValues[i]);
+                }
+                for (int i = 0; i < removeNames.length; i++) {
+                    context.removeRequestHeader(removeNames[i]);
+                }
             }
             if (uriPrefixFrom != null || regexPattern != null) {
                 rewriteUriIfMatched(context);
@@ -354,19 +419,20 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
                 return;
             }
             int queryIdx = uri.indexOf('?');
+            if (regexPattern == null) {
+                rewritePrefixOnly(context, uri, queryIdx);
+                return;
+            }
             String path = queryIdx >= 0 ? uri.substring(0, queryIdx) : uri;
-            String query = queryIdx >= 0 ? uri.substring(queryIdx) : "";
             boolean changed = false;
             if (uriPrefixFrom != null && path.startsWith(uriPrefixFrom)) {
                 path = uriPrefixTo + path.substring(uriPrefixFrom.length());
                 changed = true;
             }
-            if (regexPattern != null) {
-                Matcher matcher = regexPattern.matcher(path);
-                if (matcher.find()) {
-                    path = matcher.replaceFirst(regexReplacement);
-                    changed = true;
-                }
+            Matcher matcher = regexPattern.matcher(path);
+            if (matcher.find()) {
+                path = matcher.replaceFirst(regexReplacement);
+                changed = true;
             }
             if (!changed) {
                 return;
@@ -374,7 +440,24 @@ public final class HeaderRewritePluginFactory implements RoutePluginFactory {
             if (path.isEmpty()) {
                 path = "/";
             }
-            String rewritten = query.isEmpty() ? path : path + query;
+            String rewritten = queryIdx >= 0 ? path + uri.substring(queryIdx) : path;
+            if (!BuiltinPluginSupport.containsLineBreakOrNull(rewritten)) {
+                context.setRequestUri(rewritten);
+            }
+        }
+
+        private void rewritePrefixOnly(RequestContext context, String uri, int queryIdx) {
+            int pathLen = queryIdx >= 0 ? queryIdx : uri.length();
+            int fromLen = uriPrefixFrom.length();
+            if (pathLen < fromLen || !uri.startsWith(uriPrefixFrom)) {
+                return;
+            }
+            String rewritten;
+            if (uriPrefixTo.isEmpty() && pathLen == fromLen) {
+                rewritten = queryIdx >= 0 ? "/" + uri.substring(queryIdx) : "/";
+            } else {
+                rewritten = uriPrefixTo + uri.substring(fromLen);
+            }
             if (!BuiltinPluginSupport.containsLineBreakOrNull(rewritten)) {
                 context.setRequestUri(rewritten);
             }

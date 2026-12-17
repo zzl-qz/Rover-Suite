@@ -17,7 +17,6 @@ import os
 import signal
 import socket
 import struct
-import sys
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -26,6 +25,8 @@ VERSION_1 = 1
 HEADER_STRUCT = struct.Struct(">4sBBI")
 HEADER_BYTES = HEADER_STRUCT.size
 MAX_FRAME_BYTES = 1024 * 1024
+READ_BUFFER_BYTES = 4096
+COMPACT_SEPARATORS = (",", ":")
 
 TYPE_REQ_CALL = 1
 TYPE_RESP_CALL = 2
@@ -89,12 +90,12 @@ class RequestContext:
     def header(self, name: str) -> Optional[str]:
         """Case-insensitive request header lookup reflecting mutations by prior plugins."""
         target = name.lower()
-        for k, v in reversed(list(self._set_headers.items())):
+        for k, v in reversed(self._set_headers.items()):
             if k.lower() == target:
                 return v
         if any(removed.lower() == target for removed in self._remove_headers):
             return None
-        for k, v in reversed(list(self.headers.items())):
+        for k, v in reversed(self.headers.items()):
             if k.lower() == target:
                 return v
         return None
@@ -162,21 +163,96 @@ class RequestContext:
 PluginFunc = Callable[[RequestContext, Any], Optional[StopResponse]]
 
 
+class BufferedFrameReader:
+    """Persistent buffered RVRP v1 frame reader using recv_into to coalesce header+body reads."""
+
+    def __init__(self, conn: socket.socket, buffer_size: int = READ_BUFFER_BYTES) -> None:
+        self._conn = conn
+        self._buf = bytearray(max(buffer_size, HEADER_BYTES))
+        self._view = memoryview(self._buf)
+        self._pos = 0
+        self._end = 0
+
+    def _fill_at_least(self, required: int, allow_clean_eof: bool = False) -> bool:
+        while self._end - self._pos < required:
+            if self._pos > 0:
+                remaining = self._end - self._pos
+                if remaining > 0:
+                    self._buf[:remaining] = self._buf[self._pos : self._end]
+                self._pos = 0
+                self._end = remaining
+            nread = self._conn.recv_into(self._view[self._end :])
+            if nread == 0:
+                if allow_clean_eof and self._end == 0:
+                    return False
+                raise EOFError("unexpected EOF while reading RVRP frame")
+            self._end += nread
+        return True
+
+    def read_frame(self) -> Optional[Tuple[int, bytes]]:
+        """Read one RVRP v1 frame from the buffered stream. Returns None on clean EOF."""
+        if not self._fill_at_least(HEADER_BYTES, allow_clean_eof=True):
+            return None
+        magic, version, msg_type, payload_len = HEADER_STRUCT.unpack_from(self._buf, self._pos)
+        self._pos += HEADER_BYTES
+        if magic != MAGIC:
+            raise ProtocolError("invalid RVRP magic bytes")
+        if version != VERSION_1:
+            raise ProtocolError(f"unsupported RVRP version: {version}")
+        if payload_len > MAX_FRAME_BYTES:
+            raise ProtocolError(
+                f"RVRP payload length {payload_len} exceeds max {MAX_FRAME_BYTES}"
+            )
+        if payload_len == 0:
+            if self._pos == self._end:
+                self._pos = 0
+                self._end = 0
+            return msg_type, b""
+
+        if payload_len <= len(self._buf):
+            self._fill_at_least(payload_len, allow_clean_eof=False)
+            payload = bytes(self._view[self._pos : self._pos + payload_len])
+            self._pos += payload_len
+            if self._pos == self._end:
+                self._pos = 0
+                self._end = 0
+            return msg_type, payload
+
+        out = bytearray(payload_len)
+        out_view = memoryview(out)
+        avail = self._end - self._pos
+        offset = 0
+        if avail > 0:
+            take = min(avail, payload_len)
+            out_view[:take] = self._view[self._pos : self._pos + take]
+            self._pos += take
+            offset = take
+            if self._pos == self._end:
+                self._pos = 0
+                self._end = 0
+        while offset < payload_len:
+            nread = self._conn.recv_into(out_view[offset:])
+            if nread == 0:
+                raise EOFError("unexpected EOF while reading RVRP frame")
+            offset += nread
+        return msg_type, bytes(out)
+
+
 def recv_exact(conn: socket.socket, size: int, allow_clean_eof: bool = False) -> Optional[bytes]:
-    """Read exact `size` bytes from a blocking socket; handles partial reads cleanly."""
+    """Read exact `size` bytes from a blocking socket using recv_into; handles partial reads cleanly."""
     if size == 0:
         return b""
-    chunks: List[bytes] = []
-    remaining = size
-    while remaining > 0:
-        chunk = conn.recv(remaining)
-        if not chunk:
-            if allow_clean_eof and not chunks:
+    buf = bytearray(size)
+    view = memoryview(buf)
+    received = 0
+    while received < size:
+        nread = conn.recv_into(view[received:])
+        if nread == 0:
+            if allow_clean_eof and received == 0:
                 return None
             raise EOFError("unexpected EOF while reading RVRP frame")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
+        received += nread
+    return bytes(buf)
 
 
 def read_frame(conn: socket.socket) -> Optional[Tuple[int, bytes]]:
@@ -251,7 +327,7 @@ class RoverRunner:
         if msg_type != TYPE_REQ_CALL:
             return TYPE_ERROR, self._encode_error(f"unsupported message type: {msg_type}")
         try:
-            req = json.loads(payload.decode("utf-8"))
+            req = json.loads(payload)
             if not isinstance(req, dict):
                 raise ValueError("REQ_CALL payload must be a JSON object")
             conf_list = req.get("conf")
@@ -271,17 +347,26 @@ class RoverRunner:
                 returned = handler(ctx, conf_val)
                 stop_resp = returned if isinstance(returned, StopResponse) else ctx.stopped
                 if stop_resp is not None:
-                    body = json.dumps(stop_resp.to_dict(), ensure_ascii=False).encode("utf-8")
+                    body = json.dumps(
+                        stop_resp.to_dict(),
+                        ensure_ascii=False,
+                        separators=COMPACT_SEPARATORS,
+                    ).encode("utf-8")
                     return TYPE_RESP_CALL, body
-            body = json.dumps(ctx.to_continue_dict(), ensure_ascii=False).encode("utf-8")
+            body = json.dumps(
+                ctx.to_continue_dict(),
+                ensure_ascii=False,
+                separators=COMPACT_SEPARATORS,
+            ).encode("utf-8")
             return TYPE_RESP_CALL, body
         except Exception as exc:
             return TYPE_ERROR, self._encode_error(str(exc))
 
     def _handle_connection(self, conn: socket.socket) -> None:
+        reader = BufferedFrameReader(conn)
         try:
             while True:
-                frame = read_frame(conn)
+                frame = reader.read_frame()
                 if frame is None:
                     return
                 msg_type, payload = frame
@@ -364,7 +449,11 @@ class RoverRunner:
 
     @staticmethod
     def _encode_error(message: str) -> bytes:
-        return json.dumps({"message": message}, ensure_ascii=False).encode("utf-8")
+        return json.dumps(
+            {"message": message},
+            ensure_ascii=False,
+            separators=COMPACT_SEPARATORS,
+        ).encode("utf-8")
 
 
 def build_arg_parser(default_socket: str = "unix:///tmp/rover-py.sock") -> argparse.ArgumentParser:

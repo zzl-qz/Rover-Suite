@@ -20,6 +20,7 @@ from rover_runner import (
     TYPE_REQ_CALL,
     TYPE_RESP_CALL,
     VERSION_1,
+    BufferedFrameReader,
     ProtocolError,
     read_frame,
     write_frame,
@@ -128,9 +129,48 @@ class PythonRunnerTest(unittest.TestCase):
             body = json.loads(reply[1].decode("utf-8"))
             self.assertEqual(body["setHeaders"]["X-Py-Guard"], "passed")
             self.assertEqual(body["setHeaders"]["X-Py-Tag"], "t1")
+            # Compact JSON omits spaces after ':' and ','
+            self.assertNotIn(b": ", reply[1])
+            self.assertNotIn(b", ", reply[1])
         finally:
             left.close()
             server.join(timeout=2)
+
+    def test_buffered_frame_reader_coalesced_fragmented_and_large_frames(self) -> None:
+        left, right = socket.socketpair()
+        try:
+            reader = BufferedFrameReader(right, buffer_size=64)
+
+            # 1. Two frames coalesced in one write
+            f1 = HEADER_STRUCT.pack(MAGIC, VERSION_1, TYPE_PING, 0)
+            p2 = b'{"action":"continue"}'
+            f2 = HEADER_STRUCT.pack(MAGIC, VERSION_1, TYPE_RESP_CALL, len(p2)) + p2
+            left.sendall(f1 + f2)
+            self.assertEqual(reader.read_frame(), (TYPE_PING, b""))
+            self.assertEqual(reader.read_frame(), (TYPE_RESP_CALL, p2))
+
+            # 2. Large frame exceeding internal buffer size sent in chunks
+            large_payload = b"x" * 1024
+            large_frame = (
+                HEADER_STRUCT.pack(MAGIC, VERSION_1, TYPE_REQ_CALL, len(large_payload))
+                + large_payload
+            )
+
+            def _drip() -> None:
+                for i in range(0, len(large_frame), 17):
+                    left.sendall(large_frame[i : i + 17])
+
+            sender = threading.Thread(target=_drip, daemon=True)
+            sender.start()
+            self.assertEqual(reader.read_frame(), (TYPE_REQ_CALL, large_payload))
+            sender.join(timeout=2)
+
+            # 3. Clean EOF returns None
+            left.close()
+            self.assertIsNone(reader.read_frame())
+        finally:
+            left.close()
+            right.close()
 
 
 if __name__ == "__main__":

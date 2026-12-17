@@ -14,7 +14,10 @@ import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.plugin.builtin.ExtPluginPreReqFactory;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.DefaultEventLoopGroup;
+import io.netty.channel.EventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.local.LocalChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
@@ -450,6 +453,83 @@ class ExtPluginIntegrationTest {
             }
             assertEquals(0, client.transportPool().liveConnectionCount());
             assertEquals(0, client.transportPool().idleCount());
+        }
+    }
+
+    @Test
+    void asyncCallbackSwitchesBackToRealNettyEventLoopUnderHighConcurrencyWithZeroErrors() throws Exception {
+        Path pythonScript = resolveExtRunnersDir().resolve("python-runner/example_plugins.py");
+        try (RunnerProcess proc = startRunner(List.of("python3", pythonScript.toString(), "--socket", "tcp://127.0.0.1:0"))) {
+            RoutePlugin plugin = factory.create(Map.of(
+                    "socket", proc.readySocketUri,
+                    "timeoutMillis", 3_000,
+                    "poolSize", 8,
+                    "conf", List.of(Map.of(
+                            "name", "py-tag",
+                            "value", Map.of(
+                                    "setHeaders", Map.of("X-From-Py", "loop-safe"),
+                                    "rewriteUri", "/v2/loop-ok",
+                                    "setRespHeaders", Map.of("X-Resp-Loop", "ok"))))));
+            EventLoopGroup eventLoopGroup = new DefaultEventLoopGroup(4);
+            int concurrency = 128;
+            List<LocalChannel> channels = new ArrayList<>(concurrency);
+            List<DefaultFullHttpRequest> requests = new ArrayList<>(concurrency);
+            try {
+                List<CompletableFuture<Boolean>> futures = new ArrayList<>(concurrency);
+                for (int i = 0; i < concurrency; i++) {
+                    LocalChannel channel = new LocalChannel();
+                    channel.pipeline().addLast(new ChannelInboundHandlerAdapter());
+                    eventLoopGroup.register(channel).sync();
+                    channels.add(channel);
+
+                    DefaultFullHttpRequest req = new DefaultFullHttpRequest(
+                            HttpVersion.HTTP_1_1,
+                            HttpMethod.GET,
+                            "/v1/item/" + i);
+                    req.headers().set(HttpHeaderNames.HOST, "gateway.local");
+                    req.headers().set("X-Req-Index", Integer.toString(i));
+                    requests.add(req);
+
+                    GatewayRequestContext gwCtx = new GatewayRequestContext(
+                            channel.pipeline().firstContext(),
+                            req,
+                            "/v1/item/" + i);
+
+                    AtomicBoolean ranOnEventLoop = new AtomicBoolean();
+                    CompletableFuture<Boolean> done = new CompletableFuture<>();
+                    channel.eventLoop().execute(() -> plugin.execute(gwCtx, ctx -> {
+                        ranOnEventLoop.set(channel.eventLoop().inEventLoop());
+                        return CompletableFuture.completedFuture(null);
+                    }).whenComplete((ignored, err) -> {
+                        if (err != null) {
+                            done.completeExceptionally(err);
+                            return;
+                        }
+                        boolean ok = ranOnEventLoop.get()
+                                && "loop-safe".equals(gwCtx.requestHeader("X-From-Py"))
+                                && "/v2/loop-ok".equals(gwCtx.requestUri())
+                                && List.of(ResponseHeaderOp.set("X-Resp-Loop", "ok"))
+                                        .equals(gwCtx.responseHeaderOps());
+                        done.complete(ok);
+                    }));
+                    futures.add(done);
+                }
+
+                for (int i = 0; i < concurrency; i++) {
+                    assertTrue(
+                            futures.get(i).get(10, TimeUnit.SECONDS),
+                            "高并发外部插件回调必须在对应客户端 EventLoop 上完成且零错误，index=" + i);
+                }
+            } finally {
+                plugin.close();
+                for (DefaultFullHttpRequest req : requests) {
+                    req.release();
+                }
+                for (LocalChannel ch : channels) {
+                    ch.close().syncUninterruptibly();
+                }
+                eventLoopGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).syncUninterruptibly();
+            }
         }
     }
 

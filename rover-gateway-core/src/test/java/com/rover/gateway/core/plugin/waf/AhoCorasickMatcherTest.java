@@ -106,6 +106,30 @@ class AhoCorasickMatcherTest {
         // 重复归一化模式应自动去重并保留首条规则分类
         assertEquals(1, matcher.ruleCount());
         assertTrue(matcher.stateCount() > 1);
+        assertTrue(matcher.usesCompactTable(), "状态数小于 65536 时应启用紧凑 char[] 转移表");
         assertEquals("sqli:union select", matcher.findFirst("union select").hitLabel());
+    }
+
+    @Test
+    void compactCaseFoldedNoPercentAndPercentPathsAreStrictlyEquivalent() {
+        AhoCorasickMatcher matcher = AhoCorasickMatcher.compile(List.of(
+                WafRule.of("sqli", "union select"),
+                WafRule.of("xss", "<script"),
+                WafRule.of("path-traversal", "../")));
+
+        assertTrue(matcher.usesCompactTable());
+
+        // 无 '%' 快路径与含 '%' 慢路径在大小写、连续空白、+ 空格折叠上必须严格等价
+        assertEquals("union select", matcher.findFirst("id=1 UNION   \t\r\n  SeLeCt * FROM t").pattern());
+        assertEquals("union select", matcher.findFirst("id=1%20UNION%09%0aSeLeCt%20*").pattern());
+        assertEquals("union select",
+                matcher.findFirst("id=1++UNION++SELECT+1", 0, 21, 0, true, true).pattern());
+        assertNull(matcher.findFirst("id=1++UNION++SELECT+1", 0, 21, 0, true, false));
+
+        // 含 '%' 但非有效十六进制时同样正确检测后续大小写攻击串
+        assertEquals("<script", matcher.findFirst("100%ZZ<ScRiPt>alert(1)").pattern());
+        // 非 String CharSequence（StringBuilder）路径等价
+        assertEquals("../", matcher.findFirst(new StringBuilder("/files/..%2fetc/passwd")).pattern());
+        assertEquals("union select", matcher.findFirst(new StringBuilder("id=1 UNION SELECT 1")).pattern());
     }
 }

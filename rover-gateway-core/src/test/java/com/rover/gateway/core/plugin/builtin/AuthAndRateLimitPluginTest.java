@@ -9,6 +9,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.rover.common.json.JsonCodec;
 import com.rover.common.spi.plugin.RoutePlugin;
+import com.rover.gateway.core.filter.GatewayRequestContext;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpVersion;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
@@ -19,6 +23,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
@@ -219,6 +224,86 @@ class AuthAndRateLimitPluginTest {
                 "HmacSHA256",
                 JWT_SECRET);
         assertJwtRejected(plugin, crlfSub);
+    }
+
+    @Test
+    void jwtAuthCacheHitsEvictsExpiredRejectsTamperedAndBoundsCapacity() {
+        JwtAuthPluginFactory factory = new JwtAuthPluginFactory();
+        AtomicLong clock = new AtomicLong(1_700_000_000L);
+        JwtAuthPluginFactory.JwtAuthPlugin plugin = (JwtAuthPluginFactory.JwtAuthPlugin) factory.create(
+                Map.of(
+                        "secret", JWT_SECRET,
+                        "algorithm", "HS256",
+                        "issuer", "rover-auth",
+                        "clockSkewSeconds", 5,
+                        "subjectHeader", "X-User-Id",
+                        "hideCredentials", true),
+                clock::get);
+
+        long exp = clock.get() + 60;
+        long nbf = clock.get() - 10;
+        String validToken = signJwt(
+                Map.of("alg", "HS256", "typ", "JWT"),
+                Map.of("sub", "cached-user", "iss", "rover-auth", "exp", exp, "nbf", nbf),
+                "HmacSHA256",
+                JWT_SECRET);
+
+        // 1. 首次验签未命中缓存，验签通过后写入缓存
+        assertEquals(0, plugin.cachedTokenCount());
+        StubRequestContext first = new StubRequestContext().header("Authorization", "Bearer " + validToken);
+        plugin.execute(first, first.trackingChain()).join();
+        assertTrue(first.chainInvoked());
+        assertEquals(1, plugin.cachedTokenCount());
+        assertEquals("cached-user", first.requestHeader("X-User-Id"));
+        assertNull(first.requestHeader("Authorization"));
+
+        // 2. 二次请求命中缓存（验证 Netty HttpHeaders 快路径与属性/头注入等价性）
+        DefaultFullHttpRequest nettyReq = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/orders");
+        try {
+            nettyReq.headers().set("Authorization", "Bearer " + validToken);
+            GatewayRequestContext gwCtx = new GatewayRequestContext(null, nettyReq, "/orders");
+            plugin.execute(gwCtx, ctx -> java.util.concurrent.CompletableFuture.completedFuture(null)).join();
+            assertEquals("cached-user", gwCtx.getAttribute(JwtAuthPluginFactory.ATTR_SUBJECT));
+            assertEquals("cached-user", nettyReq.headers().get("X-User-Id"));
+            assertNull(nettyReq.headers().get("Authorization"));
+            assertNotNull(gwCtx.getAttribute(JwtAuthPluginFactory.ATTR_CLAIMS));
+        } finally {
+            nettyReq.release();
+        }
+
+        // 3. 篡改任意字节必须拒绝且绝不污染缓存
+        String tampered = validToken.substring(0, validToken.length() - 1)
+                + (validToken.endsWith("A") ? "B" : "A");
+        assertJwtRejected(plugin, tampered);
+        assertEquals(1, plugin.cachedTokenCount());
+
+        // 4. 边界时间 exp + clockSkew - 1 仍放行；到达 exp + clockSkew 立即拒绝并从缓存剔除
+        clock.set(exp + 4);
+        StubRequestContext beforeEdge = new StubRequestContext().header("Authorization", "Bearer " + validToken);
+        plugin.execute(beforeEdge, beforeEdge.trackingChain()).join();
+        assertTrue(beforeEdge.chainInvoked());
+        assertEquals(1, plugin.cachedTokenCount());
+
+        clock.set(exp + 5);
+        assertJwtRejected(plugin, validToken);
+        assertEquals(0, plugin.cachedTokenCount(), "过期令牌命中缓存时必须立即剔除");
+
+        // 5. 缓存容量受有界上限约束，不随不同合法令牌无限膨胀
+        clock.set(1_700_000_000L);
+        int overflowCount = JwtAuthPluginFactory.VERIFIED_TOKEN_CACHE_MAX_SIZE + 64;
+        for (int i = 0; i < overflowCount; i++) {
+            String t = signJwt(
+                    Map.of("alg", "HS256"),
+                    Map.of("sub", "u-" + i, "iss", "rover-auth", "exp", clock.get() + 600),
+                    "HmacSHA256",
+                    JWT_SECRET);
+            StubRequestContext ctx = new StubRequestContext().header("Authorization", "Bearer " + t);
+            plugin.execute(ctx, ctx.trackingChain()).join();
+            assertTrue(ctx.chainInvoked());
+        }
+        assertTrue(
+                plugin.cachedTokenCount() <= JwtAuthPluginFactory.VERIFIED_TOKEN_CACHE_MAX_SIZE,
+                "已验签缓存必须保持有界，实际大小: " + plugin.cachedTokenCount());
     }
 
     @Test

@@ -4,13 +4,17 @@ import com.rover.common.spi.filter.FilterChain;
 import com.rover.common.spi.filter.RequestContext;
 import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.common.util.Checks;
+import com.rover.gateway.core.filter.GatewayRequestContext;
+import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.util.AsciiString;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * 线性时间抗 ReDoS WAF 路由插件运行时实现：
- * 使用预编译的 {@link AhoCorasickMatcher} 在热路径上零分配扫描路径、Query 与目标请求头。
+ * 使用预编译的 {@link AhoCorasickMatcher} 与预编译 Netty {@link AsciiString} 头名数组在热路径上零分配扫描路径、Query 与目标请求头。
  */
 public final class WafPlugin implements RoutePlugin {
 
@@ -27,6 +31,8 @@ public final class WafPlugin implements RoutePlugin {
     private final boolean inspectPath;
     private final boolean inspectQuery;
     private final String[] inspectHeaders;
+    private final AsciiString[] inspectHeadersAscii;
+    private final String[] headerHitFields;
     private final int maxInspectChars;
     private final int status;
     private final String message;
@@ -37,7 +43,17 @@ public final class WafPlugin implements RoutePlugin {
         this.mode = config.mode();
         this.inspectPath = config.inspectPath();
         this.inspectQuery = config.inspectQuery();
-        this.inspectHeaders = config.inspectHeaders().toArray(new String[0]);
+        List<String> headers = config.inspectHeaders();
+        int headerCount = headers.size();
+        this.inspectHeaders = new String[headerCount];
+        this.inspectHeadersAscii = new AsciiString[headerCount];
+        this.headerHitFields = new String[headerCount];
+        for (int i = 0; i < headerCount; i++) {
+            String name = headers.get(i);
+            this.inspectHeaders[i] = name;
+            this.inspectHeadersAscii[i] = AsciiString.cached(name);
+            this.headerHitFields[i] = FIELD_HEADER_PREFIX + name;
+        }
         this.maxInspectChars = config.maxInspectChars();
         this.status = config.status();
         this.message = config.message();
@@ -75,19 +91,41 @@ public final class WafPlugin implements RoutePlugin {
             }
         }
 
-        for (int i = 0; i < inspectHeaders.length; i++) {
-            String headerName = inspectHeaders[i];
-            String headerValue = context.requestHeader(headerName);
-            if (headerValue != null && !headerValue.isEmpty()) {
-                WafRule headerHit = matcher.findFirst(
-                        headerValue,
-                        0,
-                        headerValue.length(),
-                        maxInspectChars,
-                        true,
-                        false);
-                if (headerHit != null) {
-                    return handleHit(context, chain, headerHit, FIELD_HEADER_PREFIX + headerName);
+        if (inspectHeadersAscii.length > 0) {
+            if (context instanceof GatewayRequestContext gatewayContext && gatewayContext.getRequest() != null) {
+                HttpHeaders httpHeaders = gatewayContext.getRequest().headers();
+                if (!httpHeaders.isEmpty()) {
+                    for (int i = 0; i < inspectHeadersAscii.length; i++) {
+                        String headerValue = httpHeaders.get(inspectHeadersAscii[i]);
+                        if (headerValue != null && !headerValue.isEmpty()) {
+                            WafRule headerHit = matcher.findFirst(
+                                    headerValue,
+                                    0,
+                                    headerValue.length(),
+                                    maxInspectChars,
+                                    true,
+                                    false);
+                            if (headerHit != null) {
+                                return handleHit(context, chain, headerHit, headerHitFields[i]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int i = 0; i < inspectHeaders.length; i++) {
+                    String headerValue = context.requestHeader(inspectHeaders[i]);
+                    if (headerValue != null && !headerValue.isEmpty()) {
+                        WafRule headerHit = matcher.findFirst(
+                                headerValue,
+                                0,
+                                headerValue.length(),
+                                maxInspectChars,
+                                true,
+                                false);
+                        if (headerHit != null) {
+                            return handleHit(context, chain, headerHit, headerHitFields[i]);
+                        }
+                    }
                 }
             }
         }

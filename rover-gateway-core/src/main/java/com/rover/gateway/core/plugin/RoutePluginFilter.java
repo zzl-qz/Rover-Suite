@@ -69,7 +69,7 @@ public class RoutePluginFilter implements Filter {
 
         private final CompiledPlugin[] plugins;
         private final FilterChain outerChain;
-        private int index;
+        private volatile int index;
 
         RoutePluginChain(CompiledPlugin[] plugins, FilterChain outerChain) {
             this.plugins = plugins;
@@ -81,10 +81,12 @@ public class RoutePluginFilter implements Filter {
             if (context.isCompleted()) {
                 return CompletableFuture.completedFuture(null);
             }
-            if (index >= plugins.length) {
+            int current = this.index;
+            if (current >= plugins.length) {
                 return outerChain.doFilter(context);
             }
-            RoutePlugin plugin = plugins[index++].instance();
+            this.index = current + 1;
+            RoutePlugin plugin = plugins[current].instance();
             try {
                 return plugin.execute(context, this);
             } catch (Exception err) {

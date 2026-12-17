@@ -12,6 +12,7 @@ import java.nio.channels.ClosedSelectorException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
+import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,8 +27,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>关键设计：
  * <ul>
  *   <li>通过 {@link ArrayBlockingQueue} 缓存空闲连接，并用 {@link Semaphore} 严格限制总连接数上限；</li>
- *   <li>每条连接持有独立非阻塞 {@link SocketChannel} 与 {@link Selector}，以绝对截止时间
- *       {@code deadlineNanos} 精准控制建连、写帧与读帧超时（同时兼容 JDK 17 Unix Socket 与 TCP）；</li>
+ *   <li>每条连接持有独立非阻塞 {@link SocketChannel}、专属 {@link Selector} 与 4 KiB 复用读缓冲，
+ *       稳态下保持 {@link SelectionKey#OP_READ} 消除冗余 {@code epoll_ctl}，单次 {@code read()} 即可
+ *       同时读入 10B 帧头与完整短载荷并直接原位流式解码；</li>
  *   <li>任何超时、EOF 或协议异常立即关闭并驱逐坏连接；复用空闲连接若在收到响应前遇到对端静默关闭，自动重连重试一次；</li>
  *   <li>{@link #close()} 幂等关闭全部空闲与在途连接，防止热更新/停机泄漏文件描述符。</li>
  * </ul>
@@ -35,6 +37,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class ExtPluginTransportPool implements AutoCloseable {
 
     private static final long NANOS_PER_MILLI = 1_000_000L;
+    private static final int READ_BUFFER_BYTES = 4096;
+
+    private static final FrameHandler<ExtPluginProtocol.Frame> RAW_FRAME_HANDLER = (type, buffer, offset, length) -> {
+        byte[] payload = length == 0
+                ? ExtPluginProtocol.EMPTY_PAYLOAD
+                : Arrays.copyOfRange(buffer, offset, offset + length);
+        return new ExtPluginProtocol.Frame(type, payload);
+    };
 
     private final ExtPluginEndpoint endpoint;
     private final int maxPoolSize;
@@ -51,6 +61,12 @@ public final class ExtPluginTransportPool implements AutoCloseable {
         this.permits = new Semaphore(maxPoolSize);
     }
 
+    /** 响应帧原位解码回调：在连接归还前直接消费读缓冲切片，避免额外 payload 数组拷贝。 */
+    @FunctionalInterface
+    interface FrameHandler<T> {
+        T handle(int frameType, byte[] buffer, int offset, int length) throws IOException;
+    }
+
     /**
      * 借用或新建一条连接，完成一次完整的 RVRP 请求-响应帧交换，并在成功后归还连接池。
      *
@@ -62,15 +78,21 @@ public final class ExtPluginTransportPool implements AutoCloseable {
     public ExtPluginProtocol.Frame exchange(int requestType, byte[] payload, long deadlineNanos) throws IOException {
         ensureOpen();
         ByteBuffer requestFrame = ExtPluginProtocol.encodeFrame(requestType, payload);
+        return exchangeFrame(requestFrame, deadlineNanos, RAW_FRAME_HANDLER);
+    }
+
+    /** 直接发送已含 10B 帧头的请求缓冲，并在复用读缓冲上原位解码响应。 */
+    <T> T exchangeFrame(ByteBuffer requestFrame, long deadlineNanos, FrameHandler<T> handler) throws IOException {
+        ensureOpen();
         acquirePermit(deadlineNanos);
         try {
             ensureOpen();
             PooledConnection borrowed = pollHealthyIdle();
             if (borrowed != null) {
-                return exchangeWithStaleRetry(borrowed, requestFrame, deadlineNanos);
+                return exchangeWithStaleRetry(borrowed, requestFrame, deadlineNanos, handler);
             }
             PooledConnection fresh = openConnection(deadlineNanos);
-            return exchangeOnConnection(fresh, requestFrame, deadlineNanos);
+            return exchangeOnConnection(fresh, requestFrame, deadlineNanos, handler);
         } finally {
             permits.release();
         }
@@ -109,15 +131,16 @@ public final class ExtPluginTransportPool implements AutoCloseable {
         }
     }
 
-    private ExtPluginProtocol.Frame exchangeWithStaleRetry(
+    private <T> T exchangeWithStaleRetry(
             PooledConnection reused,
             ByteBuffer requestFrame,
-            long deadlineNanos) throws IOException {
+            long deadlineNanos,
+            FrameHandler<T> handler) throws IOException {
         boolean succeeded = false;
         try {
-            ExtPluginProtocol.Frame frame = reused.sendAndReceive(requestFrame.duplicate(), deadlineNanos);
+            T result = reused.sendAndReceive(requestFrame.duplicate(), deadlineNanos, handler);
             succeeded = true;
-            return frame;
+            return result;
         } catch (InterruptedIOException | ExtPluginProtocolException ex) {
             evict(reused);
             throw ex;
@@ -128,7 +151,7 @@ public final class ExtPluginTransportPool implements AutoCloseable {
                 throw ex;
             }
             PooledConnection fresh = openConnection(deadlineNanos);
-            return exchangeOnConnection(fresh, requestFrame.duplicate(), deadlineNanos);
+            return exchangeOnConnection(fresh, requestFrame.duplicate(), deadlineNanos, handler);
         } catch (RuntimeException ex) {
             evict(reused);
             throw ex;
@@ -139,15 +162,16 @@ public final class ExtPluginTransportPool implements AutoCloseable {
         }
     }
 
-    private ExtPluginProtocol.Frame exchangeOnConnection(
+    private <T> T exchangeOnConnection(
             PooledConnection connection,
             ByteBuffer requestFrame,
-            long deadlineNanos) throws IOException {
+            long deadlineNanos,
+            FrameHandler<T> handler) throws IOException {
         boolean succeeded = false;
         try {
-            ExtPluginProtocol.Frame frame = connection.sendAndReceive(requestFrame, deadlineNanos);
+            T result = connection.sendAndReceive(requestFrame, deadlineNanos, handler);
             succeeded = true;
-            return frame;
+            return result;
         } catch (IOException | RuntimeException ex) {
             evict(connection);
             throw ex;
@@ -217,20 +241,22 @@ public final class ExtPluginTransportPool implements AutoCloseable {
         }
     }
 
-    /** 封装单条非阻塞 SocketChannel 与专属 Selector，确保任意阶段超时均可立即中止并释放。 */
+    /** 封装单条非阻塞 SocketChannel、专属 Selector 与 4 KiB 复用读缓冲，确保超时可控且消除冗余系统调用。 */
     private static final class PooledConnection {
 
         private final SocketChannel channel;
         private final Selector selector;
         private final SelectionKey key;
-        private final ByteBuffer headerBuf = ByteBuffer.allocate(ExtPluginProtocol.HEADER_BYTES);
+        private final ByteBuffer readBuf = ByteBuffer.allocate(READ_BUFFER_BYTES);
         private final AtomicBoolean closed = new AtomicBoolean();
+        private int currentInterestOps;
         private volatile boolean receivedResponseBytes;
 
-        private PooledConnection(SocketChannel channel, Selector selector, SelectionKey key) {
+        private PooledConnection(SocketChannel channel, Selector selector, SelectionKey key, int initialOps) {
             this.channel = channel;
             this.selector = selector;
             this.key = key;
+            this.currentInterestOps = initialOps;
         }
 
         static PooledConnection connect(ExtPluginEndpoint endpoint, long deadlineNanos) throws IOException {
@@ -239,14 +265,15 @@ public final class ExtPluginTransportPool implements AutoCloseable {
             try {
                 selector = Selector.open();
                 SelectionKey key = channel.register(selector, 0);
-                PooledConnection connection = new PooledConnection(channel, selector, key);
+                PooledConnection connection = new PooledConnection(channel, selector, key, 0);
                 if (!channel.connect(endpoint.resolveAddress())) {
-                    key.interestOps(SelectionKey.OP_CONNECT);
+                    connection.setInterestOps(SelectionKey.OP_CONNECT);
                     while (!channel.finishConnect()) {
                         connection.selectUntilReady(deadlineNanos, "连接外部插件超时: " + endpoint.raw());
                     }
-                    key.interestOps(0);
                 }
+                // 稳态长连接长期保持 OP_READ，避免每次 RPC 反复调用 interestOps 触发 epoll_ctl。
+                connection.setInterestOps(SelectionKey.OP_READ);
                 return connection;
             } catch (IOException | RuntimeException ex) {
                 closeResources(channel, selector);
@@ -258,46 +285,80 @@ public final class ExtPluginTransportPool implements AutoCloseable {
             return receivedResponseBytes;
         }
 
-        ExtPluginProtocol.Frame sendAndReceive(ByteBuffer requestFrame, long deadlineNanos) throws IOException {
+        <T> T sendAndReceive(ByteBuffer requestFrame, long deadlineNanos, FrameHandler<T> handler) throws IOException {
             receivedResponseBytes = false;
             try {
                 writeFully(requestFrame, deadlineNanos);
-                headerBuf.clear();
-                readFully(headerBuf, deadlineNanos, true);
-                headerBuf.flip();
-                ExtPluginProtocol.FrameHeader header = ExtPluginProtocol.decodeHeader(headerBuf);
-                byte[] payload = header.payloadLength() == 0
-                        ? ExtPluginProtocol.EMPTY_PAYLOAD
-                        : new byte[header.payloadLength()];
-                if (payload.length > 0) {
-                    readFully(ByteBuffer.wrap(payload), deadlineNanos, false);
+                readBuf.clear();
+                readAtLeast(readBuf, ExtPluginProtocol.HEADER_BYTES, deadlineNanos, true);
+                byte[] rawRead = readBuf.array();
+                ExtPluginProtocol.FrameHeader header = ExtPluginProtocol.decodeHeader(rawRead, 0);
+                int payloadLength = header.payloadLength();
+                int totalFrameBytes = ExtPluginProtocol.HEADER_BYTES + payloadLength;
+
+                if (totalFrameBytes <= readBuf.capacity()) {
+                    if (readBuf.position() < totalFrameBytes) {
+                        readAtLeast(readBuf, totalFrameBytes, deadlineNanos, false);
+                    }
+                    if (readBuf.position() > totalFrameBytes) {
+                        throw new ExtPluginProtocolException(
+                                "收到超出 RVRP 帧声明长度的多余字节: " + readBuf.position() + " > " + totalFrameBytes);
+                    }
+                    return handler.handle(header.type(), rawRead, ExtPluginProtocol.HEADER_BYTES, payloadLength);
                 }
-                return new ExtPluginProtocol.Frame(header.type(), payload);
+
+                // 超过 4 KiB 的大响应载荷路径：先搬移已读入的前缀，再补读剩余字节。
+                byte[] payload = new byte[payloadLength];
+                int alreadyRead = readBuf.position() - ExtPluginProtocol.HEADER_BYTES;
+                if (alreadyRead > payloadLength) {
+                    throw new ExtPluginProtocolException(
+                            "收到超出 RVRP 帧声明长度的多余字节: " + alreadyRead + " > " + payloadLength);
+                }
+                if (alreadyRead > 0) {
+                    System.arraycopy(rawRead, ExtPluginProtocol.HEADER_BYTES, payload, 0, alreadyRead);
+                }
+                if (alreadyRead < payloadLength) {
+                    readFully(ByteBuffer.wrap(payload, alreadyRead, payloadLength - alreadyRead), deadlineNanos);
+                }
+                return handler.handle(header.type(), payload, 0, payloadLength);
             } catch (ClosedChannelException | ClosedSelectorException | CancelledKeyException ex) {
                 throw new IOException("外部插件连接已关闭", ex);
             }
         }
 
         private void writeFully(ByteBuffer buffer, long deadlineNanos) throws IOException {
-            while (buffer.hasRemaining()) {
-                if (System.nanoTime() >= deadlineNanos) {
-                    throw new SocketTimeoutException("写入外部插件请求帧超时");
+            boolean switchedToWrite = false;
+            try {
+                while (buffer.hasRemaining()) {
+                    if (System.nanoTime() >= deadlineNanos) {
+                        throw new SocketTimeoutException("写入外部插件请求帧超时");
+                    }
+                    int written = channel.write(buffer);
+                    if (written > 0) {
+                        continue;
+                    }
+                    if (written < 0) {
+                        throw new EOFException("写入外部插件请求帧时连接已关闭");
+                    }
+                    if (!switchedToWrite) {
+                        setInterestOps(SelectionKey.OP_WRITE);
+                        switchedToWrite = true;
+                    }
+                    selectUntilReady(deadlineNanos, "写入外部插件请求帧超时");
                 }
-                int written = channel.write(buffer);
-                if (written > 0) {
-                    continue;
+            } finally {
+                if (switchedToWrite && key.isValid()) {
+                    setInterestOps(SelectionKey.OP_READ);
                 }
-                if (written < 0) {
-                    throw new EOFException("写入外部插件请求帧时连接已关闭");
-                }
-                key.interestOps(SelectionKey.OP_WRITE);
-                selectUntilReady(deadlineNanos, "写入外部插件请求帧超时");
-                key.interestOps(0);
             }
         }
 
-        private void readFully(ByteBuffer buffer, long deadlineNanos, boolean trackFirstByte) throws IOException {
-            while (buffer.hasRemaining()) {
+        private void readAtLeast(
+                ByteBuffer buffer,
+                int targetPosition,
+                long deadlineNanos,
+                boolean trackFirstByte) throws IOException {
+            while (buffer.position() < targetPosition) {
                 if (System.nanoTime() >= deadlineNanos) {
                     throw new SocketTimeoutException("读取外部插件响应帧超时");
                 }
@@ -311,9 +372,32 @@ public final class ExtPluginTransportPool implements AutoCloseable {
                     }
                     continue;
                 }
-                key.interestOps(SelectionKey.OP_READ);
+                setInterestOps(SelectionKey.OP_READ);
                 selectUntilReady(deadlineNanos, "读取外部插件响应帧超时");
-                key.interestOps(0);
+            }
+        }
+
+        private void readFully(ByteBuffer buffer, long deadlineNanos) throws IOException {
+            while (buffer.hasRemaining()) {
+                if (System.nanoTime() >= deadlineNanos) {
+                    throw new SocketTimeoutException("读取外部插件响应帧超时");
+                }
+                int read = channel.read(buffer);
+                if (read < 0) {
+                    throw new EOFException("读取外部插件响应帧时对端提前关闭连接");
+                }
+                if (read > 0) {
+                    continue;
+                }
+                setInterestOps(SelectionKey.OP_READ);
+                selectUntilReady(deadlineNanos, "读取外部插件响应帧超时");
+            }
+        }
+
+        private void setInterestOps(int ops) {
+            if (currentInterestOps != ops) {
+                key.interestOps(ops);
+                currentInterestOps = ops;
             }
         }
 

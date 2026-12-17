@@ -1,14 +1,16 @@
 package com.rover.gateway.core.plugin.builtin;
 
+import com.rover.common.spi.filter.FilterChain;
+import com.rover.common.spi.filter.RequestContext;
 import com.rover.common.spi.plugin.PluginConfigReader;
 import com.rover.common.spi.plugin.PluginMetadata;
 import com.rover.common.spi.plugin.ResponseHeaderOp;
 import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.common.spi.plugin.RoutePluginFactory;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * 内置响应头改写插件（{@code response-rewrite}）：编译期严格禁止改写 HTTP 帧头并预打包为
@@ -50,33 +52,63 @@ public final class ResponseRewritePluginFactory implements RoutePluginFactory {
         if (total == 0) {
             return (context, chain) -> chain.doFilter(context);
         }
-        List<ResponseHeaderOp> ops = new ArrayList<>(total);
+        ResponseHeaderOp[] compiled = new ResponseHeaderOp[total];
+        int idx = 0;
         for (Map.Entry<String, String> entry : setMap.entrySet()) {
             String name = validateResponseHeaderName(entry.getKey(), "set");
             String value = BuiltinPluginSupport.validateHeaderValue(entry.getValue(), "set");
-            ops.add(ResponseHeaderOp.set(name, value));
+            compiled[idx++] = ResponseHeaderOp.set(name, value);
         }
         for (Map.Entry<String, String> entry : addMap.entrySet()) {
             String name = validateResponseHeaderName(entry.getKey(), "add");
             String value = BuiltinPluginSupport.validateHeaderValue(entry.getValue(), "add");
-            ops.add(ResponseHeaderOp.add(name, value));
+            compiled[idx++] = ResponseHeaderOp.add(name, value);
         }
         for (String rawName : removeList) {
             String name = validateResponseHeaderName(rawName, "remove");
-            ops.add(ResponseHeaderOp.remove(name));
+            compiled[idx++] = ResponseHeaderOp.remove(name);
         }
-        ResponseHeaderOp[] compiled = ops.toArray(new ResponseHeaderOp[0]);
-        return (context, chain) -> {
-            for (int i = 0; i < compiled.length; i++) {
-                context.addResponseHeaderOp(compiled[i]);
-            }
-            return chain.doFilter(context);
-        };
+        if (compiled.length == 1) {
+            return new SingleOpResponseRewritePlugin(compiled[0]);
+        }
+        return new MultiOpResponseRewritePlugin(compiled);
     }
 
     private static String validateResponseHeaderName(String rawName, String field) {
         String name = BuiltinPluginSupport.validateHeaderName(rawName, field);
         BuiltinPluginSupport.rejectFramingHeader(name);
         return name;
+    }
+
+    private static final class SingleOpResponseRewritePlugin implements RoutePlugin {
+
+        private final ResponseHeaderOp op;
+
+        private SingleOpResponseRewritePlugin(ResponseHeaderOp op) {
+            this.op = op;
+        }
+
+        @Override
+        public CompletableFuture<Void> execute(RequestContext context, FilterChain chain) {
+            context.addResponseHeaderOp(op);
+            return chain.doFilter(context);
+        }
+    }
+
+    private static final class MultiOpResponseRewritePlugin implements RoutePlugin {
+
+        private final ResponseHeaderOp[] ops;
+
+        private MultiOpResponseRewritePlugin(ResponseHeaderOp[] ops) {
+            this.ops = ops;
+        }
+
+        @Override
+        public CompletableFuture<Void> execute(RequestContext context, FilterChain chain) {
+            for (int i = 0; i < ops.length; i++) {
+                context.addResponseHeaderOp(ops[i]);
+            }
+            return chain.doFilter(context);
+        }
     }
 }
