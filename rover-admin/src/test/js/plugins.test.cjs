@@ -53,21 +53,181 @@ function loadPages(apiOverrides = {}, globals = {}) {
 }
 
 test('provides valid ready-to-edit presets for all 18 built-in plugins', () => {
-    const { helpers } = loadPages();
-    const expected = [
-        'access-log', 'mock-response', 'proxy-cache', 'ip-restriction', 'request-validation',
-        'waf', 'cors', 'circuit-breaker', 'fault-injection',
-        'key-auth', 'jwt-auth', 'ext-plugin-pre-req', 'rate-limit', 'grpc-transcode',
-        'header-rewrite', 'response-rewrite', 'response-compress', 'traffic-mirror',
-    ];
-    assert.deepEqual(Array.from(helpers.BUILTIN_PLUGIN_ORDER).sort(), expected.slice().sort());
+    const { state, helpers } = loadPages();
+    const expectedPriorities = {
+        'access-log': 10,
+        'mock-response': 50,
+        'proxy-cache': 80,
+        'ip-restriction': 100,
+        'request-validation': 115,
+        waf: 120,
+        cors: 150,
+        'circuit-breaker': 170,
+        'fault-injection': 180,
+        'key-auth': 200,
+        'jwt-auth': 210,
+        'ext-plugin-pre-req': 250,
+        'rate-limit': 300,
+        'grpc-transcode': 390,
+        'header-rewrite': 400,
+        'response-rewrite': 450,
+        'response-compress': 460,
+        'traffic-mirror': 480,
+    };
+    const expected = Object.keys(expectedPriorities);
+    assert.equal(expected.length, 18);
+    assert.deepEqual(Array.from(helpers.BUILTIN_PLUGIN_ORDER), expected);
+    assert.deepEqual(Object.keys(helpers.PLUGIN_PRESETS).sort(), expected.slice().sort());
+
     for (const name of expected) {
+        const meta = helpers.presetMetaFor(name);
+        assert.ok(meta, `preset metadata missing for ${name}`);
+        assert.equal(meta.defaultPriority, expectedPriorities[name], `priority mismatch for ${name}`);
+        assert.ok(helpers.PLUGIN_CATEGORIES[meta.category], `invalid category ${meta.category} for ${name}`);
+        assert.ok(meta.label && meta.label.trim().length > 0, `label missing for ${name}`);
+        assert.ok(meta.description && meta.description.trim().length > 0, `Chinese description missing for ${name}`);
+        assert.ok(meta.descriptionEn && meta.descriptionEn.trim().length > 0, `English description missing for ${name}`);
+        assert.ok(meta.hint && meta.hint.trim().length > 0, `field hint missing for ${name}`);
         const cfg = helpers.presetConfigFor(name);
         assert.equal(typeof cfg, 'object');
         assert.equal(Array.isArray(cfg), false);
         assert.ok(Object.keys(cfg).length > 0, `preset for ${name} should not be empty`);
     }
     assert.deepEqual(JSON.parse(JSON.stringify(helpers.presetConfigFor('custom-unknown'))), {});
+
+    // Even before Gateway responds, fallback catalog options expose all 18 plugins ordered by priority
+    assert.equal(state.pluginCatalogOptions.length, 18);
+    assert.deepEqual(Array.from(state.pluginCatalogOptions, o => o.name), expected);
+});
+
+test('6 new built-in plugins have accurate presets and response-compress strictly supports gzip/deflate only', () => {
+    const { helpers } = loadPages();
+
+    const accessLog = helpers.presetConfigFor('access-log');
+    assert.equal(accessLog.sink, 'stdout');
+    assert.equal(accessLog.alwaysLogErrors, true);
+    const accessExamples = Array.from(helpers.presetExamplesFor('access-log'), e => e.id);
+    assert.deepEqual(accessExamples, ['stdout', 'file', 'http-otlp']);
+
+    const compressMeta = helpers.presetMetaFor('response-compress');
+    const compressCfg = helpers.presetConfigFor('response-compress');
+    assert.deepEqual(Array.from(compressCfg.encodings), ['gzip', 'deflate']);
+    const compressText = [
+        compressMeta.label,
+        compressMeta.description,
+        compressMeta.descriptionEn,
+        compressMeta.hint,
+        JSON.stringify(compressCfg),
+    ].join(' ');
+    assert.match(compressText, /gzip/i);
+    assert.match(compressText, /deflate/i);
+    assert.doesNotMatch(compressText, /\bbr\b|brotli|zstd/i);
+
+    const cacheCfg = helpers.presetConfigFor('proxy-cache');
+    assert.equal(cacheCfg.store, 'memory');
+    const cacheRedis = helpers.presetConfigFor('proxy-cache', 'redis');
+    assert.equal(cacheRedis.store, 'redis');
+    assert.equal(cacheRedis.redisHost, '127.0.0.1');
+    assert.equal(cacheRedis.redisPort, 6379);
+
+    const reqValCfg = helpers.presetConfigFor('request-validation');
+    assert.ok(Array.isArray(reqValCfg.requiredHeaders));
+    assert.equal(reqValCfg.bodySchema.type, 'object');
+
+    const breakerCfg = helpers.presetConfigFor('circuit-breaker');
+    assert.equal(breakerCfg.windowSeconds, 10);
+    assert.equal(breakerCfg.minRequests, 20);
+    assert.equal(breakerCfg.fallbackStatus, 503);
+
+    const grpcCfg = helpers.presetConfigFor('grpc-transcode');
+    assert.ok(grpcCfg.service);
+    assert.ok(grpcCfg.method);
+    assert.ok(grpcCfg.contentType.startsWith('application/grpc'));
+});
+
+test('upgraded jwt-auth, rate-limit, and waf presets expose scenario examples and apply cleanly in drawers', () => {
+    const { state, helpers } = loadPages();
+
+    // jwt-auth: HS256 secret, RS256 publicKey, RS256/ES256 jwksUri, OIDC oidcIssuer (mutually exclusive key sources)
+    const jwtExamples = helpers.presetExamplesFor('jwt-auth');
+    assert.equal(jwtExamples.length, 4);
+    const keySources = ['secret', 'publicKey', 'jwks', 'jwksUri', 'oidcIssuer'];
+    for (const ex of jwtExamples) {
+        const present = keySources.filter(k => ex.config[k] !== undefined);
+        assert.equal(present.length, 1, `jwt-auth example ${ex.id} must specify exactly one key source`);
+    }
+    const rsPub = helpers.presetConfigFor('jwt-auth', 'rs256-public-key');
+    assert.equal(rsPub.algorithm, 'RS256');
+    assert.match(rsPub.publicKey, /BEGIN PUBLIC KEY/);
+    const jwksCfg = helpers.presetConfigFor('jwt-auth', 'es256-jwks-uri');
+    assert.deepEqual(Array.from(jwksCfg.algorithms), ['RS256', 'ES256']);
+    assert.match(jwksCfg.jwksUri, /jwks\.json$/);
+    const oidcCfg = helpers.presetConfigFor('jwt-auth', 'oidc-discovery');
+    assert.deepEqual(Array.from(oidcCfg.algorithms), ['RS256', 'ES256']);
+    assert.ok(oidcCfg.oidcIssuer);
+
+    // rate-limit: local default + redis policy with honest single-node / TLS / Sentinel / Cluster note
+    const rlDefault = helpers.presetConfigFor('rate-limit');
+    assert.equal(rlDefault.policy, 'local');
+    const rlRedis = helpers.presetConfigFor('rate-limit', 'redis-distributed');
+    assert.equal(rlRedis.policy, 'redis');
+    assert.equal(rlRedis.redisHost, '127.0.0.1');
+    assert.equal(rlRedis.redisPort, 6379);
+    assert.equal(rlRedis.fallbackToLocal, true);
+    const rlHint = helpers.presetMetaFor('rate-limit').hint;
+    assert.match(rlHint, /单机/);
+    assert.match(rlHint, /TLS/);
+    assert.match(rlHint, /Sentinel/);
+    assert.match(rlHint, /Cluster/);
+
+    // waf: inspectBody, maxBodyInspectBytes, customRules
+    const wafBody = helpers.presetConfigFor('waf', 'body-and-custom-rules');
+    assert.equal(wafBody.inspectBody, true);
+    assert.equal(wafBody.maxBodyInspectBytes, 65536);
+    assert.equal(wafBody.customRules.length, 1);
+    assert.ok(wafBody.customRules[0].id);
+    assert.ok(wafBody.customRules[0].category);
+    assert.ok(wafBody.customRules[0].pattern);
+
+    // Applying examples in both route drawer and template drawer updates JSON and clears error
+    state.addPluginToRoute('jwt-auth');
+    state.routePluginEntries[0].jsonError = 'old error';
+    state.applyRoutePluginExample(state.routePluginEntries[0], 'es256-jwks-uri');
+    assert.equal(state.routePluginEntries[0].jsonError, '');
+    assert.equal(JSON.parse(state.routePluginEntries[0].configText).jwksUri, jwksCfg.jwksUri);
+
+    state.addPluginToTemplate('rate-limit');
+    state.pluginTemplateEntries[0].jsonError = 'old error';
+    state.applyTemplatePluginExample(state.pluginTemplateEntries[0], 'redis-distributed');
+    assert.equal(state.pluginTemplateEntries[0].jsonError, '');
+    assert.equal(JSON.parse(state.pluginTemplateEntries[0].configText).policy, 'redis');
+});
+
+test('plugin center category filter and bilingual search work across all 18 built-in plugins', () => {
+    const { state, helpers } = loadPages();
+    state.pluginCatalog = helpers.BUILTIN_PLUGIN_ORDER.map(name => ({
+        name,
+        defaultPriority: helpers.PLUGIN_PRESETS[name].defaultPriority,
+        description: helpers.PLUGIN_PRESETS[name].description,
+        source: 'BUILTIN',
+    }));
+
+    assert.equal(state.filteredPluginCatalog.length, 18);
+    state.pluginCategoryFilter = 'observability';
+    assert.deepEqual(Array.from(state.filteredPluginCatalog, p => p.name), ['access-log']);
+
+    state.pluginCategoryFilter = 'transform';
+    assert.deepEqual(
+        Array.from(state.filteredPluginCatalog, p => p.name),
+        ['mock-response', 'grpc-transcode', 'header-rewrite', 'response-rewrite', 'response-compress']
+    );
+
+    state.pluginCategoryFilter = 'ALL';
+    state.pluginSearch = 'transcoding';
+    assert.deepEqual(Array.from(state.filteredPluginCatalog, p => p.name), ['grpc-transcode']);
+
+    state.pluginSearch = 'Aho-Corasick';
+    assert.deepEqual(Array.from(state.filteredPluginCatalog, p => p.name), ['waf']);
 });
 
 test('entries round-trip _disabled, _priority and reject invalid JSON client-side', () => {

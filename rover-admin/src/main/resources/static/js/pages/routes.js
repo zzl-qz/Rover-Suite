@@ -789,6 +789,12 @@ window.RoverAdminPages.routes = {
             entry.configText = helpers.formatConfigJson(helpers.presetConfigFor(entry.name));
             entry.jsonError = '';
         },
+        applyRoutePluginExample(entry, exampleId) {
+            const helpers = window.RoverAdminPluginHelpers;
+            if (!helpers) return;
+            entry.configText = helpers.formatConfigJson(helpers.presetConfigFor(entry.name, exampleId));
+            entry.jsonError = '';
+        },
         async saveRoutePlugins() {
             const target = this.routePluginTarget;
             if (!target) return;

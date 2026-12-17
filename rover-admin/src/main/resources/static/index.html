@@ -632,12 +632,20 @@
                         </template>
                     </div>
                     <div class="filter-bar">
-                        <input v-model="pluginSearch" class="filter-input" placeholder="按插件名或说明筛选">
+                        <input v-model="pluginSearch" class="filter-input" placeholder="按插件名、分类或中英文说明筛选">
                         <div class="chips">
                             <button type="button" v-for="src in ['ALL', 'BUILTIN', 'SPI', 'CUSTOM']" :key="src"
                                     class="chip-btn" :class="{ on: pluginSourceFilter === src }"
                                     @click="pluginSourceFilter = src">
                                 {{ src === 'ALL' ? '全部来源' : src }}
+                            </button>
+                        </div>
+                        <div class="chips">
+                            <button type="button" v-for="cat in pluginCategoryOptions" :key="cat.id"
+                                    class="chip-btn" :class="{ on: pluginCategoryFilter === cat.id }"
+                                    :title="cat.labelEn"
+                                    @click="pluginCategoryFilter = cat.id">
+                                {{ cat.label }}
                             </button>
                         </div>
                     </div>
@@ -647,14 +655,18 @@
                     <div v-else class="table-wrap">
                     <table class="table">
                         <thead><tr>
-                            <th>插件名</th><th class="num-col">默认优先级</th><th>来源</th><th>说明</th><th>已挂载路由</th>
+                            <th>插件名</th><th>分类</th><th class="num-col">默认优先级</th><th>来源</th><th>说明</th><th>已挂载路由</th>
                         </tr></thead>
                         <tbody>
                         <tr v-for="p in filteredPluginCatalog" :key="p.name">
                             <td><code class="nowrap">{{ p.name }}</code></td>
+                            <td><span class="chip nowrap" :title="p.categoryLabelEn">{{ p.categoryLabel }}</span></td>
                             <td class="num-col">{{ p.defaultPriority }}</td>
                             <td><span class="badge" :class="pluginSourceBadgeClass(p.source)">{{ p.source || 'CUSTOM' }}</span></td>
-                            <td>{{ p.description || '-' }}</td>
+                            <td>
+                                <div>{{ p.description || '-' }}</div>
+                                <div v-if="p.descriptionEn" class="plugin-desc-en">{{ p.descriptionEn }}</div>
+                            </td>
                             <td>
                                 <div v-if="p.mountedCount" class="chips">
                                     <span class="badge comp">{{ p.mountedCount }} 条</span>
@@ -2168,12 +2180,12 @@
             </div>
 
             <div class="field">
-                <label>一键添加内置插件预设</label>
+                <label>一键添加内置插件预设（共 {{ pluginPresetNames.length }} 个）</label>
                 <div class="chips">
                     <button type="button" v-for="name in pluginPresetNames" :key="name"
                             class="chip-btn"
                             :disabled="routePluginSaving"
-                            :title="pluginPresetLabel(name)"
+                            :title="pluginPresetDescription(name)"
                             @click="addPluginToRoute(name)">
                         + {{ name }}
                     </button>
@@ -2186,7 +2198,7 @@
                     <select v-model="routePluginAddSelect" class="nice-select" :disabled="routePluginSaving">
                         <option value="">选择目录中的插件...</option>
                         <option v-for="opt in pluginCatalogOptions" :key="opt.name" :value="opt.name">
-                            {{ opt.name }} (p={{ opt.defaultPriority }}) · {{ opt.description }}
+                            [{{ opt.categoryLabel }}] {{ opt.name }} (p={{ opt.defaultPriority }}) · {{ opt.description }}
                         </option>
                     </select>
                     <button type="button" class="btn mini" @click="addSelectedPluginToRoute"
@@ -2210,6 +2222,7 @@
                          class="plugin-editor-card" :class="{ disabled: entry.disabled, invalid: Boolean(entry.jsonError) }">
                         <div class="plugin-editor-head">
                             <code>{{ entry.name }}</code>
+                            <span class="chip">{{ pluginPresetCategoryLabel(entry.name) }}</span>
                             <span class="badge comp">p={{ pluginEffectivePriority(entry) }}</span>
                             <label class="switch plugin-disable-switch" title="开启后写入 _disabled: true，立即停止该插件（一键止血）">
                                 <input type="checkbox" v-model="entry.disabled" :disabled="routePluginSaving">
@@ -2224,6 +2237,18 @@
                                 <button type="button" class="btn mini danger" @click="removePluginFromRoute(idx)"
                                         :disabled="routePluginSaving">移除</button>
                             </div>
+                        </div>
+                        <div v-if="pluginPresetHint(entry.name)" class="plugin-editor-hint">
+                            {{ pluginPresetHint(entry.name) }}
+                        </div>
+                        <div v-if="pluginPresetExamples(entry.name).length > 1" class="plugin-example-bar">
+                            <span class="muted">场景示例：</span>
+                            <button type="button" v-for="ex in pluginPresetExamples(entry.name)" :key="ex.id"
+                                    class="chip-btn" :disabled="routePluginSaving"
+                                    :title="ex.description"
+                                    @click="applyRoutePluginExample(entry, ex.id)">
+                                {{ ex.label }}
+                            </button>
                         </div>
                         <div class="plugin-priority-row">
                             <span>自定义优先级 _priority</span>
@@ -2282,11 +2307,11 @@
             </div>
 
             <div class="field">
-                <label>一键添加内置插件预设</label>
+                <label>一键添加内置插件预设（共 {{ pluginPresetNames.length }} 个）</label>
                 <div class="chips">
                     <button type="button" v-for="name in pluginPresetNames" :key="'tpl-' + name"
                             class="chip-btn" :disabled="pluginTemplateSaving"
-                            :title="pluginPresetLabel(name)"
+                            :title="pluginPresetDescription(name)"
                             @click="addPluginToTemplate(name)">
                         + {{ name }}
                     </button>
@@ -2299,7 +2324,7 @@
                     <select v-model="pluginTemplateAddSelect" class="nice-select" :disabled="pluginTemplateSaving">
                         <option value="">选择目录中的插件...</option>
                         <option v-for="opt in pluginCatalogOptions" :key="'tpl-opt-' + opt.name" :value="opt.name">
-                            {{ opt.name }} (p={{ opt.defaultPriority }}) · {{ opt.description }}
+                            [{{ opt.categoryLabel }}] {{ opt.name }} (p={{ opt.defaultPriority }}) · {{ opt.description }}
                         </option>
                     </select>
                     <button type="button" class="btn mini" @click="addSelectedPluginToTemplate"
@@ -2323,6 +2348,7 @@
                          class="plugin-editor-card" :class="{ disabled: entry.disabled, invalid: Boolean(entry.jsonError) }">
                         <div class="plugin-editor-head">
                             <code>{{ entry.name }}</code>
+                            <span class="chip">{{ pluginPresetCategoryLabel(entry.name) }}</span>
                             <span class="badge comp">p={{ pluginEffectivePriority(entry) }}</span>
                             <label class="switch plugin-disable-switch">
                                 <input type="checkbox" v-model="entry.disabled" :disabled="pluginTemplateSaving">
@@ -2337,6 +2363,18 @@
                                 <button type="button" class="btn mini danger" @click="removePluginFromTemplate(idx)"
                                         :disabled="pluginTemplateSaving">移除</button>
                             </div>
+                        </div>
+                        <div v-if="pluginPresetHint(entry.name)" class="plugin-editor-hint">
+                            {{ pluginPresetHint(entry.name) }}
+                        </div>
+                        <div v-if="pluginPresetExamples(entry.name).length > 1" class="plugin-example-bar">
+                            <span class="muted">场景示例：</span>
+                            <button type="button" v-for="ex in pluginPresetExamples(entry.name)" :key="'tpl-ex-' + ex.id"
+                                    class="chip-btn" :disabled="pluginTemplateSaving"
+                                    :title="ex.description"
+                                    @click="applyTemplatePluginExample(entry, ex.id)">
+                                {{ ex.label }}
+                            </button>
                         </div>
                         <div class="plugin-priority-row">
                             <span>自定义优先级 _priority</span>
