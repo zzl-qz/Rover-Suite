@@ -2,21 +2,17 @@ package com.rover.gateway.core.plugin.ext;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.rover.common.constants.HttpConstants;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.handler.codec.http.HttpHeaders;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -33,9 +29,9 @@ import java.util.Map;
  *
  * <p>热路径零拷贝优化：
  * <ul>
- *   <li>支持编译期预序列化静态 {@code conf} JSON 前缀，请求通过 {@link ExtPluginFrameWriter} 直写单块带 10B 帧头缓冲，
- *       避免 {@code LinkedHashMap} 头拷贝与 {@code byte[] -> ByteBuffer} 二次复制；</li>
- *   <li>响应解析采用 Jackson 流式 {@link JsonParser} 替代 {@code ObjectMapper.readTree()} 构建整棵 DOM 树。</li>
+ *   <li>支持编译期预序列化静态 {@code conf} JSON 前缀，请求通过 {@link ExtPluginFrameWriter} 直写池化 {@link ByteBuf}，
+ *       避免 {@code LinkedHashMap} 头拷贝与多次字节数组复制；</li>
+ *   <li>响应解析委托 {@link ExtPluginResponseDecoder} 基于 Jackson 流式 {@code JsonParser} 原位消费 {@link ByteBuf}。</li>
  * </ul>
  */
 public final class ExtPluginProtocol {
@@ -57,13 +53,7 @@ public final class ExtPluginProtocol {
 
     public static final byte[] EMPTY_PAYLOAD = new byte[0];
 
-    private static final int HTTP_STATUS_MIN = 100;
-    private static final int HTTP_STATUS_MAX = 599;
-    private static final int DEFAULT_STOP_STATUS = 403;
-    private static final int MAX_ERROR_PREVIEW_CHARS = 512;
     private static final int INITIAL_FRAME_BUFFER_CAPACITY = 512;
-    private static final String HEADER_CONTENT_LENGTH = "content-length";
-    private static final String HEADER_TRANSFER_ENCODING = "transfer-encoding";
 
     private static final byte[] JSON_CONF_OPEN = "{\"conf\":".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] JSON_FIELD_METHOD = ",\"method\":".getBytes(StandardCharsets.US_ASCII);
@@ -111,9 +101,90 @@ public final class ExtPluginProtocol {
     }
 
     /**
-     * 使用编译期预序列化的 {@code conf} 前缀与 Netty {@link HttpHeaders} 直接写入带 10B 帧头的单块缓冲区，
-     * 消除中间 {@code LinkedHashMap}、{@code ExtPluginRequest}、{@code byte[]} 与 {@code ByteBuffer} 多次拷贝。
+     * 使用编译期预序列化的 {@code conf} 前缀与 Netty {@link HttpHeaders} 直接写入池化 {@link ByteBuf}，
+     * 返回完整带 10B 帧头的请求帧供 Netty 通道一次 {@code writeAndFlush}（零中间数组拷贝）。
      */
+    public static ByteBuf encodeRequestFrameBuf(
+            ByteBufAllocator allocator,
+            byte[] precompiledConfPrefix,
+            String method,
+            String path,
+            String uri,
+            String clientIp,
+            HttpHeaders httpHeaders) throws ExtPluginProtocolException {
+        if (precompiledConfPrefix == null) {
+            throw new ExtPluginProtocolException("预编译 conf 前缀不能为 null");
+        }
+        ByteBufAllocator effectiveAlloc = allocator == null ? PooledByteBufAllocator.DEFAULT : allocator;
+        String safeMethod = method == null ? "" : method;
+        String safePath = path == null ? "" : path;
+        String safeUri = uri == null ? safePath : uri;
+        String safeIp = clientIp == null ? "" : clientIp;
+
+        int estimated = Math.max(
+                INITIAL_FRAME_BUFFER_CAPACITY,
+                HEADER_BYTES + precompiledConfPrefix.length + safeUri.length() + 128);
+        ExtPluginFrameWriter writer = new ExtPluginFrameWriter(effectiveAlloc, estimated);
+        try {
+            writeRequestBody(writer, precompiledConfPrefix, safeMethod, safePath, safeUri, safeIp, httpHeaders);
+            return writer.finishByteBuf(TYPE_REQ_CALL);
+        } catch (ExtPluginProtocolException | RuntimeException ex) {
+            writer.releaseQuietly();
+            throw ex;
+        }
+    }
+
+    /** 将 {@link ExtPluginRequest} 直接编码进池化 {@link ByteBuf}（含 10B 帧头）。 */
+    public static ByteBuf encodeRequestFrameBuf(
+            ByteBufAllocator allocator,
+            ExtPluginRequest request) throws ExtPluginProtocolException {
+        if (request == null) {
+            throw new ExtPluginProtocolException("REQ_CALL 请求对象不能为 null");
+        }
+        ByteBufAllocator effectiveAlloc = allocator == null ? PooledByteBufAllocator.DEFAULT : allocator;
+        byte[] confPrefix = precompileConfPrefix(request.conf());
+        int estimated = Math.max(
+                INITIAL_FRAME_BUFFER_CAPACITY,
+                HEADER_BYTES + confPrefix.length + request.uri().length() + 128);
+        ExtPluginFrameWriter writer = new ExtPluginFrameWriter(effectiveAlloc, estimated);
+        try {
+            writeRequestBody(writer, confPrefix, request);
+            return writer.finishByteBuf(TYPE_REQ_CALL);
+        } catch (ExtPluginProtocolException | RuntimeException ex) {
+            writer.releaseQuietly();
+            throw ex;
+        }
+    }
+
+    /** 将消息类型与载荷编码为池化 {@link ByteBuf} 完整帧（含 10B 帧头）。 */
+    public static ByteBuf encodeFrameBuf(
+            ByteBufAllocator allocator,
+            int type,
+            byte[] payload) throws ExtPluginProtocolException {
+        if (type < 0 || type > 255) {
+            throw new ExtPluginProtocolException("非法的 RVRP 消息类型: " + type);
+        }
+        byte[] body = payload == null ? EMPTY_PAYLOAD : payload;
+        if (body.length > MAX_FRAME_BYTES) {
+            throw new ExtPluginProtocolException(
+                    "RVRP 发送帧载荷超限: " + body.length + " > " + MAX_FRAME_BYTES);
+        }
+        ByteBufAllocator effectiveAlloc = allocator == null ? PooledByteBufAllocator.DEFAULT : allocator;
+        ByteBuf buf = effectiveAlloc.buffer(HEADER_BYTES + body.length);
+        try {
+            buf.writerIndex(HEADER_BYTES);
+            if (body.length > 0) {
+                buf.writeBytes(body);
+            }
+            writeHeader(buf, type, body.length);
+            return buf;
+        } catch (RuntimeException ex) {
+            buf.release();
+            throw ex;
+        }
+    }
+
+    /** 使用编译期预序列化的 {@code conf} 前缀与 Netty {@link HttpHeaders} 直接写入带 10B 帧头的 {@link ByteBuffer}。 */
     public static ByteBuffer encodeRequestFrame(
             byte[] precompiledConfPrefix,
             String method,
@@ -133,20 +204,7 @@ public final class ExtPluginProtocol {
                 INITIAL_FRAME_BUFFER_CAPACITY,
                 HEADER_BYTES + precompiledConfPrefix.length + safeUri.length() + 128);
         ExtPluginFrameWriter writer = new ExtPluginFrameWriter(estimated);
-        writer.writeBytes(precompiledConfPrefix);
-        writer.writeBytes(JSON_FIELD_METHOD);
-        writer.writeJsonString(safeMethod);
-        writer.writeBytes(JSON_FIELD_PATH);
-        writer.writeJsonString(safePath);
-        writer.writeBytes(JSON_FIELD_URI);
-        writer.writeJsonString(safeUri);
-        writer.writeBytes(JSON_FIELD_CLIENT_IP);
-        writer.writeJsonString(safeIp);
-        writer.writeBytes(JSON_FIELD_HEADERS_OPEN);
-        if (httpHeaders != null && !httpHeaders.isEmpty()) {
-            writer.writeHttpHeaders(httpHeaders);
-        }
-        writer.writeBytes(JSON_OBJECT_DOUBLE_CLOSE);
+        writeRequestBody(writer, precompiledConfPrefix, safeMethod, safePath, safeUri, safeIp, httpHeaders);
         return writer.finishFrame(TYPE_REQ_CALL);
     }
 
@@ -160,6 +218,195 @@ public final class ExtPluginProtocol {
                 INITIAL_FRAME_BUFFER_CAPACITY,
                 HEADER_BYTES + confPrefix.length + request.uri().length() + 128);
         ExtPluginFrameWriter writer = new ExtPluginFrameWriter(estimated);
+        writeRequestBody(writer, confPrefix, request);
+        return writer.finishFrame(TYPE_REQ_CALL);
+    }
+
+    /** 将消息类型与载荷编码为完整的大端序 RVRP v1 帧。 */
+    public static ByteBuffer encodeFrame(int type, byte[] payload) throws ExtPluginProtocolException {
+        if (type < 0 || type > 255) {
+            throw new ExtPluginProtocolException("非法的 RVRP 消息类型: " + type);
+        }
+        byte[] body = payload == null ? EMPTY_PAYLOAD : payload;
+        if (body.length > MAX_FRAME_BYTES) {
+            throw new ExtPluginProtocolException(
+                    "RVRP 发送帧载荷超限: " + body.length + " > " + MAX_FRAME_BYTES);
+        }
+        byte[] frame = new byte[HEADER_BYTES + body.length];
+        writeHeader(frame, type, body.length);
+        if (body.length > 0) {
+            System.arraycopy(body, 0, frame, HEADER_BYTES, body.length);
+        }
+        return ByteBuffer.wrap(frame);
+    }
+
+    /** 校验 10 字节帧头并在分配载荷缓冲区之前强校验 {@link #MAX_FRAME_BYTES}，防止恶意大长度触发 OOM。 */
+    public static FrameHeader decodeHeader(ByteBuffer headerBytes) throws ExtPluginProtocolException {
+        if (headerBytes == null || headerBytes.remaining() != HEADER_BYTES) {
+            throw new ExtPluginProtocolException("RVRP 帧头长度不足 10 字节");
+        }
+        int base = headerBytes.position();
+        if (headerBytes.hasArray()) {
+            return decodeHeader(headerBytes.array(), headerBytes.arrayOffset() + base);
+        }
+        ByteBuffer bigEndian = headerBytes.duplicate().order(ByteOrder.BIG_ENDIAN);
+        return decodeHeaderBytes(
+                bigEndian.get(base),
+                bigEndian.get(base + 1),
+                bigEndian.get(base + 2),
+                bigEndian.get(base + 3),
+                bigEndian.get(base + 4),
+                bigEndian.get(base + 5),
+                bigEndian.getInt(base + 6));
+    }
+
+    /** 直接从 Netty {@link ByteBuf} 头部窥视并校验 10 字节 RVRP 帧头（不修改 {@code readerIndex}）。 */
+    public static FrameHeader decodeHeader(ByteBuf headerBuf) throws ExtPluginProtocolException {
+        if (headerBuf == null || headerBuf.readableBytes() < HEADER_BYTES) {
+            throw new ExtPluginProtocolException("RVRP 帧头长度不足 10 字节");
+        }
+        int base = headerBuf.readerIndex();
+        return decodeHeaderBytes(
+                headerBuf.getByte(base),
+                headerBuf.getByte(base + 1),
+                headerBuf.getByte(base + 2),
+                headerBuf.getByte(base + 3),
+                headerBuf.getByte(base + 4),
+                headerBuf.getByte(base + 5),
+                headerBuf.getInt(base + 6));
+    }
+
+    /** 直接从字节数组切片解码并校验 10 字节 RVRP 帧头（零 ByteBuffer 分配）。 */
+    static FrameHeader decodeHeader(byte[] bytes, int offset) throws ExtPluginProtocolException {
+        if (bytes == null || offset < 0 || offset + HEADER_BYTES > bytes.length) {
+            throw new ExtPluginProtocolException("RVRP 帧头长度不足 10 字节");
+        }
+        int rawLength = ((bytes[offset + 6] & 0xFF) << 24)
+                | ((bytes[offset + 7] & 0xFF) << 16)
+                | ((bytes[offset + 8] & 0xFF) << 8)
+                | (bytes[offset + 9] & 0xFF);
+        return decodeHeaderBytes(
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+                bytes[offset + 4],
+                bytes[offset + 5],
+                rawLength);
+    }
+
+    static void writeHeader(ByteBuf target, int type, int payloadLength) {
+        target.setByte(0, MAGIC_0);
+        target.setByte(1, MAGIC_1);
+        target.setByte(2, MAGIC_2);
+        target.setByte(3, MAGIC_3);
+        target.setByte(4, VERSION_1);
+        target.setByte(5, type);
+        target.setInt(6, payloadLength);
+    }
+
+    static void writeHeader(byte[] target, int type, int payloadLength) {
+        target[0] = MAGIC_0;
+        target[1] = MAGIC_1;
+        target[2] = MAGIC_2;
+        target[3] = MAGIC_3;
+        target[4] = (byte) VERSION_1;
+        target[5] = (byte) type;
+        target[6] = (byte) (payloadLength >>> 24);
+        target[7] = (byte) (payloadLength >>> 16);
+        target[8] = (byte) (payloadLength >>> 8);
+        target[9] = (byte) payloadLength;
+    }
+
+    /** 将 {@link ExtPluginRequest} 序列化为 UTF-8 JSON 字节数组并校验帧大小上限。 */
+    public static byte[] encodeRequest(ExtPluginRequest request) throws ExtPluginProtocolException {
+        if (request == null) {
+            throw new ExtPluginProtocolException("REQ_CALL 请求对象不能为 null");
+        }
+        ByteBuffer frame = encodeRequestFrame(request);
+        int payloadLength = frame.remaining() - HEADER_BYTES;
+        byte[] payload = new byte[payloadLength];
+        System.arraycopy(frame.array(), frame.arrayOffset() + HEADER_BYTES, payload, 0, payloadLength);
+        return payload;
+    }
+
+    /** 解码并严格校验 Runner 返回的 {@code RESP_CALL} JSON 载荷。 */
+    public static ExtPluginResponse decodeResponse(byte[] payload) throws ExtPluginProtocolException {
+        if (payload == null || payload.length == 0) {
+            throw new ExtPluginProtocolException("RESP_CALL 载荷为空");
+        }
+        return ExtPluginResponseDecoder.decodeResponse(JSON_FACTORY, payload, 0, payload.length);
+    }
+
+    /** 基于 Jackson 流式 {@code JsonParser} 直接从 Netty {@link ByteBuf} 原位解码 {@code RESP_CALL}（调用方负责释放）。 */
+    public static ExtPluginResponse decodeResponse(ByteBuf payloadBuf) throws ExtPluginProtocolException {
+        return ExtPluginResponseDecoder.decodeResponse(JSON_FACTORY, payloadBuf);
+    }
+
+    /** 基于 Jackson 流式 {@code JsonParser} 直接从字节切片解码 {@code RESP_CALL}，零 {@code JsonNode} DOM 分配。 */
+    public static ExtPluginResponse decodeResponse(byte[] payload, int offset, int length)
+            throws ExtPluginProtocolException {
+        return ExtPluginResponseDecoder.decodeResponse(JSON_FACTORY, payload, offset, length);
+    }
+
+    /** 提取 ERROR 帧中的错误描述（支持 JSON 的 message/error 字段或纯文本）。 */
+    public static String decodeErrorMessage(byte[] payload) {
+        if (payload == null || payload.length == 0) {
+            return "External plugin runner returned an empty error frame";
+        }
+        return ExtPluginResponseDecoder.decodeErrorMessage(JSON_FACTORY, payload, 0, payload.length);
+    }
+
+    /** 直接从 Netty {@link ByteBuf} 流式提取 ERROR 帧错误描述（调用方负责释放）。 */
+    public static String decodeErrorMessage(ByteBuf payloadBuf) {
+        return ExtPluginResponseDecoder.decodeErrorMessage(JSON_FACTORY, payloadBuf);
+    }
+
+    /** 直接从字节切片流式提取 ERROR 帧错误描述。 */
+    public static String decodeErrorMessage(byte[] payload, int offset, int length) {
+        return ExtPluginResponseDecoder.decodeErrorMessage(JSON_FACTORY, payload, offset, length);
+    }
+
+    static String validateHeaderName(String name, String field) throws ExtPluginProtocolException {
+        return ExtPluginResponseDecoder.validateHeaderName(name, field);
+    }
+
+    static String validateHeaderValue(String value, String field) throws ExtPluginProtocolException {
+        return ExtPluginResponseDecoder.validateHeaderValue(value, field);
+    }
+
+    static void rejectFramingHeader(String headerName, String field) throws ExtPluginProtocolException {
+        ExtPluginResponseDecoder.rejectFramingHeader(headerName, field);
+    }
+
+    private static void writeRequestBody(
+            ExtPluginFrameWriter writer,
+            byte[] confPrefix,
+            String method,
+            String path,
+            String uri,
+            String clientIp,
+            HttpHeaders httpHeaders) {
+        writer.writeBytes(confPrefix);
+        writer.writeBytes(JSON_FIELD_METHOD);
+        writer.writeJsonString(method);
+        writer.writeBytes(JSON_FIELD_PATH);
+        writer.writeJsonString(path);
+        writer.writeBytes(JSON_FIELD_URI);
+        writer.writeJsonString(uri);
+        writer.writeBytes(JSON_FIELD_CLIENT_IP);
+        writer.writeJsonString(clientIp);
+        writer.writeBytes(JSON_FIELD_HEADERS_OPEN);
+        if (httpHeaders != null && !httpHeaders.isEmpty()) {
+            writer.writeHttpHeaders(httpHeaders);
+        }
+        writer.writeBytes(JSON_OBJECT_DOUBLE_CLOSE);
+    }
+
+    private static void writeRequestBody(
+            ExtPluginFrameWriter writer,
+            byte[] confPrefix,
+            ExtPluginRequest request) {
         writer.writeBytes(confPrefix);
         writer.writeBytes(JSON_FIELD_METHOD);
         writer.writeJsonString(request.method());
@@ -184,82 +431,6 @@ public final class ExtPluginProtocol {
             }
         }
         writer.writeBytes(JSON_OBJECT_DOUBLE_CLOSE);
-        return writer.finishFrame(TYPE_REQ_CALL);
-    }
-
-    /** 将消息类型与载荷编码为完整的大端序 RVRP v1 帧。 */
-    public static ByteBuffer encodeFrame(int type, byte[] payload) throws ExtPluginProtocolException {
-        if (type < 0 || type > 255) {
-            throw new ExtPluginProtocolException("非法的 RVRP 消息类型: " + type);
-        }
-        byte[] body = payload == null ? EMPTY_PAYLOAD : payload;
-        if (body.length > MAX_FRAME_BYTES) {
-            throw new ExtPluginProtocolException(
-                    "RVRP 发送帧载荷超限: " + body.length + " > " + MAX_FRAME_BYTES);
-        }
-        byte[] frame = new byte[HEADER_BYTES + body.length];
-        writeHeader(frame, type, body.length);
-        if (body.length > 0) {
-            System.arraycopy(body, 0, frame, HEADER_BYTES, body.length);
-        }
-        return ByteBuffer.wrap(frame);
-    }
-
-    /**
-     * 校验 10 字节帧头并在分配载荷缓冲区之前强校验 {@link #MAX_FRAME_BYTES}，防止恶意大长度触发 OOM。
-     *
-     * @param headerBytes 已读满 10 字节的缓冲区（position=0, limit=10）
-     * @return 解析并通过安全校验的帧头
-     */
-    public static FrameHeader decodeHeader(ByteBuffer headerBytes) throws ExtPluginProtocolException {
-        if (headerBytes == null || headerBytes.remaining() != HEADER_BYTES) {
-            throw new ExtPluginProtocolException("RVRP 帧头长度不足 10 字节");
-        }
-        int base = headerBytes.position();
-        if (headerBytes.hasArray()) {
-            return decodeHeader(headerBytes.array(), headerBytes.arrayOffset() + base);
-        }
-        ByteBuffer bigEndian = headerBytes.duplicate().order(ByteOrder.BIG_ENDIAN);
-        return decodeHeaderBytes(
-                bigEndian.get(base),
-                bigEndian.get(base + 1),
-                bigEndian.get(base + 2),
-                bigEndian.get(base + 3),
-                bigEndian.get(base + 4),
-                bigEndian.get(base + 5),
-                bigEndian.getInt(base + 6));
-    }
-
-    /** 直接从字节数组切片解码并校验 10 字节 RVRP 帧头（零 ByteBuffer 分配）。 */
-    static FrameHeader decodeHeader(byte[] bytes, int offset) throws ExtPluginProtocolException {
-        if (bytes == null || offset < 0 || offset + HEADER_BYTES > bytes.length) {
-            throw new ExtPluginProtocolException("RVRP 帧头长度不足 10 字节");
-        }
-        int rawLength = ((bytes[offset + 6] & 0xFF) << 24)
-                | ((bytes[offset + 7] & 0xFF) << 16)
-                | ((bytes[offset + 8] & 0xFF) << 8)
-                | (bytes[offset + 9] & 0xFF);
-        return decodeHeaderBytes(
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-                bytes[offset + 4],
-                bytes[offset + 5],
-                rawLength);
-    }
-
-    static void writeHeader(byte[] target, int type, int payloadLength) {
-        target[0] = MAGIC_0;
-        target[1] = MAGIC_1;
-        target[2] = MAGIC_2;
-        target[3] = MAGIC_3;
-        target[4] = (byte) VERSION_1;
-        target[5] = (byte) type;
-        target[6] = (byte) (payloadLength >>> 24);
-        target[7] = (byte) (payloadLength >>> 16);
-        target[8] = (byte) (payloadLength >>> 8);
-        target[9] = (byte) payloadLength;
     }
 
     private static FrameHeader decodeHeaderBytes(
@@ -284,370 +455,5 @@ public final class ExtPluginProtocol {
                     "RVRP 帧载荷长度超限（拒绝分配内存）: " + unsignedLength + " > " + MAX_FRAME_BYTES);
         }
         return new FrameHeader(type, (int) unsignedLength);
-    }
-
-    /** 将 {@link ExtPluginRequest} 序列化为 UTF-8 JSON 字节数组并校验帧大小上限。 */
-    public static byte[] encodeRequest(ExtPluginRequest request) throws ExtPluginProtocolException {
-        if (request == null) {
-            throw new ExtPluginProtocolException("REQ_CALL 请求对象不能为 null");
-        }
-        ByteBuffer frame = encodeRequestFrame(request);
-        int payloadLength = frame.remaining() - HEADER_BYTES;
-        byte[] payload = new byte[payloadLength];
-        System.arraycopy(frame.array(), frame.arrayOffset() + HEADER_BYTES, payload, 0, payloadLength);
-        return payload;
-    }
-
-    /**
-     * 解码并严格校验 Runner 返回的 {@code RESP_CALL} JSON 载荷：
-     * 校验动作类型、状态码、请求/响应头合法性以及禁止改写 HTTP/1.1 帧头（Content-Length / Transfer-Encoding）。
-     */
-    public static ExtPluginResponse decodeResponse(byte[] payload) throws ExtPluginProtocolException {
-        if (payload == null || payload.length == 0) {
-            throw new ExtPluginProtocolException("RESP_CALL 载荷为空");
-        }
-        return decodeResponse(payload, 0, payload.length);
-    }
-
-    /** 基于 Jackson 流式 {@link JsonParser} 直接从字节切片解码 {@code RESP_CALL}，零 {@code JsonNode} DOM 分配。 */
-    public static ExtPluginResponse decodeResponse(byte[] payload, int offset, int length)
-            throws ExtPluginProtocolException {
-        if (payload == null || length <= 0 || offset < 0 || offset + length > payload.length) {
-            throw new ExtPluginProtocolException("RESP_CALL 载荷为空");
-        }
-        try (JsonParser parser = JSON_FACTORY.createParser(payload, offset, length)) {
-            if (parser.nextToken() != JsonToken.START_OBJECT) {
-                throw new ExtPluginProtocolException("RESP_CALL 顶层必须为 JSON 对象");
-            }
-            String action = null;
-            boolean actionSeen = false;
-            boolean actionInvalid = false;
-
-            Map<String, String> setHeaders = Map.of();
-            Map<String, String> addHeaders = Map.of();
-            List<String> removeHeaders = List.of();
-            String rewriteUri = null;
-            Map<String, String> setRespHeaders = Map.of();
-            Map<String, String> addRespHeaders = Map.of();
-            List<String> removeRespHeaders = List.of();
-
-            int status = DEFAULT_STOP_STATUS;
-            String contentType = HttpConstants.MEDIA_TYPE_JSON_UTF8;
-            Map<String, String> headers = Map.of();
-            String body = "";
-
-            while (parser.nextToken() == JsonToken.FIELD_NAME) {
-                String fieldName = parser.currentName();
-                JsonToken valueToken = parser.nextToken();
-                switch (fieldName) {
-                    case "action" -> {
-                        actionSeen = true;
-                        if (valueToken == JsonToken.VALUE_STRING) {
-                            action = parser.getText().strip().toLowerCase(Locale.ROOT);
-                            actionInvalid = false;
-                        } else {
-                            action = null;
-                            actionInvalid = true;
-                            parser.skipChildren();
-                        }
-                    }
-                    case "setHeaders" -> setHeaders = readHeaderMap(parser, valueToken, "setHeaders", false);
-                    case "addHeaders" -> addHeaders = readHeaderMap(parser, valueToken, "addHeaders", false);
-                    case "removeHeaders" -> removeHeaders = readHeaderNameList(parser, valueToken, "removeHeaders", false);
-                    case "rewriteUri" -> rewriteUri = readRewriteUri(parser, valueToken);
-                    case "setRespHeaders" -> setRespHeaders = readHeaderMap(parser, valueToken, "setRespHeaders", true);
-                    case "addRespHeaders" -> addRespHeaders = readHeaderMap(parser, valueToken, "addRespHeaders", true);
-                    case "removeRespHeaders" -> removeRespHeaders =
-                            readHeaderNameList(parser, valueToken, "removeRespHeaders", true);
-                    case "status" -> status = readStopStatus(parser, valueToken);
-                    case "contentType" -> contentType = readStopContentType(parser, valueToken);
-                    case "headers" -> headers = readHeaderMap(parser, valueToken, "headers", true);
-                    case "body" -> body = readStopBody(parser, valueToken);
-                    default -> parser.skipChildren();
-                }
-            }
-            if (parser.currentToken() != JsonToken.END_OBJECT) {
-                throw new ExtPluginProtocolException("解析 RESP_CALL JSON 失败");
-            }
-            if (!actionSeen || actionInvalid || action == null) {
-                throw new ExtPluginProtocolException("RESP_CALL 缺少字符串字段 'action'");
-            }
-            if ("continue".equals(action)) {
-                return ExtPluginResponse.continueWith(
-                        setHeaders,
-                        addHeaders,
-                        removeHeaders,
-                        rewriteUri,
-                        setRespHeaders,
-                        addRespHeaders,
-                        removeRespHeaders);
-            }
-            if ("stop".equals(action)) {
-                return ExtPluginResponse.stopWith(status, contentType, headers, body);
-            }
-            throw new ExtPluginProtocolException("RESP_CALL 包含未知 action: " + action);
-        } catch (ExtPluginProtocolException ex) {
-            throw ex;
-        } catch (IOException ex) {
-            throw new ExtPluginProtocolException("解析 RESP_CALL JSON 失败", ex);
-        }
-    }
-
-    /** 提取 ERROR 帧中的错误描述（支持 JSON 的 message/error 字段或纯文本）。 */
-    public static String decodeErrorMessage(byte[] payload) {
-        if (payload == null || payload.length == 0) {
-            return "External plugin runner returned an empty error frame";
-        }
-        return decodeErrorMessage(payload, 0, payload.length);
-    }
-
-    /** 直接从字节切片流式提取 ERROR 帧错误描述。 */
-    public static String decodeErrorMessage(byte[] payload, int offset, int length) {
-        if (payload == null || length <= 0 || offset < 0 || offset + length > payload.length) {
-            return "External plugin runner returned an empty error frame";
-        }
-        try (JsonParser parser = JSON_FACTORY.createParser(payload, offset, length)) {
-            if (parser.nextToken() == JsonToken.START_OBJECT) {
-                String message = null;
-                String error = null;
-                while (parser.nextToken() == JsonToken.FIELD_NAME) {
-                    String field = parser.currentName();
-                    JsonToken token = parser.nextToken();
-                    if ("message".equals(field) && token == JsonToken.VALUE_STRING) {
-                        String text = parser.getText();
-                        if (!text.isBlank()) {
-                            message = text;
-                        }
-                    } else if ("error".equals(field) && token == JsonToken.VALUE_STRING) {
-                        String text = parser.getText();
-                        if (!text.isBlank()) {
-                            error = text;
-                        }
-                    } else {
-                        parser.skipChildren();
-                    }
-                }
-                if (message != null) {
-                    return truncate(message);
-                }
-                if (error != null) {
-                    return truncate(error);
-                }
-            }
-        } catch (IOException ignored) {
-            // 非 JSON 载荷直接按 UTF-8 文本展示
-        }
-        return truncate(new String(payload, offset, length, StandardCharsets.UTF_8));
-    }
-
-    private static int readStopStatus(JsonParser parser, JsonToken token) throws IOException {
-        if (token == JsonToken.VALUE_NULL) {
-            return DEFAULT_STOP_STATUS;
-        }
-        if (token != JsonToken.VALUE_NUMBER_INT) {
-            throw new ExtPluginProtocolException("RESP_CALL(stop) 的 status 必须为整数");
-        }
-        long raw = parser.getLongValue();
-        if (raw < HTTP_STATUS_MIN || raw > HTTP_STATUS_MAX) {
-            throw new ExtPluginProtocolException("RESP_CALL(stop) 的 status 必须在 100..599 之间: " + raw);
-        }
-        return (int) raw;
-    }
-
-    private static String readStopContentType(JsonParser parser, JsonToken token) throws IOException {
-        if (token == JsonToken.VALUE_NULL) {
-            return HttpConstants.MEDIA_TYPE_JSON_UTF8;
-        }
-        if (token != JsonToken.VALUE_STRING) {
-            throw new ExtPluginProtocolException("RESP_CALL(stop) 的 contentType 必须为字符串");
-        }
-        String text = parser.getText().strip();
-        if (text.isEmpty()) {
-            return HttpConstants.MEDIA_TYPE_JSON_UTF8;
-        }
-        validateHeaderValue(text, "contentType");
-        return text;
-    }
-
-    private static String readStopBody(JsonParser parser, JsonToken token) throws IOException {
-        if (token == JsonToken.VALUE_NULL) {
-            return "";
-        }
-        if (token != JsonToken.VALUE_STRING) {
-            throw new ExtPluginProtocolException("RESP_CALL(stop) 的 body 必须为字符串");
-        }
-        return parser.getText();
-    }
-
-    private static Map<String, String> readHeaderMap(
-            JsonParser parser,
-            JsonToken startToken,
-            String field,
-            boolean rejectFraming) throws IOException {
-        if (startToken == JsonToken.VALUE_NULL) {
-            return Map.of();
-        }
-        if (startToken != JsonToken.START_OBJECT) {
-            throw new ExtPluginProtocolException("RESP_CALL 字段 '" + field + "' 必须为 JSON 对象");
-        }
-        JsonToken next = parser.nextToken();
-        if (next == JsonToken.END_OBJECT) {
-            return Map.of();
-        }
-        String firstKey = readValidatedHeaderEntryName(parser, next, field, rejectFraming);
-        String firstVal = readValidatedHeaderEntryValue(parser, field, firstKey);
-
-        next = parser.nextToken();
-        if (next == JsonToken.END_OBJECT) {
-            return Collections.singletonMap(firstKey, firstVal);
-        }
-        Map<String, String> result = new LinkedHashMap<>(4);
-        result.put(firstKey, firstVal);
-        while (next == JsonToken.FIELD_NAME) {
-            String name = readValidatedHeaderEntryName(parser, next, field, rejectFraming);
-            String value = readValidatedHeaderEntryValue(parser, field, name);
-            result.put(name, value);
-            next = parser.nextToken();
-        }
-        if (next != JsonToken.END_OBJECT) {
-            throw new ExtPluginProtocolException("RESP_CALL 字段 '" + field + "' 必须为 JSON 对象");
-        }
-        return Collections.unmodifiableMap(result);
-    }
-
-    private static String readValidatedHeaderEntryName(
-            JsonParser parser,
-            JsonToken token,
-            String field,
-            boolean rejectFraming) throws IOException {
-        if (token != JsonToken.FIELD_NAME) {
-            throw new ExtPluginProtocolException("RESP_CALL 字段 '" + field + "' 必须为 JSON 对象");
-        }
-        String name = validateHeaderName(parser.currentName(), field);
-        if (rejectFraming) {
-            rejectFramingHeader(name, field);
-        }
-        return name;
-    }
-
-    private static String readValidatedHeaderEntryValue(
-            JsonParser parser,
-            String field,
-            String headerName) throws IOException {
-        JsonToken valToken = parser.nextToken();
-        if (valToken != JsonToken.VALUE_STRING) {
-            throw new ExtPluginProtocolException(
-                    "RESP_CALL 字段 '" + field + "." + headerName + "' 的值必须为字符串");
-        }
-        return validateHeaderValue(parser.getText(), field);
-    }
-
-    private static List<String> readHeaderNameList(
-            JsonParser parser,
-            JsonToken startToken,
-            String field,
-            boolean rejectFraming) throws IOException {
-        if (startToken == JsonToken.VALUE_NULL) {
-            return List.of();
-        }
-        if (startToken != JsonToken.START_ARRAY) {
-            throw new ExtPluginProtocolException("RESP_CALL 字段 '" + field + "' 必须为字符串数组");
-        }
-        JsonToken item = parser.nextToken();
-        if (item == JsonToken.END_ARRAY) {
-            return List.of();
-        }
-        String first = readValidatedHeaderListItem(parser, item, field, rejectFraming);
-        item = parser.nextToken();
-        if (item == JsonToken.END_ARRAY) {
-            return List.of(first);
-        }
-        List<String> result = new ArrayList<>(4);
-        result.add(first);
-        while (item != JsonToken.END_ARRAY) {
-            result.add(readValidatedHeaderListItem(parser, item, field, rejectFraming));
-            item = parser.nextToken();
-        }
-        return Collections.unmodifiableList(result);
-    }
-
-    private static String readValidatedHeaderListItem(
-            JsonParser parser,
-            JsonToken token,
-            String field,
-            boolean rejectFraming) throws IOException {
-        if (token != JsonToken.VALUE_STRING) {
-            throw new ExtPluginProtocolException("RESP_CALL 字段 '" + field + "' 的元素必须全部为字符串");
-        }
-        String name = validateHeaderName(parser.getText(), field);
-        if (rejectFraming) {
-            rejectFramingHeader(name, field);
-        }
-        return name;
-    }
-
-    private static String readRewriteUri(JsonParser parser, JsonToken token) throws IOException {
-        if (token == JsonToken.VALUE_NULL) {
-            return null;
-        }
-        if (token != JsonToken.VALUE_STRING) {
-            throw new ExtPluginProtocolException("RESP_CALL 字段 'rewriteUri' 必须为字符串");
-        }
-        String uri = parser.getText();
-        if (uri.isBlank()) {
-            return null;
-        }
-        if (containsLineBreakOrNull(uri)) {
-            throw new ExtPluginProtocolException("RESP_CALL 字段 'rewriteUri' 不能包含换行或空字符");
-        }
-        return uri;
-    }
-
-    static String validateHeaderName(String name, String field) throws ExtPluginProtocolException {
-        if (name == null || name.isBlank()) {
-            throw new ExtPluginProtocolException("RESP_CALL 字段 '" + field + "' 包含空 HTTP 头名称");
-        }
-        String trimmed = name.strip();
-        for (int i = 0; i < trimmed.length(); i++) {
-            char ch = trimmed.charAt(i);
-            if (ch <= 0x20 || ch >= 0x7F || ch == ':') {
-                throw new ExtPluginProtocolException(
-                        "RESP_CALL 字段 '" + field + "' 包含非法 HTTP 头名称: " + trimmed);
-            }
-        }
-        return trimmed;
-    }
-
-    static String validateHeaderValue(String value, String field) throws ExtPluginProtocolException {
-        if (value == null || containsLineBreakOrNull(value)) {
-            throw new ExtPluginProtocolException(
-                    "RESP_CALL 字段 '" + field + "' 包含非法 HTTP 头值（含 CR/LF/NUL）");
-        }
-        return value;
-    }
-
-    static void rejectFramingHeader(String headerName, String field) throws ExtPluginProtocolException {
-        String lower = headerName.toLowerCase(Locale.ROOT);
-        if (HEADER_CONTENT_LENGTH.equals(lower) || HEADER_TRANSFER_ENCODING.equals(lower)) {
-            throw new ExtPluginProtocolException(
-                    "禁止外部插件通过 '" + field + "' 改写 HTTP 帧头: " + headerName);
-        }
-    }
-
-    private static boolean containsLineBreakOrNull(String value) {
-        for (int i = 0; i < value.length(); i++) {
-            char ch = value.charAt(i);
-            if (ch == '\r' || ch == '\n' || ch == '\0') {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static String truncate(String text) {
-        if (text.length() <= MAX_ERROR_PREVIEW_CHARS) {
-            return text;
-        }
-        return text.substring(0, MAX_ERROR_PREVIEW_CHARS) + "...";
     }
 }

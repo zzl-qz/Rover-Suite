@@ -8,8 +8,9 @@ mod tests {
     use crate::json::{parse_json, JsonValue};
     use crate::plugin::{Plugin, PluginAction, PluginRegistry, RequestCtx};
     use crate::protocol::{
-        read_frame, write_frame, Frame, HEADER_BYTES, MAGIC, MAX_FRAME_BYTES, TYPE_ERROR,
-        TYPE_PING, TYPE_PONG, TYPE_REQ_CALL, TYPE_RESP_CALL, VERSION_1,
+        read_frame, write_frame, write_frame_buffered, Frame, FrameReader, HEADER_BYTES, MAGIC,
+        MAX_FRAME_BYTES, TYPE_ERROR, TYPE_PING, TYPE_PONG, TYPE_REQ_CALL, TYPE_RESP_CALL,
+        VERSION_1,
     };
     use crate::runner::{dispatch_frame, handle_connection, SocketTarget};
     use std::io::Cursor;
@@ -228,5 +229,32 @@ mod tests {
         drop(client);
         server.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn buffered_frame_reader_handles_sticky_and_large_frames() {
+        let mut wire = Vec::new();
+        let mut scratch = Vec::new();
+        let large_payload = vec![b'a'; 72 * 1024];
+        write_frame_buffered(&mut wire, TYPE_PING, &[], &mut scratch).unwrap();
+        write_frame_buffered(&mut wire, TYPE_REQ_CALL, &large_payload, &mut scratch).unwrap();
+        write_frame_buffered(&mut wire, TYPE_PONG, b"ok", &mut scratch).unwrap();
+
+        let mut cursor = Cursor::new(wire);
+        let mut reader = FrameReader::with_capacity(64);
+        let f1 = reader.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(f1.msg_type, TYPE_PING);
+        assert!(f1.payload.is_empty());
+
+        let f2 = reader.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(f2.msg_type, TYPE_REQ_CALL);
+        assert_eq!(f2.payload.len(), 72 * 1024);
+        assert!(f2.payload.iter().all(|&b| b == b'a'));
+
+        let f3 = reader.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(f3.msg_type, TYPE_PONG);
+        assert_eq!(f3.payload, b"ok");
+
+        assert!(reader.read_frame(&mut cursor).unwrap().is_none());
     }
 }

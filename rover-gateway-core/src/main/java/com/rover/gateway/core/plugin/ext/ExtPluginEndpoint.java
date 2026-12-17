@@ -1,6 +1,7 @@
 package com.rover.gateway.core.plugin.ext;
 
 import com.rover.common.util.Checks;
+import io.netty.channel.unix.DomainSocketAddress;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
@@ -34,11 +35,17 @@ public final class ExtPluginEndpoint {
     private final Kind kind;
     private final String raw;
     private final SocketAddress socketAddress;
+    private final DomainSocketAddress domainSocketAddress;
 
-    private ExtPluginEndpoint(Kind kind, String raw, SocketAddress socketAddress) {
+    private ExtPluginEndpoint(
+            Kind kind,
+            String raw,
+            SocketAddress socketAddress,
+            DomainSocketAddress domainSocketAddress) {
         this.kind = kind;
         this.raw = raw;
         this.socketAddress = socketAddress;
+        this.domainSocketAddress = domainSocketAddress;
     }
 
     /**
@@ -79,7 +86,11 @@ public final class ExtPluginEndpoint {
                 normalized.getBytes(StandardCharsets.UTF_8).length <= MAX_UNIX_PATH_BYTES,
                 () -> new IllegalArgumentException(
                         "Unix Domain Socket 路径长度不能超过 " + MAX_UNIX_PATH_BYTES + " 字节: " + normalized));
-        return new ExtPluginEndpoint(Kind.UNIX, SCHEME_UNIX + normalized, UnixDomainSocketAddress.of(path));
+        return new ExtPluginEndpoint(
+                Kind.UNIX,
+                SCHEME_UNIX + normalized,
+                UnixDomainSocketAddress.of(path),
+                new DomainSocketAddress(normalized));
     }
 
     private static ExtPluginEndpoint parseTcp(String raw) {
@@ -121,7 +132,7 @@ public final class ExtPluginEndpoint {
                 PORT_MIN,
                 PORT_MAX,
                 () -> new IllegalArgumentException("TCP socket 端口必须在 1..65535 之间: " + port));
-        return new ExtPluginEndpoint(Kind.TCP, raw, InetSocketAddress.createUnresolved(host, port));
+        return new ExtPluginEndpoint(Kind.TCP, raw, InetSocketAddress.createUnresolved(host, port), null);
     }
 
     private static boolean containsControlOrWhitespace(String text) {
@@ -144,6 +155,18 @@ public final class ExtPluginEndpoint {
 
     public boolean isTcp() {
         return kind == Kind.TCP;
+    }
+
+    /** 返回 Netty 原生 UDS 连接目标（仅 {@link Kind#UNIX} 有效）。 */
+    public DomainSocketAddress toDomainSocketAddress() {
+        Checks.isTrue(kind == Kind.UNIX && domainSocketAddress != null,
+                () -> new IllegalStateException("仅 UNIX 端点支持 DomainSocketAddress: " + raw));
+        return domainSocketAddress;
+    }
+
+    /** 返回 Netty Bootstrap 使用的远端地址（UNIX 返回缓存的 DomainSocketAddress，TCP 返回未解析地址交由 Netty 异步解析）。 */
+    public SocketAddress resolveNettyAddress() {
+        return kind == Kind.UNIX ? domainSocketAddress : socketAddress;
     }
 
     /** 返回连接目标地址；TCP 每次创建解析地址以支持 DNS 变化。 */

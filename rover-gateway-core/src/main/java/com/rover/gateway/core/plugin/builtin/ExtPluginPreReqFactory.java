@@ -16,10 +16,12 @@ import com.rover.gateway.core.plugin.ext.ExtPluginEndpoint;
 import com.rover.gateway.core.plugin.ext.ExtPluginProtocol;
 import com.rover.gateway.core.plugin.ext.ExtPluginProtocolException;
 import com.rover.gateway.core.plugin.ext.ExtPluginResponse;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoop;
 import io.netty.handler.codec.http.HttpHeaders;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -188,9 +190,12 @@ public final class ExtPluginPreReqFactory implements RoutePluginFactory {
                     && gatewayContext.getRequest() != null)
                     ? gatewayContext.getRequest().headers()
                     : null;
-            ByteBuffer requestFrame;
+            EventLoop eventLoop = resolveEventLoop(context);
+            ByteBufAllocator allocator = resolveAllocator(context);
+            ByteBuf requestFrame;
             try {
-                requestFrame = ExtPluginProtocol.encodeRequestFrame(
+                requestFrame = ExtPluginProtocol.encodeRequestFrameBuf(
+                        allocator,
                         precompiledConfPrefix,
                         context.requestMethod(),
                         context.requestPath(),
@@ -201,9 +206,8 @@ public final class ExtPluginPreReqFactory implements RoutePluginFactory {
                 return handleFailure(context, chain, ex);
             }
 
-            EventLoop eventLoop = resolveEventLoop(context);
             CompletableFuture<Void> result = new CompletableFuture<>();
-            client.callAsyncFrame(requestFrame).whenComplete((response, error) -> {
+            client.callAsyncFrame(requestFrame, eventLoop).whenComplete((response, error) -> {
                 if (eventLoop != null && !eventLoop.inEventLoop()) {
                     try {
                         eventLoop.execute(() -> completeOnTargetThread(context, chain, response, error, result));
@@ -320,6 +324,16 @@ public final class ExtPluginPreReqFactory implements RoutePluginFactory {
                 }
             }
             return null;
+        }
+
+        private static ByteBufAllocator resolveAllocator(RequestContext context) {
+            if (context instanceof GatewayRequestContext gatewayContext) {
+                ChannelHandlerContext chc = gatewayContext.getChannelContext();
+                if (chc != null && chc.alloc() != null) {
+                    return chc.alloc();
+                }
+            }
+            return PooledByteBufAllocator.DEFAULT;
         }
 
         private static Throwable unwrap(Throwable error) {

@@ -3,7 +3,7 @@
 use crate::json::{parse_json, JsonValue};
 use crate::plugin::{PluginAction, PluginRegistry, RequestCtx};
 use crate::protocol::{
-    read_frame, write_frame, Frame, TYPE_ERROR, TYPE_PING, TYPE_PONG, TYPE_REQ_CALL,
+    write_frame_buffered, Frame, FrameReader, TYPE_ERROR, TYPE_PING, TYPE_PONG, TYPE_REQ_CALL,
     TYPE_RESP_CALL,
 };
 use std::io::{self, Read, Write};
@@ -97,9 +97,11 @@ pub fn handle_connection<S: Read + Write>(
     mut stream: S,
     registry: &PluginRegistry,
 ) -> io::Result<()> {
-    while let Some(frame) = read_frame(&mut stream)? {
+    let mut reader = FrameReader::with_capacity(8 * 1024);
+    let mut write_buf = Vec::with_capacity(4 * 1024);
+    while let Some(frame) = reader.read_frame(&mut stream)? {
         let (reply_type, reply_payload) = dispatch_frame(&frame, registry);
-        write_frame(&mut stream, reply_type, &reply_payload)?;
+        write_frame_buffered(&mut stream, reply_type, &reply_payload, &mut write_buf)?;
     }
     Ok(())
 }
