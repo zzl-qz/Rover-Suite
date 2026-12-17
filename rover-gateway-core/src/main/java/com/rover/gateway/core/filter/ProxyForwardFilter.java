@@ -18,8 +18,10 @@ import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.trace.TracePhase;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.extern.slf4j.Slf4j;
 
@@ -30,6 +32,8 @@ import lombok.extern.slf4j.Slf4j;
 public class ProxyForwardFilter implements Filter {
 
     public static final int ORDER = Integer.MAX_VALUE;
+    private static final int STREAM_OWNER_CACHE_SIZE = 64;
+    private static final int STREAM_OWNER_CACHE_MASK = STREAM_OWNER_CACHE_SIZE - 1;
 
     private final HttpProxyClient proxyClient;
     private final UpstreamSelector upstreamSelector;
@@ -37,6 +41,7 @@ public class ProxyForwardFilter implements Filter {
     private final MetricsRegistry metricsRegistry;
     private final InstanceCircuitBreaker circuitBreaker;
     private final RetrySettings retry;
+    private final CachedStreamOwner[] streamOwnerCache = new CachedStreamOwner[STREAM_OWNER_CACHE_SIZE];
 
     public ProxyForwardFilter(
             HttpProxyClient proxyClient,
@@ -82,18 +87,80 @@ public class ProxyForwardFilter implements Filter {
         boolean mayRetry = retry != null && retry.isEnabled()
                 && upstreamSelector.hasSibling(route, target, chosen.instance());
 
-        long proxyStartNanos = System.nanoTime();
-        return forwardOnce(gatewayContext, route, requestPath, chosen, !mayRetry)
-                .thenCompose(first -> retryOrFinish(gatewayContext, route, target, requestPath, chosen, first, mayRetry))
+        boolean traceEnabled = gatewayContext.isTraceEnabled();
+        long proxyStartNanos = traceEnabled ? System.nanoTime() : 0L;
+        if (!mayRetry) {
+            return forwardDirect(gatewayContext, route, requestPath, chosen, traceEnabled, proxyStartNanos);
+        }
+        return forwardOnce(gatewayContext, route, requestPath, chosen, false)
+                .thenCompose(first -> retryOrFinish(gatewayContext, route, target, requestPath, chosen, first, true))
                 .thenApply(attempt -> {
-                    gatewayContext.markPhase(TracePhase.PROXY.phaseName(), System.nanoTime() - proxyStartNanos);
-                    gatewayContext.setUpstreamHostPort(UpstreamSelector.hostPortOf(attempt.instance()));
-                    gatewayContext.setUpstreamCostMillis(attempt.result().upstreamCostMillis());
-                    gatewayContext.setUpstreamConnectFail(attempt.result().connectFail());
-                    gatewayContext.setUpstreamTimeout(attempt.result().timeout());
-                    gatewayContext.completeProxy(attempt.result());
+                    finishProxyAttempt(
+                            gatewayContext,
+                            UpstreamSelector.hostPortOf(attempt.instance()),
+                            attempt.result(),
+                            traceEnabled,
+                            proxyStartNanos);
                     return null;
                 });
+    }
+
+    private CompletableFuture<Void> forwardDirect(
+            GatewayRequestContext gatewayContext,
+            RouteConfig route,
+            String requestPath,
+            ChosenUpstream chosen,
+            boolean traceEnabled,
+            long proxyStartNanos) {
+        String targetUrl = resolveAndLogTargetUrl(gatewayContext, route, requestPath, chosen);
+        ServiceInstance instance = chosen.instance();
+        if (loadBalancer != null && instance != null) {
+            loadBalancer.onStart(instance);
+        }
+        AtomicBoolean breakerReported = (circuitBreaker != null && instance != null) ? new AtomicBoolean() : null;
+        Runnable established = buildEstablishedCallback(instance, breakerReported);
+
+        return proxyClient
+                .forwardAsync(
+                        gatewayContext.getChannelContext(),
+                        gatewayContext.getRequest(),
+                        targetUrl,
+                        gatewayContext.getBodyPipe(),
+                        true,
+                        buildProxyOptions(
+                                route,
+                                chosen.target(),
+                                instance,
+                                established,
+                                gatewayContext::notifyStreamStarted,
+                                gatewayContext.responseHeaderOps(),
+                                gatewayContext))
+                .handle((result, err) -> {
+                    completeAttemptHooks(instance, result, err, breakerReported);
+                    if (err != null) {
+                        throw rethrowUnchecked(err);
+                    }
+                    String hostPort = UpstreamSelector.hostPortOf(instance);
+                    gatewayContext.recordAttempt(hostPort, chosen.target(), result);
+                    finishProxyAttempt(gatewayContext, hostPort, result, traceEnabled, proxyStartNanos);
+                    return null;
+                });
+    }
+
+    private void finishProxyAttempt(
+            GatewayRequestContext gatewayContext,
+            String hostPort,
+            HttpProxyClient.ProxyResult result,
+            boolean traceEnabled,
+            long proxyStartNanos) {
+        if (traceEnabled) {
+            gatewayContext.markPhase(TracePhase.PROXY.phaseName(), System.nanoTime() - proxyStartNanos);
+        }
+        gatewayContext.setUpstreamHostPort(hostPort);
+        gatewayContext.setUpstreamCostMillis(result.upstreamCostMillis());
+        gatewayContext.setUpstreamConnectFail(result.connectFail());
+        gatewayContext.setUpstreamTimeout(result.timeout());
+        gatewayContext.completeProxy(result);
     }
 
     private CompletableFuture<Attempt> retryOrFinish(
@@ -146,34 +213,15 @@ public class ProxyForwardFilter implements Filter {
             String requestPath,
             ChosenUpstream chosen,
             boolean writeClientError) {
-        String rewrittenUri = gatewayContext.rewrittenRequestUri();
-        String targetUrl = rewrittenUri != null
-                ? joinRewrittenUrl(chosen.baseUrl(), rewrittenUri)
-                : joinUrl(
-                        chosen.baseUrl(),
-                        gatewayContext.getRequest().uri(),
-                        requestPath,
-                        route.getStripPrefix());
-        gatewayContext.setTargetUrl(targetUrl);
-        log.debug("Gateway route matched: routeId={}, businessPrefix={}, version={}, targetUrl={}, lb={}",
-                route.getId(),
-                route.getBusinessPrefix(),
-                chosen.target() == null ? "static" : chosen.target().label(),
-                HttpProxyClient.redactTargetUrl(targetUrl),
-                loadBalancer == null ? "none" : loadBalancer.name());
-
+        String targetUrl = resolveAndLogTargetUrl(gatewayContext, route, requestPath, chosen);
         ServiceInstance instance = chosen.instance();
         if (loadBalancer != null && instance != null) {
             loadBalancer.onStart(instance);
         }
 
         // 熔断结果只报一次：长连接（SSE/WS）握手成功即报健康，不等待数小时后流结束。
-        AtomicBoolean breakerReported = new AtomicBoolean();
-        Runnable established = () -> {
-            if (circuitBreaker != null && instance != null && breakerReported.compareAndSet(false, true)) {
-                circuitBreaker.onResult(instance, true);
-            }
-        };
+        AtomicBoolean breakerReported = (circuitBreaker != null && instance != null) ? new AtomicBoolean() : null;
+        Runnable established = buildEstablishedCallback(instance, breakerReported);
 
         return proxyClient
                 .forwardAsync(
@@ -190,26 +238,81 @@ public class ProxyForwardFilter implements Filter {
                                 gatewayContext::notifyStreamStarted,
                                 gatewayContext.responseHeaderOps(),
                                 gatewayContext))
-                .whenComplete((result, err) -> {
-                    if (loadBalancer != null && instance != null) {
-                        loadBalancer.onComplete(instance);
-                    }
-                    if (circuitBreaker != null && instance != null && breakerReported.compareAndSet(false, true)) {
-                        if (err == null && result != null && result.admissionRejected()) {
-                            // 网关自身准入拒绝不是上游故障，也不作为上游健康证据。
-                            circuitBreaker.onAbandoned(instance);
-                        } else {
-                            circuitBreaker.onResult(instance, isUpstreamAlive(result, err));
-                        }
-                    }
-                })
+                .whenComplete((result, err) -> completeAttemptHooks(instance, result, err, breakerReported))
                 .thenApply(result -> {
                     gatewayContext.recordAttempt(UpstreamSelector.hostPortOf(instance), chosen.target(), result);
                     return new Attempt(result, instance);
                 });
     }
 
-    private static ProxyOptions buildProxyOptions(
+    private String resolveAndLogTargetUrl(
+            GatewayRequestContext gatewayContext,
+            RouteConfig route,
+            String requestPath,
+            ChosenUpstream chosen) {
+        String rewrittenUri = gatewayContext.rewrittenRequestUri();
+        String targetUrl = rewrittenUri != null
+                ? joinRewrittenUrl(chosen.baseUrl(), rewrittenUri)
+                : joinUrl(
+                        chosen.baseUrl(),
+                        gatewayContext.getRequest().uri(),
+                        requestPath,
+                        route.getStripPrefix());
+        gatewayContext.setTargetUrl(targetUrl);
+        if (log.isDebugEnabled()) {
+            log.debug("Gateway route matched: routeId={}, businessPrefix={}, version={}, targetUrl={}, lb={}",
+                    route.getId(),
+                    route.getBusinessPrefix(),
+                    chosen.target() == null ? "static" : chosen.target().label(),
+                    HttpProxyClient.redactTargetUrl(targetUrl),
+                    loadBalancer == null ? "none" : loadBalancer.name());
+        }
+        return targetUrl;
+    }
+
+    private Runnable buildEstablishedCallback(ServiceInstance instance, AtomicBoolean breakerReported) {
+        if (breakerReported == null) {
+            return null;
+        }
+        return () -> {
+            if (breakerReported.compareAndSet(false, true)) {
+                circuitBreaker.onResult(instance, true);
+            }
+        };
+    }
+
+    private void completeAttemptHooks(
+            ServiceInstance instance,
+            HttpProxyClient.ProxyResult result,
+            Throwable err,
+            AtomicBoolean breakerReported) {
+        if (loadBalancer != null && instance != null) {
+            loadBalancer.onComplete(instance);
+        }
+        if (breakerReported != null && breakerReported.compareAndSet(false, true)) {
+            if (err == null && result != null && result.admissionRejected()) {
+                // 网关自身准入拒绝不是上游故障，也不作为上游健康证据。
+                circuitBreaker.onAbandoned(instance);
+            } else {
+                circuitBreaker.onResult(instance, isUpstreamAlive(result, err));
+            }
+        }
+    }
+
+    private static RuntimeException rethrowUnchecked(Throwable err) {
+        if (err instanceof CompletionException completionException) {
+            return completionException;
+        }
+        if (err instanceof RuntimeException runtimeException) {
+            return runtimeException;
+        }
+        if (err instanceof Error error) {
+            throw error;
+        }
+        return new CompletionException(err);
+    }
+
+    private ProxyOptions buildProxyOptions(
             RouteConfig route,
             RouteTarget target,
             ServiceInstance instance,
@@ -217,6 +320,33 @@ public class ProxyForwardFilter implements Filter {
             Runnable onStreamStarted,
             List<ResponseHeaderOp> responseHeaderOps,
             GatewayRequestContext requestContext) {
+        ProxyOptions.StreamOwner streamOwner = resolveStreamOwner(route, target, instance);
+        return new ProxyOptions(
+                route.getRequestTimeoutMillis(),
+                route.getStreamIdleTimeoutSeconds(),
+                streamOwner,
+                onEstablished,
+                onStreamStarted,
+                responseHeaderOps,
+                null,
+                requestContext);
+    }
+
+    /** 缓存不可变 StreamOwner（含 isolationKey），避免普通短连接请求每笔重复分配长连接登记元数据。 */
+    private ProxyOptions.StreamOwner resolveStreamOwner(
+            RouteConfig route, RouteTarget target, ServiceInstance instance) {
+        int slot = (System.identityHashCode(route) * 31 + System.identityHashCode(instance)) & STREAM_OWNER_CACHE_MASK;
+        CachedStreamOwner cached = streamOwnerCache[slot];
+        if (cached != null && cached.matches(route, target, instance)) {
+            return cached.owner;
+        }
+        ProxyOptions.StreamOwner owner = createStreamOwner(route, target, instance);
+        streamOwnerCache[slot] = CachedStreamOwner.of(route, target, instance, owner);
+        return owner;
+    }
+
+    private static ProxyOptions.StreamOwner createStreamOwner(
+            RouteConfig route, RouteTarget target, ServiceInstance instance) {
         RouteInstanceIsolationStore.Key isolationKey = null;
         if (instance != null && route.getResourceUid() != null && !route.getResourceUid().isBlank()
                 && route.getId() != null && !route.getId().isBlank() && route.getGeneration() > 0) {
@@ -227,19 +357,11 @@ public class ProxyForwardFilter implements Filter {
                     target == null ? instance.getServiceName() : target.serviceName(),
                     instance.getGroup(), instanceId, instance.getHost(), instance.getPort());
         }
-        return new ProxyOptions(
-                route.getRequestTimeoutMillis(),
-                route.getStreamIdleTimeoutSeconds(),
-                new ProxyOptions.StreamOwner(
-                        route.getResourceUid(), route.getId(), route.getGeneration(),
-                        target == null ? null : target.serviceName(),
-                        target == null ? null : target.group(),
-                        isolationKey),
-                onEstablished,
-                onStreamStarted,
-                responseHeaderOps,
-                null,
-                requestContext);
+        return new ProxyOptions.StreamOwner(
+                route.getResourceUid(), route.getId(), route.getGeneration(),
+                target == null ? null : target.serviceName(),
+                target == null ? null : target.group(),
+                isolationKey);
     }
 
     /** 仅对连接失败且请求体可重放的场景换台重试；超时、5xx 或已发出字节的不重试。 */
@@ -277,38 +399,128 @@ public class ProxyForwardFilter implements Filter {
     }
 
     static String joinRewrittenUrl(String baseUrl, String rewrittenUri) {
-        String trimmedBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
-        String normalizedUri = rewrittenUri.startsWith("/") ? rewrittenUri : "/" + rewrittenUri;
+        boolean trailingSlash = baseUrl.endsWith("/");
+        boolean leadingSlash = rewrittenUri.startsWith("/");
+        if (!trailingSlash && leadingSlash) {
+            return baseUrl.concat(rewrittenUri);
+        }
+        String trimmedBase = trailingSlash ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        String normalizedUri = leadingSlash ? rewrittenUri : "/" + rewrittenUri;
         return trimmedBase + normalizedUri;
     }
 
     static String joinUrl(String baseUrl, String requestUri, String requestPath, String stripPrefix) {
-        String query = extractQuery(requestUri);
+        int queryIndex = requestUri.indexOf('?');
         String forwardPath = requestPath;
-        String normalizedStripPrefix = RouteConfig.normalizePrefix(stripPrefix);
-        if (shouldStripPrefix(normalizedStripPrefix, requestPath)) {
-            forwardPath = requestPath.substring(normalizedStripPrefix.length());
-            if (forwardPath.isBlank()) {
-                forwardPath = "/";
+        if (stripPrefix != null && !stripPrefix.isEmpty()) {
+            String normalizedStripPrefix = RouteConfig.normalizePrefix(stripPrefix);
+            if (shouldStripPrefix(normalizedStripPrefix, requestPath)) {
+                forwardPath = requestPath.substring(normalizedStripPrefix.length());
+                if (forwardPath.isBlank()) {
+                    forwardPath = "/";
+                }
             }
         }
-        String trimmedBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
-        String normalizedPath = forwardPath.startsWith("/") ? forwardPath : "/" + forwardPath;
-        return trimmedBase + normalizedPath + query;
+        boolean trailingSlash = baseUrl.endsWith("/");
+        boolean leadingSlash = forwardPath.startsWith("/");
+        if (queryIndex < 0 && !trailingSlash && leadingSlash) {
+            return baseUrl.concat(forwardPath);
+        }
+        String trimmedBase = trailingSlash ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        String normalizedPath = leadingSlash ? forwardPath : "/" + forwardPath;
+        return queryIndex < 0
+                ? trimmedBase + normalizedPath
+                : trimmedBase + normalizedPath + requestUri.substring(queryIndex);
     }
 
     private static boolean shouldStripPrefix(String stripPrefix, String requestPath) {
         if (stripPrefix == null || stripPrefix.isBlank()) {
             return false;
         }
-        return requestPath.equals(stripPrefix) || requestPath.startsWith(stripPrefix + "/");
-    }
-
-    private static String extractQuery(String requestUri) {
-        int queryIndex = requestUri.indexOf('?');
-        return queryIndex < 0 ? "" : requestUri.substring(queryIndex);
+        int prefixLen = stripPrefix.length();
+        return requestPath.length() >= prefixLen
+                && requestPath.startsWith(stripPrefix)
+                && (requestPath.length() == prefixLen || requestPath.charAt(prefixLen) == '/');
     }
 
     private record Attempt(HttpProxyClient.ProxyResult result, ServiceInstance instance) {
+    }
+
+    private static final class CachedStreamOwner {
+        final RouteConfig route;
+        final RouteTarget target;
+        final ServiceInstance instance;
+        final String routeUid;
+        final String routeId;
+        final long generation;
+        final String host;
+        final int port;
+        final String instanceId;
+        final String group;
+        final String serviceName;
+        final ProxyOptions.StreamOwner owner;
+
+        private CachedStreamOwner(
+                RouteConfig route,
+                RouteTarget target,
+                ServiceInstance instance,
+                String routeUid,
+                String routeId,
+                long generation,
+                String host,
+                int port,
+                String instanceId,
+                String group,
+                String serviceName,
+                ProxyOptions.StreamOwner owner) {
+            this.route = route;
+            this.target = target;
+            this.instance = instance;
+            this.routeUid = routeUid;
+            this.routeId = routeId;
+            this.generation = generation;
+            this.host = host;
+            this.port = port;
+            this.instanceId = instanceId;
+            this.group = group;
+            this.serviceName = serviceName;
+            this.owner = owner;
+        }
+
+        static CachedStreamOwner of(
+                RouteConfig route, RouteTarget target, ServiceInstance instance, ProxyOptions.StreamOwner owner) {
+            return new CachedStreamOwner(
+                    route,
+                    target,
+                    instance,
+                    route.getResourceUid(),
+                    route.getId(),
+                    route.getGeneration(),
+                    instance == null ? null : instance.getHost(),
+                    instance == null ? -1 : instance.getPort(),
+                    instance == null ? null : instance.getInstanceId(),
+                    instance == null ? null : instance.getGroup(),
+                    instance == null ? null : instance.getServiceName(),
+                    owner);
+        }
+
+        boolean matches(RouteConfig candidateRoute, RouteTarget candidateTarget, ServiceInstance candidateInstance) {
+            if (route != candidateRoute || target != candidateTarget || instance != candidateInstance) {
+                return false;
+            }
+            if (generation != candidateRoute.getGeneration()
+                    || !Objects.equals(routeUid, candidateRoute.getResourceUid())
+                    || !Objects.equals(routeId, candidateRoute.getId())) {
+                return false;
+            }
+            if (candidateInstance == null) {
+                return true;
+            }
+            return port == candidateInstance.getPort()
+                    && Objects.equals(host, candidateInstance.getHost())
+                    && Objects.equals(instanceId, candidateInstance.getInstanceId())
+                    && Objects.equals(group, candidateInstance.getGroup())
+                    && Objects.equals(serviceName, candidateInstance.getServiceName());
+        }
     }
 }

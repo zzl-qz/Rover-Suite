@@ -49,9 +49,11 @@ public class UpstreamSelectFilter implements Filter {
             return CompletableFuture.completedFuture(null);
         }
 
-        // 记录前置治理/业务 Filter 链耗时（扣除已标记的 receive/route 阶段）。
-        long filterCostNanos = System.nanoTime() - gatewayContext.getStartNanos() - gatewayContext.phaseCostSumNanos();
-        gatewayContext.markPhase(TracePhase.FILTER.phaseName(), Math.max(0, filterCostNanos));
+        // 记录前置治理/业务 Filter 链耗时（扣除已标记的 receive/route 阶段）；trace 关闭时跳过 nanoTime。
+        if (gatewayContext.isTraceEnabled()) {
+            long filterCostNanos = System.nanoTime() - gatewayContext.getStartNanos() - gatewayContext.phaseCostSumNanos();
+            gatewayContext.markPhase(TracePhase.FILTER.phaseName(), Math.max(0L, filterCostNanos));
+        }
 
         RouteConfig route = gatewayContext.getRoute();
         if (route == null) {

@@ -4,11 +4,9 @@ import com.rover.common.spi.filter.Filter;
 import com.rover.common.spi.filter.FilterChain;
 import com.rover.common.spi.filter.RequestContext;
 import com.rover.gateway.core.route.RouteConfig;
-import com.rover.gateway.core.route.RouteMatchRequest;
 import com.rover.gateway.core.route.RouteMatchResult;
 import com.rover.gateway.core.route.RouteMatcher;
 import com.rover.gateway.core.trace.TracePhase;
-import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -51,15 +49,12 @@ public class RouteMatchFilter implements Filter {
         }
 
         String requestPath = gatewayContext.getRequestPath();
-        RouteMatchRequest matchRequest = new RouteMatchRequest(
-                requestPath,
-                gatewayContext.requestMethod(),
-                gatewayContext.requestHeader(HttpHeaderNames.HOST.toString()),
-                gatewayContext::requestHeader,
-                gatewayContext::queryParam);
-        long routeStartNanos = System.nanoTime();
-        RouteMatchResult matchResult = routeMatcher.match(matchRequest);
-        gatewayContext.markPhase(TracePhase.ROUTE.phaseName(), System.nanoTime() - routeStartNanos);
+        boolean traceEnabled = gatewayContext.isTraceEnabled();
+        long routeStartNanos = traceEnabled ? System.nanoTime() : 0L;
+        RouteMatchResult matchResult = routeMatcher.match(requestPath, gatewayContext.requestMethod(), gatewayContext);
+        if (traceEnabled) {
+            gatewayContext.markPhase(TracePhase.ROUTE.phaseName(), System.nanoTime() - routeStartNanos);
+        }
 
         if (matchResult == null) {
             gatewayContext.writeText(

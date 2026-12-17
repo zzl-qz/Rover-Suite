@@ -1,12 +1,14 @@
 package com.rover.gateway.core.route;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.rover.common.spi.filter.FilterChain;
+import com.rover.common.spi.filter.RequestContext;
 import com.rover.gateway.core.filter.GatewayContextKeys;
 import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.filter.RouteMatchFilter;
@@ -381,6 +383,166 @@ class RadixRouteTreeTest {
         assertEquals(totalMatches, hits);
         assertTrue(elapsedMillis < 1_000.0,
                 "1,000 routes x 100,000 matches 应在 1 秒内完成，实际耗时=" + elapsedMillis + " ms");
+    }
+
+    @Test
+    void skipsHostHeaderLookupWhenTreeHasNoHostRestriction() {
+        RouteConfig staticOrders = route("static-orders", "/api/orders");
+        RouteConfig exactHealth = route("exact-health", "=/api/health");
+        RouteMatcher matcher = new RouteMatcher(List.of(staticOrders, exactHealth));
+        assertFalse(matcher.hasHostRestriction());
+
+        AtomicBoolean hostRead = new AtomicBoolean(false);
+        RequestContext spyCtx = new StubRequestContext("GET", "/api/health", Map.of(), Map.of(), name -> {
+            if ("host".equalsIgnoreCase(name)) {
+                hostRead.set(true);
+            }
+        });
+
+        RouteMatchResult r1 = matcher.match("/api/health", "GET", spyCtx);
+        RouteMatchResult r2 = matcher.match("/api/orders/123", "GET", spyCtx);
+        assertNotNull(r1);
+        assertEquals("exact-health", r1.route().getId());
+        assertNotNull(r2);
+        assertEquals("static-orders", r2.route().getId());
+        assertFalse(hostRead.get(), "全表无 Host 限制时不得读取 Host 请求头");
+    }
+
+    @Test
+    void staticFastPathMatchesDynamicPriorityAndFallbackEquivalently() {
+        RouteConfig rootWildcard = route("root-wild", "/*rest");
+        rootWildcard.setPriority(5);
+        rootWildcard.setConditions(List.of(RouteCondition.of("header", "X-Catch-All", "==", "1")));
+
+        RouteConfig highParam = route("high-param", "/api/users/:id");
+        highParam.setPriority(50);
+        highParam.setMethods(List.of("DELETE"));
+
+        RouteConfig exactParam = route("exact-param", "=/api/items/:itemId");
+        exactParam.setMethods(List.of("GET"));
+
+        RouteConfig postStaticMe = route("post-me", "/api/users/me");
+        postStaticMe.setMethods(List.of("POST"));
+
+        RouteConfig getParamUser = route("get-user", "/api/users/:id");
+        getParamUser.setMethods(List.of("GET"));
+
+        RouteConfig exactItemSpecial = route("item-special", "=/api/items/special");
+        exactItemSpecial.setMethods(List.of("POST"));
+
+        RouteConfig apiPrefix = route("api-prefix", "/api");
+        apiPrefix.setPriority(-5);
+
+        RouteMatcher matcher = new RouteMatcher(List.of(
+                rootWildcard, highParam, exactParam, postStaticMe, getParamUser, exactItemSpecial, apiPrefix));
+
+        // 命中高优先级条件通配路由，覆盖低优先级静态路由
+        RouteMatchResult wildHit = matcher.match(
+                req("/api/users/me", "POST", null, Map.of("X-Catch-All", "1"), Map.of()));
+        assertNotNull(wildHit);
+        assertEquals("root-wild", wildHit.route().getId());
+        assertEquals(Map.of("rest", "api/users/me"), wildHit.pathParams());
+
+        // 命中高优先级 DELETE :id，覆盖静态 /api/users/me
+        RouteMatchResult delHit = matcher.match(req("/api/users/me", "DELETE", null, Map.of(), Map.of()));
+        assertNotNull(delHit);
+        assertEquals("high-param", delHit.route().getId());
+        assertEquals(Map.of("id", "me"), delHit.pathParams());
+
+        // POST /api/users/me 命中静态路由
+        RouteMatchResult postHit = matcher.match(req("/api/users/me", "POST", null, Map.of(), Map.of()));
+        assertNotNull(postHit);
+        assertEquals("post-me", postHit.route().getId());
+        assertTrue(postHit.pathParams().isEmpty());
+
+        // GET /api/users/me 回落到 :id 参数路由
+        RouteMatchResult getHit = matcher.match(req("/api/users/me", "GET", null, Map.of(), Map.of()));
+        assertNotNull(getHit);
+        assertEquals("get-user", getHit.route().getId());
+        assertEquals(Map.of("id", "me"), getHit.pathParams());
+
+        // =/api/items/:itemId（带精确标记的参数路由）在 GET /api/items/special 时不被静态快路径误吞
+        RouteMatchResult exactParamHit = matcher.match(req("/api/items/special", "GET", null, Map.of(), Map.of()));
+        assertNotNull(exactParamHit);
+        assertEquals("exact-param", exactParamHit.route().getId());
+        assertEquals(Map.of("itemId", "special"), exactParamHit.pathParams());
+
+        // POST /api/items/special 命中纯静态精确路由
+        RouteMatchResult staticSpecial = matcher.match(req("/api/items/special", "POST", null, Map.of(), Map.of()));
+        assertNotNull(staticSpecial);
+        assertEquals("item-special", staticSpecial.route().getId());
+
+        // PUT /api/items/special 回落到低优先级 /api 前缀
+        RouteMatchResult fallback = matcher.match(req("/api/items/special", "PUT", null, Map.of(), Map.of()));
+        assertNotNull(fallback);
+        assertEquals("api-prefix", fallback.route().getId());
+    }
+
+    private static final class StubRequestContext implements RequestContext {
+        private final String method;
+        private final String path;
+        private final Map<String, String> headers;
+        private final Map<String, String> queries;
+        private final java.util.function.Consumer<String> onHeaderRead;
+
+        StubRequestContext(
+                String method,
+                String path,
+                Map<String, String> headers,
+                Map<String, String> queries,
+                java.util.function.Consumer<String> onHeaderRead) {
+            this.method = method;
+            this.path = path;
+            this.headers = headers;
+            this.queries = queries;
+            this.onHeaderRead = onHeaderRead;
+        }
+
+        @Override
+        public Object getAttribute(String key) {
+            return null;
+        }
+
+        @Override
+        public void setAttribute(String key, Object value) {
+        }
+
+        @Override
+        public boolean isCompleted() {
+            return false;
+        }
+
+        @Override
+        public void markCompleted() {
+        }
+
+        @Override
+        public String requestMethod() {
+            return method;
+        }
+
+        @Override
+        public String getRequestPath() {
+            return path;
+        }
+
+        @Override
+        public String requestPath() {
+            return path;
+        }
+
+        @Override
+        public String requestHeader(String name) {
+            if (onHeaderRead != null) {
+                onHeaderRead.accept(name);
+            }
+            return headers.get(name);
+        }
+
+        @Override
+        public String queryParam(String name) {
+            return queries.get(name);
+        }
     }
 
     private static RouteConfig route(String id, String prefix) {

@@ -11,7 +11,9 @@ import com.rover.gateway.core.trace.RequestTrace;
 import com.rover.gateway.core.trace.TracePhase;
 import com.rover.gateway.core.trace.TraceSettings;
 import com.rover.gateway.core.trace.W3cTraceContext;
+import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpRequest;
+import io.netty.util.AsciiString;
 import java.util.concurrent.ThreadLocalRandom;
 import lombok.extern.slf4j.Slf4j;
 
@@ -21,6 +23,9 @@ public final class GatewayRequestTracer {
 
     private static final int DEFAULT_INTERNAL_ERROR_STATUS = 500;
     private static final long NANOS_PER_MILLI = 1_000_000L;
+    private static final AsciiString TRACEPARENT_HEADER = AsciiString.cached(W3cTraceContext.TRACEPARENT_HEADER);
+    private static final AsciiString TRACESTATE_HEADER = AsciiString.cached(W3cTraceContext.TRACESTATE_HEADER);
+    private static final AsciiString LEGACY_TRACE_ID_HEADER = AsciiString.cached(HttpConstants.TRACE_ID_HEADER);
 
     private static volatile OtlpTraceExporter defaultOtlpExporter;
 
@@ -49,25 +54,28 @@ public final class GatewayRequestTracer {
      * 在请求入口解析/生成 W3C Trace Context，并更新入站头上的出站 {@code traceparent} 与兼容 {@code X-Rover-Trace-Id}。
      */
     public static void attachTraceId(HttpRequest request, GatewayRequestContext context, boolean enabled) {
-        String incomingTraceparent = request.headers().get(W3cTraceContext.TRACEPARENT_HEADER);
+        HttpHeaders headers = request.headers();
+        String incomingTraceparent = headers.get(TRACEPARENT_HEADER);
         boolean hasValidIncoming = W3cTraceContext.isValidTraceparent(incomingTraceparent);
         if (!enabled && !hasValidIncoming) {
-            String legacyTraceId = request.headers().get(HttpConstants.TRACE_ID_HEADER);
+            String legacyTraceId = headers.get(LEGACY_TRACE_ID_HEADER);
             if (legacyTraceId != null && !legacyTraceId.isBlank()) {
                 context.setAttribute(GatewayContextKeys.TRACE_ID, legacyTraceId);
             }
             return;
         }
-        W3cTraceContext traceContext = context.traceContext();
-        request.headers().set(W3cTraceContext.TRACEPARENT_HEADER, traceContext.outboundTraceparent());
-        if (traceContext.traceState() != null) {
-            request.headers().set(W3cTraceContext.TRACESTATE_HEADER, traceContext.traceState());
-        }
-        String existingHeader = request.headers().get(HttpConstants.TRACE_ID_HEADER);
+        String incomingTracestate = headers.get(TRACESTATE_HEADER);
+        W3cTraceContext traceContext = hasValidIncoming
+                ? W3cTraceContext.fromValidatedIncoming(incomingTraceparent, incomingTracestate)
+                : W3cTraceContext.fresh(incomingTracestate);
+        context.setTraceContext(traceContext);
+        headers.set(TRACEPARENT_HEADER, traceContext.outboundTraceparent());
+        String traceId = traceContext.traceId();
+        String existingHeader = headers.get(LEGACY_TRACE_ID_HEADER);
         if (existingHeader == null || existingHeader.isBlank()) {
-            request.headers().set(HttpConstants.TRACE_ID_HEADER, traceContext.traceId());
+            headers.set(LEGACY_TRACE_ID_HEADER, traceId);
         }
-        context.setAttribute(GatewayContextKeys.TRACE_ID, traceContext.traceId());
+        context.setAttribute(GatewayContextKeys.TRACE_ID, traceId);
     }
 
     /** 实例方式记录采样 Trace，并在配置了导出器时非阻塞投递至 OTLP。 */
@@ -92,17 +100,17 @@ public final class GatewayRequestTracer {
         }
         long totalNanos = System.nanoTime() - context.getStartNanos();
         long totalCostMs = totalNanos / NANOS_PER_MILLI;
-        long writeNanos = Math.max(0L, totalNanos - context.phaseCostSumNanos());
-        context.markPhase(TracePhase.WRITE.phaseName(), writeNanos);
-
-        W3cTraceContext traceContext = context.traceContext();
         boolean slow = totalCostMs >= settings.getSlowThresholdMillis();
-        boolean parentSampled = traceContext.parentSpanId() != null && traceContext.isSampled();
-        boolean sampled = parentSampled || (settings.getSampleRate() > 0
-                && ThreadLocalRandom.current().nextDouble() < settings.getSampleRate());
+        W3cTraceContext traceContext = context.traceContext();
+        boolean parentSampled = traceContext.isInherited() && traceContext.isSampled();
+        double sampleRate = settings.getSampleRate();
+        boolean sampled = parentSampled || (sampleRate > 0.0
+                && ThreadLocalRandom.current().nextDouble() < sampleRate);
         if (!slow && !sampled) {
             return;
         }
+        long writeNanos = Math.max(0L, totalNanos - context.phaseCostSumNanos());
+        context.markPhase(TracePhase.WRITE.phaseName(), writeNanos);
 
         try {
             RouteConfig route = context.getRoute();

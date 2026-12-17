@@ -165,4 +165,60 @@ class W3cTraceContextTest {
         assertTrue(logLine.contains("traceId=" + context.traceId() + " spanId=" + context.spanId()),
                 "Unexpected access log line: " + logLine);
     }
+
+    @Test
+    void shouldPreserveParentFlagsAndVersionNormalizationInValidatedIncoming() {
+        String version01Unsampled = "01-" + SAMPLE_TRACE_ID + "-" + SAMPLE_SPAN_ID + "-02";
+        assertTrue(W3cTraceContext.isValidTraceparent(version01Unsampled));
+        W3cTraceContext unsampled = W3cTraceContext.fromValidatedIncoming(version01Unsampled, "vendor=abc");
+        assertTrue(unsampled.isInherited());
+        assertFalse(unsampled.isSampled(), "flags=02 最低采样位为 0，应视为未采样");
+        assertEquals("02", unsampled.traceFlags());
+        assertEquals(SAMPLE_TRACE_ID, unsampled.traceId());
+        assertEquals(SAMPLE_SPAN_ID, unsampled.parentSpanId());
+        assertTrue(unsampled.outboundTraceparent().startsWith("00-" + SAMPLE_TRACE_ID + "-"));
+        assertTrue(unsampled.outboundTraceparent().endsWith("-02"));
+        assertEquals("vendor=abc", unsampled.traceState());
+
+        String flags03Sampled = "00-" + SAMPLE_TRACE_ID + "-" + SAMPLE_SPAN_ID + "-03";
+        W3cTraceContext sampled = W3cTraceContext.fromValidatedIncoming(flags03Sampled, null);
+        assertTrue(sampled.isSampled(), "flags=03 最低采样位为 1，应视为已采样");
+        assertEquals("03", sampled.traceFlags());
+        assertEquals(W3cTraceContext.formatTraceparent(sampled.traceId(), sampled.spanId(), "03"),
+                sampled.outboundTraceparent());
+
+        // 防御性兜底：误传非法长度给 fromValidatedIncoming 时回退生成合法新链路
+        W3cTraceContext fallback = W3cTraceContext.fromValidatedIncoming("invalid", "k=v");
+        assertFalse(fallback.isInherited());
+        assertTrue(fallback.isSampled());
+        assertEquals("01", fallback.traceFlags());
+        assertTrue(W3cTraceContext.isValidTraceparent(fallback.outboundTraceparent()));
+    }
+
+    @Test
+    void shouldSkipTraceCreationWhenDisabledAndNoValidIncomingHeader() {
+        DefaultFullHttpRequest inbound = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.GET, "/api/ping");
+        inbound.headers().set(HttpConstants.TRACE_ID_HEADER, "legacy-id-99");
+        GatewayRequestContext context = new GatewayRequestContext(null, inbound, "/api/ping");
+
+        GatewayRequestTracer.attachTraceId(inbound, context, false);
+
+        assertEquals("legacy-id-99", context.getAttribute(GatewayContextKeys.TRACE_ID));
+        assertNull(inbound.headers().get(W3cTraceContext.TRACEPARENT_HEADER));
+
+        // 即使 trace 关闭，携带合法入站 traceparent 时仍应继承并向下游透传
+        DefaultFullHttpRequest withIncoming = new DefaultFullHttpRequest(
+                HttpVersion.HTTP_1_1, HttpMethod.GET, "/api/ping");
+        withIncoming.headers().set(W3cTraceContext.TRACEPARENT_HEADER, VALID_UNSAMPLED);
+        GatewayRequestContext inheritedCtx = new GatewayRequestContext(null, withIncoming, "/api/ping");
+        GatewayRequestTracer.attachTraceId(withIncoming, inheritedCtx, false);
+
+        assertTrue(inheritedCtx.traceContext().isInherited());
+        assertFalse(inheritedCtx.traceContext().isSampled());
+        assertEquals(SAMPLE_TRACE_ID, inheritedCtx.traceId());
+        assertEquals(inheritedCtx.outboundTraceparent(),
+                withIncoming.headers().get(W3cTraceContext.TRACEPARENT_HEADER));
+        assertTrue(inheritedCtx.outboundTraceparent().endsWith("-00"));
+    }
 }

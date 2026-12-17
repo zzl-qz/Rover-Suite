@@ -7,7 +7,11 @@ import com.rover.common.spi.loadbalance.LoadBalancer;
 import com.rover.gateway.core.discovery.DiscoveryType;
 import com.rover.gateway.core.filter.circuit.InstanceCircuitBreaker;
 import com.rover.gateway.core.health.InstanceHealthTracker;
+import com.rover.gateway.core.loadbalance.LeastConnectionsLoadBalancer;
+import com.rover.gateway.core.loadbalance.RandomLoadBalancer;
+import com.rover.gateway.core.loadbalance.RoundRobinLoadBalancer;
 import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
+import com.rover.gateway.core.loadbalance.WeightedRoundRobinLoadBalancer;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteInstanceIsolationStore;
 import com.rover.gateway.core.route.RouteTarget;
@@ -17,6 +21,8 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -31,12 +37,23 @@ public class UpstreamSelector {
     /** 仅在过滤器链装配阶段临时传递运行时健康追踪器，构造后固化为 final 字段，热路径零 ThreadLocal 访问。 */
     private static final ThreadLocal<InstanceHealthTracker> SCOPED_HEALTH_TRACKER = new ThreadLocal<>();
 
+    private static final int HOST_PORT_CACHE_SIZE = 128;
+    private static final int HOST_PORT_CACHE_MASK = HOST_PORT_CACHE_SIZE - 1;
+    private static final int STATIC_ROUTE_CACHE_SIZE = 64;
+    private static final int STATIC_ROUTE_CACHE_MASK = STATIC_ROUTE_CACHE_SIZE - 1;
+    private static final String METADATA_BASE_URL = "baseUrl";
+
+    /** 实例到 host:port 与默认 HTTP 基址的直接映射缓存，避免每请求重复拼接字符串。 */
+    private static final HostPortEntry[] HOST_PORT_CACHE = new HostPortEntry[HOST_PORT_CACHE_SIZE];
+
     private final DiscoveryType discoveryType;
     private final ServiceDiscovery serviceDiscovery;
     private final LoadBalancer loadBalancer;
+    private final boolean needsClientIpForLoadBalance;
     private final InstanceCircuitBreaker circuitBreaker;
     private final RouteInstanceIsolationStore isolationStore;
     private final InstanceHealthTracker healthTracker;
+    private final StaticRouteEntry[] staticRouteCache = new StaticRouteEntry[STATIC_ROUTE_CACHE_SIZE];
 
     public UpstreamSelector(
             DiscoveryType discoveryType,
@@ -58,6 +75,11 @@ public class UpstreamSelector {
         this.discoveryType = discoveryType == null ? DiscoveryType.STATIC : discoveryType;
         this.serviceDiscovery = serviceDiscovery;
         this.loadBalancer = loadBalancer;
+        this.needsClientIpForLoadBalance = loadBalancer != null
+                && !(loadBalancer instanceof RoundRobinLoadBalancer)
+                && !(loadBalancer instanceof RandomLoadBalancer)
+                && !(loadBalancer instanceof WeightedRoundRobinLoadBalancer)
+                && !(loadBalancer instanceof LeastConnectionsLoadBalancer);
         this.circuitBreaker = circuitBreaker;
         this.isolationStore = isolationStore;
         this.healthTracker = healthTracker;
@@ -88,6 +110,11 @@ public class UpstreamSelector {
         if (targets == null || targets.isEmpty()) {
             return null;
         }
+        // 单目标版本无需计算粘性键（跳过客户端 IP 解析与哈希），保持与 WeightedTargetRouter 严格等价。
+        if (targets.size() == 1) {
+            RouteTarget only = targets.get(0);
+            return only != null && only.weight() > 0 ? only : null;
+        }
         return WeightedTargetRouter.select(route, stickyKey(route, context));
     }
 
@@ -97,10 +124,17 @@ public class UpstreamSelector {
             RouteTarget target,
             GatewayRequestContext context,
             Set<String> exclude) {
-        long discoveryStart = System.nanoTime();
-        List<ServiceInstance> instances = listInstances(route, target);
-        String clusterKey = clusterKeyOf(route, target);
-        context.markPhase(TracePhase.DISCOVERY.phaseName(), System.nanoTime() - discoveryStart);
+        boolean traceEnabled = context != null && context.isTraceEnabled();
+        long discoveryStart = traceEnabled ? System.nanoTime() : 0L;
+        boolean useDiscovery = target != null && discoveryType.usesServiceDiscovery();
+        StaticRouteEntry staticEntry = useDiscovery ? null : resolveStaticRoute(route);
+        List<ServiceInstance> instances = useDiscovery
+                ? (serviceDiscovery == null ? null : serviceDiscovery.getInstances(target.serviceName(), target.group()))
+                : staticEntry.instances;
+        String clusterKey = useDiscovery ? target.clusterKey() : staticEntry.clusterKey;
+        if (traceEnabled) {
+            context.markPhase(TracePhase.DISCOVERY.phaseName(), System.nanoTime() - discoveryStart);
+        }
 
         if (instances == null || instances.isEmpty()) {
             log.warn("无可用上游: discovery={}, clusterKey={}", discoveryType, clusterKey);
@@ -127,7 +161,11 @@ public class UpstreamSelector {
         if (chosen == null) {
             return null;
         }
-        return ChosenUpstream.of(StaticUpstreamCluster.baseUrlOf(chosen), chosen, target);
+        if (staticEntry != null && staticEntry.singleChosen != null
+                && staticEntry.singleChosen.instance() == chosen && target == null) {
+            return staticEntry.singleChosen;
+        }
+        return ChosenUpstream.of(cachedBaseUrlOf(chosen), chosen, target);
     }
 
     /** 判断同一版本内是否还有另一台可用实例，供重试前置判断（不推进 LB 指针）。 */
@@ -135,20 +173,24 @@ public class UpstreamSelector {
         if (chosen == null) {
             return false;
         }
-        List<ServiceInstance> instances = listInstances(route, target);
-        if (instances == null || instances.isEmpty()) {
+        boolean useDiscovery = target != null && discoveryType.usesServiceDiscovery();
+        StaticRouteEntry staticEntry = useDiscovery ? null : resolveStaticRoute(route);
+        List<ServiceInstance> instances = useDiscovery
+                ? (serviceDiscovery == null ? null : serviceDiscovery.getInstances(target.serviceName(), target.group()))
+                : staticEntry.instances;
+        if (instances == null || instances.size() <= 1) {
             return false;
         }
         List<ServiceInstance> candidates = applyIsolation(route, target, instances);
-        if (candidates == null || candidates.isEmpty()) {
+        if (candidates == null || candidates.size() <= 1) {
             return false;
         }
-        candidates = applyHealthFilter(candidates, clusterKeyOf(route, target));
-        if (candidates.isEmpty()) {
+        String clusterKey = useDiscovery ? target.clusterKey() : staticEntry.clusterKey;
+        candidates = applyHealthFilter(candidates, clusterKey);
+        if (candidates.size() <= 1) {
             return false;
         }
-        candidates = applyCircuitAndExclude(candidates, Set.of(hostPortOf(chosen)));
-        return candidates != null && !candidates.isEmpty();
+        return hasAvailableSibling(candidates, chosen);
     }
 
     /**
@@ -202,7 +244,7 @@ public class UpstreamSelector {
         if (instance == null) {
             return null;
         }
-        return instance.getHost() + ":" + instance.getPort();
+        return hostPortEntryOf(instance).hostPort;
     }
 
     public static String groupOf(RouteTarget target) {
@@ -211,29 +253,37 @@ public class UpstreamSelector {
 
     private ServiceInstance chooseInstance(
             String clusterKey, List<ServiceInstance> candidates, GatewayRequestContext context) {
-        if (loadBalancer == null) {
+        // 单候选实例直接短路：跳过客户端 IP 字符串分配、LoadBalanceContext 分配与 LB 计数器访问。
+        if (loadBalancer == null || candidates.size() == 1) {
             return candidates.get(0);
         }
-        long lbStart = System.nanoTime();
-        LoadBalanceContext lbContext = LoadBalanceContext.of(
-                clusterKey, candidates, context, resolveClientIp(context));
+        boolean traceEnabled = context != null && context.isTraceEnabled();
+        long lbStart = traceEnabled ? System.nanoTime() : 0L;
+        String clientIp = needsClientIpForLoadBalance ? resolveClientIp(context) : null;
+        LoadBalanceContext lbContext = LoadBalanceContext.of(clusterKey, candidates, context, clientIp);
         ServiceInstance chosen = loadBalancer.choose(lbContext);
-        context.markPhase(TracePhase.LOAD_BALANCE.phaseName(), System.nanoTime() - lbStart);
+        if (traceEnabled) {
+            context.markPhase(TracePhase.LOAD_BALANCE.phaseName(), System.nanoTime() - lbStart);
+        }
         return chosen;
     }
 
-    /**
-     * 读取发现缓存或静态集群，不走 LB。
-     * 某版本组无可用实例时直接返回空列表（上层回 503），绝不静默回落到其他版本。
-     */
-    private List<ServiceInstance> listInstances(RouteConfig route, RouteTarget target) {
-        if (target != null && discoveryType.usesServiceDiscovery()) {
-            if (serviceDiscovery == null) {
-                return null;
+    private boolean hasAvailableSibling(List<ServiceInstance> candidates, ServiceInstance chosen) {
+        List<ServiceInstance> available = candidates;
+        if (circuitBreaker != null) {
+            available = circuitBreaker.filterAvailable(candidates);
+            if (available == null || available.isEmpty()) {
+                return false;
             }
-            return serviceDiscovery.getInstances(target.serviceName(), target.group());
         }
-        return StaticUpstreamCluster.instancesOf(route);
+        String chosenHostPort = hostPortOf(chosen);
+        for (int i = 0; i < available.size(); i++) {
+            ServiceInstance candidate = available.get(i);
+            if (candidate != null && !Objects.equals(chosenHostPort, hostPortOf(candidate))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 熔断过滤后再剔除已尝试实例；返回 null 表示全部熔断（仅首次选点转成 CIRCUIT_OPEN）。 */
@@ -270,6 +320,9 @@ public class UpstreamSelector {
     }
 
     private static String resolveClientIp(GatewayRequestContext context) {
+        if (context == null || context.getChannelContext() == null || context.getChannelContext().channel() == null) {
+            return null;
+        }
         SocketAddress remote = context.getChannelContext().channel().remoteAddress();
         if (remote instanceof InetSocketAddress inet) {
             return inet.getAddress() == null ? inet.getHostString() : inet.getAddress().getHostAddress();
@@ -277,7 +330,141 @@ public class UpstreamSelector {
         return remote == null ? null : remote.toString();
     }
 
-    private static String clusterKeyOf(RouteConfig route, RouteTarget target) {
-        return target != null ? target.clusterKey() : StaticUpstreamCluster.clusterKey(route);
+    private StaticRouteEntry resolveStaticRoute(RouteConfig route) {
+        if (route == null) {
+            return StaticRouteEntry.EMPTY;
+        }
+        int slot = System.identityHashCode(route) & STATIC_ROUTE_CACHE_MASK;
+        StaticRouteEntry cached = staticRouteCache[slot];
+        if (cached != null && cached.matches(route)) {
+            return cached;
+        }
+        String clusterKey = StaticUpstreamCluster.clusterKey(route);
+        List<ServiceInstance> instances = StaticUpstreamCluster.instancesOf(route);
+        ChosenUpstream singleChosen = null;
+        if (instances != null && instances.size() == 1) {
+            ServiceInstance only = instances.get(0);
+            if (only != null) {
+                singleChosen = ChosenUpstream.of(cachedBaseUrlOf(only), only, null);
+            }
+        }
+        StaticRouteEntry entry = StaticRouteEntry.of(route, clusterKey, instances, singleChosen);
+        staticRouteCache[slot] = entry;
+        return entry;
+    }
+
+    private static String cachedBaseUrlOf(ServiceInstance instance) {
+        if (instance == null) {
+            return null;
+        }
+        Map<String, String> metadata = instance.getMetadata();
+        if (metadata == null || metadata.isEmpty()) {
+            return hostPortEntryOf(instance).httpBaseUrl;
+        }
+        String base = metadata.get(METADATA_BASE_URL);
+        if (base != null && !base.isBlank()) {
+            return base;
+        }
+        return StaticUpstreamCluster.baseUrlOf(instance);
+    }
+
+    private static HostPortEntry hostPortEntryOf(ServiceInstance instance) {
+        int slot = System.identityHashCode(instance) & HOST_PORT_CACHE_MASK;
+        HostPortEntry cached = HOST_PORT_CACHE[slot];
+        String host = instance.getHost();
+        int port = instance.getPort();
+        if (cached != null && cached.instance == instance
+                && cached.port == port && Objects.equals(cached.host, host)) {
+            return cached;
+        }
+        String hostPort = host + ":" + port;
+        String formattedHost = host == null ? "" : (host.indexOf(':') >= 0 && !host.startsWith("[") ? "[" + host + "]" : host);
+        String httpBaseUrl = "http://" + formattedHost + ":" + port;
+        HostPortEntry entry = new HostPortEntry(instance, host, port, hostPort, httpBaseUrl);
+        HOST_PORT_CACHE[slot] = entry;
+        return entry;
+    }
+
+    private static final class HostPortEntry {
+        final ServiceInstance instance;
+        final String host;
+        final int port;
+        final String hostPort;
+        final String httpBaseUrl;
+
+        HostPortEntry(ServiceInstance instance, String host, int port, String hostPort, String httpBaseUrl) {
+            this.instance = instance;
+            this.host = host;
+            this.port = port;
+            this.hostPort = hostPort;
+            this.httpBaseUrl = httpBaseUrl;
+        }
+    }
+
+    private static final class StaticRouteEntry {
+        static final StaticRouteEntry EMPTY = new StaticRouteEntry(
+                null, null, null, null, List.of(), "static:unknown", List.of(), null);
+
+        final RouteConfig route;
+        final String id;
+        final String businessPrefix;
+        final String targetUrl;
+        final List<String> targetUrlsSnapshot;
+        final String clusterKey;
+        final List<ServiceInstance> instances;
+        final ChosenUpstream singleChosen;
+
+        private StaticRouteEntry(
+                RouteConfig route,
+                String id,
+                String businessPrefix,
+                String targetUrl,
+                List<String> targetUrlsSnapshot,
+                String clusterKey,
+                List<ServiceInstance> instances,
+                ChosenUpstream singleChosen) {
+            this.route = route;
+            this.id = id;
+            this.businessPrefix = businessPrefix;
+            this.targetUrl = targetUrl;
+            this.targetUrlsSnapshot = targetUrlsSnapshot;
+            this.clusterKey = clusterKey;
+            this.instances = instances;
+            this.singleChosen = singleChosen;
+        }
+
+        static StaticRouteEntry of(
+                RouteConfig route,
+                String clusterKey,
+                List<ServiceInstance> instances,
+                ChosenUpstream singleChosen) {
+            List<String> rawUrls = route.getTargetUrls();
+            List<String> snapshot = rawUrls == null || rawUrls.isEmpty() ? List.of() : List.copyOf(rawUrls);
+            return new StaticRouteEntry(
+                    route,
+                    route.getId(),
+                    route.getBusinessPrefix(),
+                    route.getTargetUrl(),
+                    snapshot,
+                    clusterKey,
+                    instances == null ? List.of() : instances,
+                    singleChosen);
+        }
+
+        boolean matches(RouteConfig candidate) {
+            if (route != candidate) {
+                return false;
+            }
+            if (!Objects.equals(id, candidate.getId())
+                    || !Objects.equals(businessPrefix, candidate.getBusinessPrefix())
+                    || !Objects.equals(targetUrl, candidate.getTargetUrl())) {
+                return false;
+            }
+            List<String> currentUrls = candidate.getTargetUrls();
+            if (targetUrlsSnapshot.isEmpty()) {
+                return currentUrls == null || currentUrls.isEmpty();
+            }
+            return currentUrls != null && targetUrlsSnapshot.equals(currentUrls);
+        }
     }
 }

@@ -1,5 +1,6 @@
 package com.rover.gateway.core.route;
 
+import com.rover.common.spi.filter.RequestContext;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -48,7 +49,7 @@ public class RouteMatcher {
      * @return 命中的路由；无匹配时 null
      */
     public RouteConfig match(String path) {
-        RouteMatchResult result = radixTree.match(RouteMatchRequest.ofPath(path));
+        RouteMatchResult result = radixTree.match(path, null, null);
         return result == null ? null : result.route();
     }
 
@@ -60,6 +61,23 @@ public class RouteMatcher {
      */
     public RouteMatchResult match(RouteMatchRequest request) {
         return radixTree.match(request);
+    }
+
+    /**
+     * 热路径零闭包多维匹配：直接消费 {@link RequestContext}，按需惰性读取 Host、Header 与 Query。
+     *
+     * @param path    请求路径（不含 query）
+     * @param method  HTTP 方法名
+     * @param context 请求上下文（可为 null）
+     * @return 命中的路由与路径参数；无匹配时 null
+     */
+    public RouteMatchResult match(String path, String method, RequestContext context) {
+        return radixTree.match(path, method, context);
+    }
+
+    /** @return 当前路由表中是否存在任何带 Host 维度限制的路由 */
+    public boolean hasHostRestriction() {
+        return radixTree.hasHostRestriction();
     }
 
     /** 返回当前路由表只读副本，供管理口展示。 */
