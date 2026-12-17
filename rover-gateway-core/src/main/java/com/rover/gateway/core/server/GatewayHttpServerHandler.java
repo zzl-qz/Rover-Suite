@@ -7,6 +7,8 @@ import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.manage.GatewayManageApi;
 import com.rover.gateway.core.proxy.InboundBodyPipe;
 import com.rover.gateway.core.runtime.GatewayRuntime;
+import com.rover.gateway.core.tls.SniCertRegistry;
+import com.rover.gateway.core.tls.TlsContextFactory;
 import com.rover.gateway.core.trace.OtlpTraceExporter;
 import com.rover.gateway.core.trace.TracePhase;
 import io.netty.buffer.ByteBuf;
@@ -86,6 +88,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     private final int requestIdleTimeoutSeconds;
     /** 非空时（EL=false）仅将过滤器链与管理 API 投递至该业务线程池，body 分片全程留守原生 EventLoop。 */
     private final EventExecutorGroup bizGroup;
+    /** 入站 TLS/mTLS 证书注册表快照；明文 HTTP 时为 null。 */
+    private final SniCertRegistry sniCertRegistry;
     /** 连接级槽位归属（null=空闲，PROVISIONAL_SLOT=已占位，InboundExchange=当前在途请求）。 */
     private volatile Object slotOwner;
     /** 当前正在接收请求体的交换对象，按 CAS 精确匹配清理，杜绝误清下一笔请求。 */
@@ -96,9 +100,11 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     private volatile boolean responseStarted;
     /** 已写出响应头对应的状态码。 */
     private volatile Integer responseStatus;
-    /** 连接级缓存的客户端 IP（每条连接仅解析一次 InetSocketAddress，volatile 标志保障跨 bizGroup 可见性）。 */
+    /** 连接级缓存的客户端 IP 与已验 mTLS 证书身份（每条连接仅解析一次，volatile 标志保障跨 bizGroup 可见性）。 */
     private String cachedClientIp;
     private volatile boolean clientIpResolved;
+    private TlsContextFactory.ClientCertIdentity cachedClientCert;
+    private volatile boolean clientCertResolved;
     /** 当前批读周期内是否收到过非末块 body chunk，用于 channelReadComplete 合并刷新半包超时。 */
     private boolean sawNonLastBodyChunk;
     /** 连接级入站请求超时槽位缓存：同一条 Keep-Alive 连接热路径无需反复查 channel.attr。 */
@@ -113,27 +119,28 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     public GatewayHttpServerHandler(GatewayRuntime runtime, boolean adminEnabled, int maxBodyBytes) {
-        this(runtime, adminEnabled ? new GatewayManageApi(runtime) : null, maxBodyBytes, null);
+        this(runtime, adminEnabled ? new GatewayManageApi(runtime) : null, maxBodyBytes, null, null);
     }
 
     /** 复用 GatewayHttpServer 共享的 GatewayManageApi，避免每条连接 / H2 流重复构建。 */
     GatewayHttpServerHandler(GatewayRuntime runtime, GatewayManageApi manageApi, int maxBodyBytes) {
-        this(runtime, manageApi, maxBodyBytes, null);
+        this(runtime, manageApi, maxBodyBytes, null, null);
     }
 
-    /**
-     * EventLoop 驻留构造：{@code bizGroup == null} 时全链路留在 EventLoop，
-     * 非空时仅将过滤器链与管理 API 入口投递到 {@code bizGroup} 执行，请求体分片零跨线程直驱管道。
-     */
     GatewayHttpServerHandler(
-            GatewayRuntime runtime,
-            GatewayManageApi manageApi,
-            int maxBodyBytes,
-            EventExecutorGroup bizGroup) {
+            GatewayRuntime runtime, GatewayManageApi manageApi, int maxBodyBytes, EventExecutorGroup bizGroup) {
+        this(runtime, manageApi, maxBodyBytes, bizGroup, null);
+    }
+
+    /** EventLoop 驻留构造：{@code bizGroup == null} 时全链路留在 EventLoop；非空时仅将过滤器链与管理 API 投递至业务线程池。 */
+    GatewayHttpServerHandler(
+            GatewayRuntime runtime, GatewayManageApi manageApi, int maxBodyBytes,
+            EventExecutorGroup bizGroup, SniCertRegistry sniCertRegistry) {
         this.runtime = runtime;
         this.manageApi = manageApi;
         this.maxBodyBytes = maxBodyBytes;
         this.bizGroup = bizGroup;
+        this.sniCertRegistry = sniCertRegistry;
         this.requestIdleTimeoutSeconds = runtime.getOptions().requestIdleTimeoutSeconds();
     }
 
@@ -212,6 +219,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         drain = false;
         responseStarted = false;
         responseStatus = null;
+        cachedClientCert = null;
+        clientCertResolved = false;
         stallWatch = null;
         InboundRequestStall.unregister(ctx.channel());
         runtime.getMetricsRegistry().connectionClosed();
@@ -261,6 +270,23 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         String resolved = resolveClientIp(ctx);
         this.cachedClientIp = resolved;
         this.clientIpResolved = true;
+        return resolved;
+    }
+
+    /** 当前入站 TLS 配置是否启用已验客户端证书身份头透传。 */
+    public boolean shouldForwardClientCertHeaders() {
+        return sniCertRegistry != null && sniCertRegistry.currentSettings().forwardClientCertHeaders();
+    }
+
+    /** 返回连接级缓存的已验 mTLS 客户端证书身份，热路径零重复计算 SHA-256。 */
+    public TlsContextFactory.ClientCertIdentity cachedClientCert(ChannelHandlerContext ctx) {
+        if (clientCertResolved) {
+            return cachedClientCert;
+        }
+        TlsContextFactory.ClientCertIdentity resolved =
+                ctx == null ? null : TlsContextFactory.resolveClientCert(ctx.channel());
+        this.cachedClientCert = resolved;
+        this.clientCertResolved = true;
         return resolved;
     }
 
@@ -413,24 +439,19 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         dispatchBusinessRequest(ctx, request, requestPath);
     }
 
-    private boolean handleHealthProbeIfMatched(
-            ChannelHandlerContext ctx, HttpRequest request, String requestPath) {
+    private boolean handleHealthProbeIfMatched(ChannelHandlerContext ctx, HttpRequest request, String requestPath) {
         if (!HttpMethod.GET.equals(request.method())) {
             return false;
         }
         if (HEALTHZ_PATH.equals(requestPath)) {
             boolean live = runtime.isLive();
-            writeProbeResponse(
-                    ctx,
-                    live ? HttpResponseStatus.OK : HttpResponseStatus.SERVICE_UNAVAILABLE,
+            writeProbeResponse(ctx, live ? HttpResponseStatus.OK : HttpResponseStatus.SERVICE_UNAVAILABLE,
                     live ? HEALTHZ_UP_BODY : HEALTHZ_DOWN_BODY);
             return true;
         }
         if (READYZ_PATH.equals(requestPath)) {
             boolean ready = runtime.isReady();
-            writeProbeResponse(
-                    ctx,
-                    ready ? HttpResponseStatus.OK : HttpResponseStatus.SERVICE_UNAVAILABLE,
+            writeProbeResponse(ctx, ready ? HttpResponseStatus.OK : HttpResponseStatus.SERVICE_UNAVAILABLE,
                     ready ? READYZ_READY_BODY : READYZ_DRAINING_BODY);
             return true;
         }
@@ -439,11 +460,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
 
     private void writeProbeResponse(ChannelHandlerContext ctx, HttpResponseStatus status, byte[] body) {
         FullHttpResponse response = new DefaultFullHttpResponse(
-                HttpVersion.HTTP_1_1,
-                status,
-                Unpooled.wrappedBuffer(body),
-                UNVALIDATED_HEADERS_FACTORY.newHeaders(),
-                EmptyHttpHeaders.INSTANCE);
+                HttpVersion.HTTP_1_1, status, Unpooled.wrappedBuffer(body),
+                UNVALIDATED_HEADERS_FACTORY.newHeaders(), EmptyHttpHeaders.INSTANCE);
         response.headers().set(HttpHeaderNames.CONTENT_TYPE, MEDIA_TYPE_JSON_UTF8);
         response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
         response.headers().set(HttpHeaderNames.CACHE_CONTROL, CACHE_CONTROL_NO_STORE);
@@ -455,22 +473,16 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     private void rejectTooLargeEarly(ChannelHandlerContext ctx) {
         drain = true;
         releaseProvisionalSlot(ctx.channel());
-        InboundResponseWriter.writeText(
-                ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, "Request body too large", true);
+        InboundResponseWriter.writeText(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, "Request body too large", true);
     }
 
     private void rejectPipelined(ChannelHandlerContext ctx, HttpRequest request, String requestPath) {
-        log.warn("Gateway reject pipelined request path={}, reason={}",
-                requestPath, HttpConstants.REJECT_CONNECTION_BUSY);
+        log.warn("Gateway reject pipelined request path={}, reason={}", requestPath, HttpConstants.REJECT_CONNECTION_BUSY);
         drain = true;
         runtime.getMetricsRegistry().recordEarlyRejection(
                 HttpResponseStatus.TOO_MANY_REQUESTS.code(), HttpConstants.REJECT_CONNECTION_BUSY);
-        InboundResponseWriter.writeText(
-                ctx,
-                HttpResponseStatus.TOO_MANY_REQUESTS,
-                "Previous request still in progress on this connection",
-                true,
-                HttpConstants.REJECT_CONNECTION_BUSY);
+        InboundResponseWriter.writeText(ctx, HttpResponseStatus.TOO_MANY_REQUESTS,
+                "Previous request still in progress on this connection", true, HttpConstants.REJECT_CONNECTION_BUSY);
         ReferenceCountUtil.release(request);
     }
 
@@ -484,12 +496,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
                 requestPath, HttpConstants.REJECT_INFLIGHT_LIMIT, used, max);
         drain = true;
         releaseProvisionalSlot(ctx.channel());
-        InboundResponseWriter.writeText(
-                ctx,
-                HttpResponseStatus.SERVICE_UNAVAILABLE,
-                "Gateway is overloaded, please retry later",
-                false,
-                HttpConstants.REJECT_INFLIGHT_LIMIT);
+        InboundResponseWriter.writeText(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                "Gateway is overloaded, please retry later", false, HttpConstants.REJECT_INFLIGHT_LIMIT);
     }
 
     private void dispatchBusinessRequest(ChannelHandlerContext ctx, HttpRequest request, String requestPath) {
@@ -502,6 +510,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         };
 
         runtime.getMetricsRegistry().requestStarted();
+        TlsContextFactory.applyClientCertHeaders(
+                request.headers(), shouldForwardClientCertHeaders() ? cachedClientCert(ctx) : null);
         GatewayRequestContext context = new GatewayRequestContext(ctx, request, requestPath, maxBodyBytes);
         // 代理层识别出 SSE 后通过显式回调触发：延迟口径固定在首包，同时提前归还许可。
         context.setOnStreamStarted(() -> {
@@ -531,17 +541,13 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             releaseExchangeSlot(ctx.channel(), exchange);
             runtime.getMetricsRegistry().requestFinished();
             permitRelease.run();
-            InboundResponseWriter.writeText(
-                    ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, "Gateway is shutting down", true);
+            InboundResponseWriter.writeText(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, "Gateway is shutting down", true);
         }
     }
 
     private void executeBusinessChain(
-            ChannelHandlerContext ctx,
-            GatewayRequestContext context,
-            InboundExchange exchange,
-            String requestPath,
-            Runnable permitRelease) {
+            ChannelHandlerContext ctx, GatewayRequestContext context,
+            InboundExchange exchange, String requestPath, Runnable permitRelease) {
         boolean handedOff = false;
         try {
             CompletableFuture<Void> chainFuture;
@@ -550,8 +556,7 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             } catch (Exception err) {
                 chainFuture = CompletableFuture.failedFuture(err);
             }
-            chainFuture.whenComplete((ignored, err) ->
-                    finishBusiness(ctx, context, exchange, requestPath, err, permitRelease));
+            chainFuture.whenComplete((ignored, err) -> finishBusiness(ctx, context, exchange, requestPath, err, permitRelease));
             handedOff = true;
         } finally {
             if (!handedOff) {
@@ -677,14 +682,9 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         cancelRequestStall(ctx.channel());
         drain = true;
         if (exchange.context != null && !exchange.context.isCompleted()) {
-            exchange.context.writeText(
-                    HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE,
-                    "Request body too large",
-                    null,
-                    true);
+            exchange.context.writeText(HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, "Request body too large", null, true);
         } else if (exchange.context == null) {
-            InboundResponseWriter.writeText(
-                    ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, "Request body too large", true);
+            InboundResponseWriter.writeText(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, "Request body too large", true);
         } else {
             ctx.close();
         }

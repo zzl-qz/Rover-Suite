@@ -23,6 +23,7 @@ import com.rover.gateway.core.loadbalance.StaticUpstreamCluster;
 import com.rover.gateway.core.route.RouteCondition;
 import com.rover.gateway.core.route.RoutePathPattern;
 import com.rover.gateway.core.route.RouteValidator;
+import com.rover.gateway.core.tls.TlsSettings;
 
 import java.math.BigInteger;
 import java.net.URI;
@@ -229,10 +230,14 @@ final class GatewayConfigValidator {
     }
 
     private static void validateTls(GatewayConfig config, TlsProperties tls) {
-        if (tls == null || !tls.isEnabled()) {
+        if (tls == null) {
             return;
         }
-        GatewayConfigMapper.toTlsSettings(config).validateForInbound();
+        TlsSettings settings = GatewayConfigMapper.toTlsSettings(config);
+        settings.validateForOutbound();
+        if (tls.isEnabled()) {
+            settings.validateForInbound();
+        }
     }
 
     private static void validateHealthCheck(HealthCheckProperties hc) {

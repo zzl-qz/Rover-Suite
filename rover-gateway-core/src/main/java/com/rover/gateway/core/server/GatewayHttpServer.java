@@ -23,6 +23,7 @@ import com.rover.gateway.core.runtime.GatewayRuntime;
 import com.rover.gateway.core.tls.GatewayAlpnHandler;
 import com.rover.gateway.core.tls.OutboundTlsSupport;
 import com.rover.gateway.core.tls.SniCertRegistry;
+import com.rover.gateway.core.tls.TlsContextFactory;
 import com.rover.gateway.core.tls.TlsSettings;
 import com.rover.gateway.core.trace.OtlpSettings;
 import io.netty.bootstrap.ServerBootstrap;
@@ -439,10 +440,12 @@ public class GatewayHttpServer {
             serverChannel = bootstrap.bind(bindHost, port).sync().channel();
             warnIfAdminTokenBlank();
             log.info("Rover Gateway {} server listening on {}:{}, ioTransport={}, workerThreads={}, discovery={}, "
-                            + "tlsEnabled={}, http2Enabled={}, adminEnabled={}, dispatchOnEventLoop={}, "
-                            + "inboundIdleTimeoutSeconds={}, requestIdleTimeoutSeconds={}, managePrefix={}",
+                            + "tlsEnabled={}, sslProvider={}, clientAuth={}, http2Enabled={}, adminEnabled={}, "
+                            + "dispatchOnEventLoop={}, inboundIdleTimeoutSeconds={}, requestIdleTimeoutSeconds={}, managePrefix={}",
                     isTlsEnabled() ? "HTTPS" : "HTTP", bindHost, port, io.name().toLowerCase(),
                     workerThreads, runtime.getDiscoveryType(), isTlsEnabled(),
+                    TlsContextFactory.activeSslProviderName(),
+                    isTlsEnabled() ? sniCertRegistry.currentSettings().clientAuth() : "NONE",
                     isTlsEnabled() && sniCertRegistry.currentSettings().http2Enabled(),
                     adminEnabled, dispatchOnEventLoop, inboundIdleSeconds, requestIdleSeconds,
                     adminEnabled ? ManageApiPaths.PREFIX : "disabled");
@@ -526,7 +529,7 @@ public class GatewayHttpServer {
         // Handler 始终挂在原生 EventLoop，消灭 H2 短命流销毁管线锁与大包 body 跨线程队列；
         // EL=false 时由 Handler 仅将过滤器链/管理 API 入口投递到 bizGroup，完整保留阻塞隔离。
         pipeline.addLast(new GatewayHttpServerHandler(
-                runtime, manageApi, maxContentLengthBytes, dispatchOnEventLoop ? null : bizGroup));
+                runtime, manageApi, maxContentLengthBytes, dispatchOnEventLoop ? null : bizGroup, sniCertRegistry));
     }
 
     /**

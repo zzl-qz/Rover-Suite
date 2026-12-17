@@ -54,7 +54,13 @@ public final class OutboundTlsSupport {
 
         private Holder(TlsSettings settings) {
             TlsSettings effective = settings == null ? TlsSettings.disabled() : settings;
+            effective.validateForOutbound();
             this.stateRef = new AtomicReference<>(new State(effective, null, null, null, false));
+        }
+
+        /** 当前生效的出站 TLS 配置快照。 */
+        public TlsSettings currentSettings() {
+            return stateRef.get().settings();
         }
 
         /** 原子热更新出站 TLS 策略：新上下文编译成功后再切换，失败不影响旧连接。 */

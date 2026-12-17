@@ -5,6 +5,7 @@ import com.rover.common.json.JsonCodec;
 import com.rover.common.spi.plugin.ResponseHeaderOp;
 import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.server.GatewayHttpServerHandler;
+import com.rover.gateway.core.tls.TlsContextFactory;
 import com.rover.gateway.core.trace.W3cTraceContext;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -155,15 +156,13 @@ public final class ProxyHeaderSupport {
     /** 复制可透传请求头，并补齐 Host、长度、转发链路信息与 W3C traceparent（Netty 出站）。 */
     public static DefaultHttpRequest buildOutboundRequest(
             ChannelHandlerContext clientCtx, HttpRequest inbound, URI uri, int port, GatewayRequestContext requestContext) {
-        return newOutboundRequest(clientCtx, inbound, requestUri(uri), hostHeader(uri.getHost(), port),
-                requestContext, false, false);
+        return newOutboundRequest(clientCtx, inbound, requestUri(uri), hostHeader(uri.getHost(), port), requestContext, false, false);
     }
 
     /** 基于已解析目标构造流式出站请求，避免重复解析 URI。 */
     static DefaultHttpRequest buildOutboundRequest(
             ChannelHandlerContext clientCtx, HttpRequest inbound, ParsedTarget target, GatewayRequestContext requestContext) {
-        return newOutboundRequest(clientCtx, inbound, target.requestUri(), target.hostHeader(),
-                requestContext, false, false);
+        return newOutboundRequest(clientCtx, inbound, target.requestUri(), target.hostHeader(), requestContext, false, false);
     }
 
     /** 一步构建空体 FullHttpRequest（GET/HEAD/Content-Length:0），避免先建 DefaultHttpRequest 再二次拷贝头。 */
@@ -180,10 +179,10 @@ public final class ProxyHeaderSupport {
 
     /** 构造 HTTP/2 与 gRPC 出站请求：剔除 RFC 9113 禁止的逐跳头与伪头并写入协议头。 */
     public static DefaultHttpRequest buildHttp2OutboundRequest(
-            ChannelHandlerContext clientCtx, HttpRequest inbound, URI uri,
-            int port, boolean tls, GatewayRequestContext requestContext) {
-        return newOutboundRequest(clientCtx, inbound, requestUri(uri), hostHeader(uri.getHost(), port, tls),
-                requestContext, true, tls);
+            ChannelHandlerContext clientCtx, HttpRequest inbound, URI uri, int port, boolean tls,
+            GatewayRequestContext requestContext) {
+        return newOutboundRequest(
+                clientCtx, inbound, requestUri(uri), hostHeader(uri.getHost(), port, tls), requestContext, true, tls);
     }
 
     private static DefaultHttpRequest newOutboundRequest(
@@ -236,12 +235,14 @@ public final class ProxyHeaderSupport {
                 inboundRequestId = inboundRequestId == null ? value : inboundRequestId;
             } else if (!HopByHopHeaders.isHopByHop(name)
                     && !HopByHopHeaders.isManagedForward(name)
+                    && !TlsContextFactory.isClientCertHeader(name)
                     && (requestContext == null || !isW3cTraceHeader(name))) {
                 outboundHeaders.add(name, value);
             }
         }
         addForwardedHeaders(clientCtx, inboundHost, inboundRequestId, outboundHeaders);
         applyW3cTraceHeaders(requestContext, outboundHeaders);
+        TlsContextFactory.applyClientCertHeaders(outboundHeaders, resolveVerifiedClientCert(clientCtx));
         outboundHeaders.set(HttpHeaderNames.HOST, trustedHeaderValue(hostHeaderValue));
         if (http2) {
             outboundHeaders.set(HTTP2_SCHEME_HEADER, tls ? SCHEME_HTTPS_VALUE : SCHEME_HTTP_VALUE);
@@ -262,7 +263,6 @@ public final class ProxyHeaderSupport {
         }
     }
 
-    /** 复制业务头并写入转发链路头（JDK HttpClient 出站）。 */
     static void copyRequestHeadersToJdk(
             ChannelHandlerContext clientCtx, HttpRequest inbound, java.net.http.HttpRequest.Builder builder) {
         copyRequestHeadersToJdk(clientCtx, inbound, builder, null);
@@ -275,6 +275,7 @@ public final class ProxyHeaderSupport {
         for (Map.Entry<String, String> header : inbound.headers()) {
             String name = header.getKey();
             if (!HopByHopHeaders.isHopByHop(name) && !HopByHopHeaders.isManagedForward(name)
+                    && !TlsContextFactory.isClientCertHeader(name)
                     && (requestContext == null || !isW3cTraceHeader(name))) {
                 builder.header(name, header.getValue());
             }
@@ -297,6 +298,7 @@ public final class ProxyHeaderSupport {
                 builder.setHeader(W3cTraceContext.TRACESTATE_HEADER, tc.traceState());
             }
         }
+        TlsContextFactory.applyClientCertHeaders(builder, resolveVerifiedClientCert(clientCtx));
     }
 
     /** 过滤 WebSocket 握手头：剔除 hop-by-hop 与 sec-websocket-* 协议自管头。 */
@@ -322,7 +324,6 @@ public final class ProxyHeaderSupport {
                 || startsWithIgnoreCase(name, SEC_WEBSOCKET_PREFIX);
     }
 
-    /** 透传 Netty 上游响应头，并标记客户端响应已经开始。 */
     static void writeNettyResponseHeaders(ChannelHandlerContext ctx, HttpResponse upstream, boolean eventStream) {
         writeNettyResponseHeaders(ctx, upstream, eventStream, List.of());
     }
@@ -383,7 +384,6 @@ public final class ProxyHeaderSupport {
         writeOnEventLoop(ctx, response, true);
     }
 
-    /** 写出 JDK 上游响应状态行与头；Content-Length 单独透传，其余 hop-by-hop 丢掉。 */
     static void writeJdkResponseHeaders(ChannelHandlerContext ctx, ResponseInfo info) {
         writeJdkResponseHeaders(ctx, info, List.of());
     }
@@ -445,19 +445,16 @@ public final class ProxyHeaderSupport {
         return base.getScheme() + "://" + base.getRawAuthority() + normalizedUri;
     }
 
-    /** 代理失败时向客户端回写统一 JSON 错误；目标 URL 只写服务端脱敏日志，不回显给调用方。 */
     static void writeProxyError(ChannelHandlerContext ctx, HttpResponseStatus status, String message) {
         writeJsonError(ctx, status, message, -1L);
     }
 
     /** 长连接被网关拒绝（总量满 503 / 单 IP 超限或建连过快 429），附带随机抖动 Retry-After。 */
-    static void writeStreamRejection(
-            ChannelHandlerContext ctx, HttpResponseStatus status, String message, long retryAfterSeconds) {
+    static void writeStreamRejection(ChannelHandlerContext ctx, HttpResponseStatus status, String message, long retryAfterSeconds) {
         writeJsonError(ctx, status, message, retryAfterSeconds);
     }
 
-    private static void writeJsonError(
-            ChannelHandlerContext ctx, HttpResponseStatus status, String message, long retryAfterSeconds) {
+    private static void writeJsonError(ChannelHandlerContext ctx, HttpResponseStatus status, String message, long retryAfterSeconds) {
         Map<String, Object> error = new LinkedHashMap<>();
         error.put("code", status.code());
         error.put("message", message);
@@ -474,8 +471,7 @@ public final class ProxyHeaderSupport {
     /** 准入被拒的状态码：单 IP 超限 / 建连过快 429，其余 503。 */
     static HttpResponseStatus rejectionStatus(StreamAdmission.Verdict verdict) {
         return verdict == StreamAdmission.Verdict.ADMITTED
-                ? HttpResponseStatus.SERVICE_UNAVAILABLE
-                : HttpResponseStatus.TOO_MANY_REQUESTS;
+                ? HttpResponseStatus.SERVICE_UNAVAILABLE : HttpResponseStatus.TOO_MANY_REQUESTS;
     }
 
     static String rejectionMessage(StreamAdmission.Verdict verdict) {
@@ -653,9 +649,7 @@ public final class ProxyHeaderSupport {
 
     static String requestUri(URI uri) {
         String path = uri.getRawPath();
-        if (path == null || path.isEmpty()) {
-            path = "/";
-        }
+        path = (path == null || path.isEmpty()) ? "/" : path;
         return uri.getRawQuery() != null ? path + "?" + uri.getRawQuery() : path;
     }
 
@@ -664,8 +658,7 @@ public final class ProxyHeaderSupport {
     }
 
     static String hostHeader(String host, int port, boolean tls) {
-        int defaultPort = tls ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT;
-        return port == defaultPort ? host : host + ":" + port;
+        return port == (tls ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT) ? host : host + ":" + port;
     }
 
     static String clientIp(ChannelHandlerContext ctx) {
@@ -700,13 +693,11 @@ public final class ProxyHeaderSupport {
 
     private static boolean startsWithIgnoreCase(CharSequence name, String prefix) {
         int prefixLen = prefix.length();
-        return name.length() >= prefixLen
-                && AsciiString.regionMatchesAscii(name, true, 0, prefix, 0, prefixLen);
+        return name.length() >= prefixLen && AsciiString.regionMatchesAscii(name, true, 0, prefix, 0, prefixLen);
     }
 
     private static boolean isW3cTraceHeader(CharSequence name) {
-        return TRACEPARENT_HEADER.contentEqualsIgnoreCase(name)
-                || TRACESTATE_HEADER.contentEqualsIgnoreCase(name);
+        return TRACEPARENT_HEADER.contentEqualsIgnoreCase(name) || TRACESTATE_HEADER.contentEqualsIgnoreCase(name);
     }
 
     private static void applyW3cTraceHeaders(GatewayRequestContext requestContext, HttpHeaders outboundHeaders) {
@@ -721,8 +712,7 @@ public final class ProxyHeaderSupport {
     }
 
     private static void addForwardedHeaders(
-            ChannelHandlerContext clientCtx, CharSequence inboundHost,
-            CharSequence inboundRequestId, HttpHeaders outboundHeaders) {
+            ChannelHandlerContext clientCtx, CharSequence inboundHost, CharSequence inboundRequestId, HttpHeaders outboundHeaders) {
         outboundHeaders.set(REQUEST_ID_HEADER, isNonBlank(inboundRequestId) ? inboundRequestId : RequestIds.next());
         outboundHeaders.set(FORWARDED_PROTO_HEADER, SCHEME_HTTP_VALUE);
         if (isNonBlank(inboundHost)) {
@@ -732,6 +722,16 @@ public final class ProxyHeaderSupport {
         if (clientIp != null && !clientIp.isBlank()) {
             outboundHeaders.set(FORWARDED_FOR_HEADER, trustedHeaderValue(clientIp));
         }
+    }
+
+    private static TlsContextFactory.ClientCertIdentity resolveVerifiedClientCert(ChannelHandlerContext clientCtx) {
+        if (clientCtx == null) {
+            return null;
+        }
+        GatewayHttpServerHandler handler = serverHandler(clientCtx);
+        return handler != null
+                ? (handler.shouldForwardClientCertHeaders() ? handler.cachedClientCert(clientCtx) : null)
+                : TlsContextFactory.resolveClientCert(clientCtx.channel());
     }
 
     private static boolean isNonBlank(CharSequence value) {

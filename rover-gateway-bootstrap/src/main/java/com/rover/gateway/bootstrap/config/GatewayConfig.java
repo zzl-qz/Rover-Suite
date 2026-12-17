@@ -373,8 +373,20 @@ public class GatewayConfig {
         private boolean http2Enabled = true;
         private Map<String, SniCertProperties> sniCerts = new LinkedHashMap<>();
         private List<String> protocols = new ArrayList<>();
+        /** 入站 mTLS 客户端认证模式：NONE（默认）/ OPTIONAL / REQUIRE（大小写不敏感）。 */
+        private String clientAuth = "NONE";
+        /** 入站 mTLS 校验客户端证书所用的 CA PEM 路径；留空则使用系统默认 CA 信任库。 */
+        private String trustCertPath;
+        /** 是否向后端透传经 mTLS 验真的客户端证书身份头；未显式配置时在 clientAuth != NONE 下默认开启。 */
+        private Boolean forwardClientCertHeaders;
         private boolean outboundInsecureSkipVerify = false;
         private String outboundTrustCertPath;
+        /** 出站 mTLS 向后端出示的客户端证书 PEM 路径（须与 outboundKeyPath 成对配置）。 */
+        private String outboundCertPath;
+        /** 出站 mTLS 向后端出示的客户端私钥 PEM 路径（须与 outboundCertPath 成对配置）。 */
+        private String outboundKeyPath;
+        /** 出站 mTLS 客户端私钥口令（可选）。 */
+        private String outboundKeyPassword;
     }
 
     @Data

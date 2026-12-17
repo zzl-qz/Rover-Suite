@@ -279,11 +279,17 @@ public final class GatewayConfigMapper {
                 .keyPassword(tls.getKeyPassword())
                 .http2Enabled(tls.isHttp2Enabled())
                 .protocols(tls.getProtocols())
+                .clientAuth(TlsSettings.parseClientAuth(tls.getClientAuth()))
+                .trustCertPath(tls.getTrustCertPath())
+                .forwardClientCertHeaders(tls.getForwardClientCertHeaders())
                 .outboundInsecureSkipVerify(
                         tls.isOutboundInsecureSkipVerify() || outboundBase.outboundInsecureSkipVerify())
                 .outboundTrustCertPath(trimToNull(tls.getOutboundTrustCertPath()) != null
                         ? tls.getOutboundTrustCertPath()
-                        : outboundBase.outboundTrustCertPath());
+                        : outboundBase.outboundTrustCertPath())
+                .outboundCertPath(tls.getOutboundCertPath())
+                .outboundKeyPath(tls.getOutboundKeyPath())
+                .outboundKeyPassword(tls.getOutboundKeyPassword());
         if (tls.getSniCerts() != null && !tls.getSniCerts().isEmpty()) {
             Map<String, TlsSettings.CertPair> mapped = new LinkedHashMap<>(tls.getSniCerts().size());
             for (Map.Entry<String, SniCertProperties> entry : tls.getSniCerts().entrySet()) {

@@ -34,9 +34,10 @@ public final class SniCertRegistry {
     public void reload(TlsSettings newSettings) {
         Snapshot compiled = compile(newSettings);
         snapshotRef.set(compiled);
-        log.info("TLS/SNI 证书映射已热重载: provider={}, http2={}, sniDomains={}",
-                TlsContextFactory.resolveSslProvider(),
+        log.info("TLS/SNI 证书映射已热重载: sslProvider={}, http2={}, clientAuth={}, sniDomains={}",
+                TlsContextFactory.activeSslProviderName(),
                 compiled.settings().http2Enabled(),
+                compiled.settings().clientAuth(),
                 compiled.settings().sniCerts().size());
     }
 
@@ -63,7 +64,9 @@ public final class SniCertRegistry {
                 settings.keyPath(),
                 settings.keyPassword(),
                 settings.http2Enabled(),
-                settings.protocols());
+                settings.protocols(),
+                settings.clientAuth(),
+                settings.trustCertPath());
         DomainWildcardMappingBuilder<SslContext> builder = new DomainWildcardMappingBuilder<>(defaultContext);
         for (Map.Entry<String, TlsSettings.CertPair> entry : settings.sniCerts().entrySet()) {
             TlsSettings.CertPair pair = entry.getValue();
@@ -72,7 +75,9 @@ public final class SniCertRegistry {
                     pair.keyPath(),
                     pair.keyPassword(),
                     settings.http2Enabled(),
-                    settings.protocols());
+                    settings.protocols(),
+                    settings.clientAuth(),
+                    settings.trustCertPath());
             builder.add(entry.getKey(), domainContext);
         }
         return new Snapshot(settings, builder.build());

@@ -2,6 +2,7 @@ package com.rover.gateway.core.tls;
 
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.config.GatewaySystemProperties;
+import io.netty.handler.ssl.ClientAuth;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -10,7 +11,7 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Gateway 入站 TLS/SNI/HTTP2 与出站 HTTPS/WSS 不可变配置。
+ * Gateway 入站 TLS/SNI/HTTP2/mTLS 与出站 HTTPS/WSS/mTLS 不可变配置。
  */
 public record TlsSettings(
         boolean enabled,
@@ -21,18 +22,64 @@ public record TlsSettings(
         Map<String, CertPair> sniCerts,
         List<String> protocols,
         boolean outboundInsecureSkipVerify,
-        String outboundTrustCertPath) {
+        String outboundTrustCertPath,
+        ClientAuth clientAuth,
+        String trustCertPath,
+        boolean forwardClientCertHeaders,
+        String outboundCertPath,
+        String outboundKeyPath,
+        String outboundKeyPassword) {
 
     /** 默认启用的安全 TLS 协议版本（TLS 1.3 优先，兼容 TLS 1.2）。 */
     public static final List<String> DEFAULT_PROTOCOLS = List.of("TLSv1.3", "TLSv1.2");
 
+    /** 兼容旧 9 参构造器（关闭入站 mTLS 与出站客户端证书）。 */
+    public TlsSettings(
+            boolean enabled,
+            String certPath,
+            String keyPath,
+            String keyPassword,
+            boolean http2Enabled,
+            Map<String, CertPair> sniCerts,
+            List<String> protocols,
+            boolean outboundInsecureSkipVerify,
+            String outboundTrustCertPath) {
+        this(enabled, certPath, keyPath, keyPassword, http2Enabled, sniCerts, protocols,
+                outboundInsecureSkipVerify, outboundTrustCertPath,
+                ClientAuth.NONE, null, false, null, null, null);
+    }
+
     public TlsSettings {
         certPath = trimToNull(certPath);
         keyPath = trimToNull(keyPath);
-        keyPassword = keyPassword != null && keyPassword.isEmpty() ? null : keyPassword;
+        keyPassword = emptyToNull(keyPassword);
         sniCerts = copySniCerts(sniCerts);
         protocols = copyProtocols(protocols);
         outboundTrustCertPath = trimToNull(outboundTrustCertPath);
+        clientAuth = clientAuth == null ? ClientAuth.NONE : clientAuth;
+        trustCertPath = trimToNull(trustCertPath);
+        outboundCertPath = trimToNull(outboundCertPath);
+        outboundKeyPath = trimToNull(outboundKeyPath);
+        outboundKeyPassword = emptyToNull(outboundKeyPassword);
+    }
+
+    /** 大小写不敏感解析入站 mTLS 认证模式：NONE（默认）/ OPTIONAL / REQUIRE。 */
+    public static ClientAuth parseClientAuth(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return ClientAuth.NONE;
+        }
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case "NONE" -> ClientAuth.NONE;
+            case "OPTIONAL" -> ClientAuth.OPTIONAL;
+            case "REQUIRE" -> ClientAuth.REQUIRE;
+            default -> throw new IllegalArgumentException(
+                    "tls.clientAuth 仅支持 NONE/OPTIONAL/REQUIRE: " + raw);
+        };
+    }
+
+    /** 是否配置了成对的出站 mTLS 客户端证书与私钥。 */
+    public boolean hasOutboundClientCert() {
+        return outboundCertPath != null && outboundKeyPath != null;
     }
 
     /** 默认关闭入站 TLS、启用标准系统 CA 校验出站的配置。 */
@@ -60,7 +107,7 @@ public record TlsSettings(
         return new Builder(this);
     }
 
-    /** 校验入站 TLS 配置完整性（启用时必须提供默认证书与私钥路径）。 */
+    /** 校验入站 TLS 配置完整性（启用时必须提供默认证书与私钥路径，并校验出站 mTLS 证书成对配置）。 */
     public void validateForInbound() {
         Checks.isTrue(enabled, () -> new IllegalArgumentException("TLS 未启用"));
         Checks.isNotBlank(certPath, () -> new IllegalArgumentException("TLS 默认证书路径 certPath 不能为空"));
@@ -72,6 +119,16 @@ public record TlsSettings(
             Checks.isNotNull(pair, () -> new IllegalArgumentException("SNI 证书对不能为空: " + host));
             pair.validate(host);
         }
+        validateForOutbound();
+    }
+
+    /** 校验出站 mTLS 客户端证书配置：outboundCertPath 与 outboundKeyPath 必须成对出现或同时为空。 */
+    public void validateForOutbound() {
+        boolean hasCert = outboundCertPath != null;
+        boolean hasKey = outboundKeyPath != null;
+        Checks.isTrue(hasCert == hasKey,
+                () -> new IllegalArgumentException(
+                        "出站 mTLS 必须成对配置 outboundCertPath 与 outboundKeyPath"));
     }
 
     /** 单个域名的 PEM 证书链与私钥路径对。 */
@@ -139,6 +196,10 @@ public record TlsSettings(
         return trimmed.isEmpty() ? null : trimmed;
     }
 
+    private static String emptyToNull(String value) {
+        return value != null && value.isEmpty() ? null : value;
+    }
+
     public static final class Builder {
         private boolean enabled;
         private String certPath;
@@ -149,6 +210,12 @@ public record TlsSettings(
         private List<String> protocols = DEFAULT_PROTOCOLS;
         private boolean outboundInsecureSkipVerify;
         private String outboundTrustCertPath;
+        private ClientAuth clientAuth = ClientAuth.NONE;
+        private String trustCertPath;
+        private Boolean forwardClientCertHeaders;
+        private String outboundCertPath;
+        private String outboundKeyPath;
+        private String outboundKeyPassword;
 
         private Builder() {
         }
@@ -163,6 +230,14 @@ public record TlsSettings(
             this.protocols = source.protocols;
             this.outboundInsecureSkipVerify = source.outboundInsecureSkipVerify;
             this.outboundTrustCertPath = source.outboundTrustCertPath;
+            this.clientAuth = source.clientAuth;
+            this.trustCertPath = source.trustCertPath;
+            this.forwardClientCertHeaders = source.clientAuth == ClientAuth.NONE && !source.forwardClientCertHeaders
+                    ? null
+                    : source.forwardClientCertHeaders;
+            this.outboundCertPath = source.outboundCertPath;
+            this.outboundKeyPath = source.outboundKeyPath;
+            this.outboundKeyPassword = source.outboundKeyPassword;
         }
 
         public Builder enabled(boolean value) {
@@ -236,7 +311,66 @@ public record TlsSettings(
             return this;
         }
 
+        public Builder clientAuth(ClientAuth value) {
+            this.clientAuth = value == null ? ClientAuth.NONE : value;
+            return this;
+        }
+
+        public Builder clientAuth(String value) {
+            this.clientAuth = parseClientAuth(value);
+            return this;
+        }
+
+        public Builder trustCertPath(String value) {
+            this.trustCertPath = value;
+            return this;
+        }
+
+        public Builder trustCertPath(Path value) {
+            this.trustCertPath = value == null ? null : value.toString();
+            return this;
+        }
+
+        public Builder forwardClientCertHeaders(boolean value) {
+            this.forwardClientCertHeaders = value;
+            return this;
+        }
+
+        public Builder forwardClientCertHeaders(Boolean value) {
+            this.forwardClientCertHeaders = value;
+            return this;
+        }
+
+        public Builder outboundCertPath(String value) {
+            this.outboundCertPath = value;
+            return this;
+        }
+
+        public Builder outboundCertPath(Path value) {
+            this.outboundCertPath = value == null ? null : value.toString();
+            return this;
+        }
+
+        public Builder outboundKeyPath(String value) {
+            this.outboundKeyPath = value;
+            return this;
+        }
+
+        public Builder outboundKeyPath(Path value) {
+            this.outboundKeyPath = value == null ? null : value.toString();
+            return this;
+        }
+
+        public Builder outboundKeyPassword(String value) {
+            this.outboundKeyPassword = value;
+            return this;
+        }
+
         public TlsSettings build() {
+            ClientAuth effectiveClientAuth = clientAuth == null ? ClientAuth.NONE : clientAuth;
+            boolean effectiveForward = forwardClientCertHeaders != null
+                    ? forwardClientCertHeaders
+                    : effectiveClientAuth != ClientAuth.NONE;
             return new TlsSettings(
                     enabled,
                     certPath,
@@ -246,7 +380,13 @@ public record TlsSettings(
                     sniCerts,
                     protocols,
                     outboundInsecureSkipVerify,
-                    outboundTrustCertPath);
+                    outboundTrustCertPath,
+                    effectiveClientAuth,
+                    trustCertPath,
+                    effectiveForward,
+                    outboundCertPath,
+                    outboundKeyPath,
+                    outboundKeyPassword);
         }
     }
 }

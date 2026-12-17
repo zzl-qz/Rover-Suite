@@ -11,6 +11,7 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.rover.gateway.core.health.HealthCheckSettings;
 import com.rover.gateway.core.tls.TlsSettings;
 import com.rover.gateway.core.trace.OtlpSettings;
+import io.netty.handler.ssl.ClientAuth;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,6 +30,9 @@ class GatewayConfigTlsHealthOtlpTest {
         TlsSettings tls = config.toTlsSettings();
         assertFalse(tls.enabled());
         assertTrue(tls.http2Enabled());
+        assertEquals(ClientAuth.NONE, tls.clientAuth());
+        assertFalse(tls.forwardClientCertHeaders());
+        assertFalse(tls.hasOutboundClientCert());
 
         HealthCheckSettings hc = config.toHealthCheckSettings();
         assertFalse(hc.enabled());
@@ -133,5 +137,62 @@ class GatewayConfigTlsHealthOtlpTest {
         GatewayConfig badOtlpBatch = new GatewayConfig();
         badOtlpBatch.gatewayProperties().getOtlp().setBatchSize(-1);
         assertThrows(IllegalArgumentException.class, badOtlpBatch::validate);
+
+        GatewayConfig badClientAuth = new GatewayConfig();
+        badClientAuth.gatewayProperties().getTls().setClientAuth("STRICT");
+        assertThrows(IllegalArgumentException.class, badClientAuth::validate);
+
+        GatewayConfig halfOutboundCert = new GatewayConfig();
+        halfOutboundCert.gatewayProperties().getTls().setOutboundCertPath("/etc/rover/client.crt");
+        assertThrows(IllegalArgumentException.class, halfOutboundCert::validate);
+
+        GatewayConfig halfOutboundKey = new GatewayConfig();
+        halfOutboundKey.gatewayProperties().getTls().setOutboundKeyPath("/etc/rover/client.key");
+        assertThrows(IllegalArgumentException.class, halfOutboundKey::validate);
+    }
+
+    @Test
+    void yamlBindsAndValidatesInboundAndOutboundMtlsSettings() throws Exception {
+        String yaml = """
+                rover:
+                  gateway:
+                    tls:
+                      enabled: true
+                      certPath: /etc/rover/server.crt
+                      keyPath: /etc/rover/server.key
+                      clientAuth: ReQuIrE
+                      trustCertPath: /etc/rover/client-ca.crt
+                      outboundTrustCertPath: /etc/rover/upstream-ca.crt
+                      outboundCertPath: /etc/rover/gw-client.crt
+                      outboundKeyPath: /etc/rover/gw-client.key
+                      outboundKeyPassword: secret
+                """;
+        GatewayConfig config = YAML_MAPPER.readValue(yaml, GatewayConfig.class);
+        assertDoesNotThrow(config::validate);
+
+        TlsSettings tls = config.toTlsSettings();
+        assertEquals(ClientAuth.REQUIRE, tls.clientAuth());
+        assertEquals("/etc/rover/client-ca.crt", tls.trustCertPath());
+        assertTrue(tls.forwardClientCertHeaders());
+        assertTrue(tls.hasOutboundClientCert());
+        assertEquals("/etc/rover/gw-client.crt", tls.outboundCertPath());
+        assertEquals("/etc/rover/gw-client.key", tls.outboundKeyPath());
+        assertEquals("secret", tls.outboundKeyPassword());
+
+        String disableForwardYaml = """
+                rover:
+                  gateway:
+                    tls:
+                      enabled: true
+                      certPath: /etc/rover/server.crt
+                      keyPath: /etc/rover/server.key
+                      clientAuth: optional
+                      forwardClientCertHeaders: false
+                """;
+        GatewayConfig optConfig = YAML_MAPPER.readValue(disableForwardYaml, GatewayConfig.class);
+        assertDoesNotThrow(optConfig::validate);
+        TlsSettings optTls = optConfig.toTlsSettings();
+        assertEquals(ClientAuth.OPTIONAL, optTls.clientAuth());
+        assertFalse(optTls.forwardClientCertHeaders());
     }
 }
