@@ -105,7 +105,7 @@ window.RoverAdminPages = window.RoverAdminPages || {};
             label: '代理响应缓存',
             description: 'GET/HEAD 热点响应代理缓存，支持内存有界 LRU+TTL 与 Redis 分布式存储及 HTTP Cache-Control 语义',
             descriptionEn: 'GET/HEAD response proxy cache supporting bounded memory LRU+TTL or Redis store with HTTP Cache-Control semantics.',
-            hint: '仅缓存 GET/HEAD 且严格遵守 Cache-Control（no-cache/no-store/private 自动 BYPASS）；store: "redis" 仅支持单机明文 RESP2（不支持 TLS / Sentinel / Cluster），Redis 异常时优雅旁路。',
+            hint: '仅缓存 GET/HEAD 且严格遵守 Cache-Control（no-cache/no-store/private 自动 BYPASS）；store: "redis" 底层基于共享 Lettuce 连接池，支持单机、TLS（rediss:// 或 redisTls）、Sentinel 与 Cluster，Redis 异常时优雅旁路。',
             config: {
                 store: 'memory',
                 maxEntries: 1024,
@@ -131,7 +131,7 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 {
                     id: 'redis',
                     label: 'Redis 分布式缓存 (store: redis)',
-                    description: '多节点共享 Redis 缓存（单机明文 RESP2；不支持 TLS / Sentinel / Cluster，异常自动 BYPASS）',
+                    description: '多节点共享 Redis 缓存（基于共享 Lettuce 连接池，支持单机、TLS rediss://、Sentinel 与 Cluster，异常自动 BYPASS）',
                     config: {
                         store: 'redis',
                         redisHost: '127.0.0.1',
@@ -432,7 +432,7 @@ window.RoverAdminPages = window.RoverAdminPages || {};
             label: '路由限流',
             description: '支持令牌桶与滑动窗口的路由级限流（本地无锁 GCRA + Redis 分布式原子 Lua 限流与本地降级）',
             descriptionEn: 'Route-level token bucket and sliding window rate limiting with local lock-free GCRA and distributed Redis Lua mode.',
-            hint: '支持 policy: "local" 与 policy: "redis"；当前内置 Redis 客户端仅支持单机明文 RESP2（不支持 TLS / Sentinel / Cluster），生产建议开启 fallbackToLocal: true 在 Redis 异常时自动降级本地限流。',
+            hint: '支持 policy: "local" 与 policy: "redis"；底层基于共享 Lettuce 连接池，支持单机、TLS（rediss:// 或 redisTls）、Sentinel 与 Cluster，生产建议开启 fallbackToLocal: true 在 Redis 异常时自动降级本地限流。',
             config: {
                 policy: 'local',
                 algorithm: 'token_bucket',
@@ -460,7 +460,7 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 {
                     id: 'redis-distributed',
                     label: 'Redis 分布式限流 (policy: redis)',
-                    description: '多节点共享 Redis 原子 Lua 限流（当前仅支持单机明文 RESP2，不支持 TLS / Sentinel / Cluster；建议保持 fallbackToLocal: true）',
+                    description: '多节点共享 Redis 原子 Lua 限流（基于共享 Lettuce 连接池，支持单机、TLS rediss://、Sentinel 与 Cluster；建议保持 fallbackToLocal: true）',
                     config: {
                         policy: 'redis',
                         algorithm: 'token_bucket',

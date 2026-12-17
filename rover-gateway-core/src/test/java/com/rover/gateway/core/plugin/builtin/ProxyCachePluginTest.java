@@ -3,8 +3,11 @@ package com.rover.gateway.core.plugin.builtin;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,13 +19,13 @@ import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.plugin.builtin.ProxyCachePluginFactory.ProxyCachePlugin;
 import com.rover.gateway.core.plugin.builtin.ProxyCacheStore.CachedResponse;
 import com.rover.gateway.core.plugin.builtin.ProxyCacheStore.MemoryStore;
-import com.rover.gateway.core.plugin.builtin.ProxyCacheStore.RedisStore;
+import com.rover.gateway.core.plugin.builtin.ProxyCacheStore.Store;
 import com.rover.gateway.core.redis.AsyncRedisClient;
-import com.rover.gateway.core.redis.EmbeddedMockRedisServer;
-import com.rover.gateway.core.redis.RedisClientOptions;
+import com.rover.gateway.core.redis.SharedRedisClientRegistry;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.server.GatewayHttpServer;
 import com.sun.net.httpserver.HttpServer;
+import io.lettuce.core.resource.ClientResources;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
@@ -35,10 +38,8 @@ import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMethod;
-import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
-import io.netty.handler.codec.http.LastHttpContent;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -48,10 +49,11 @@ import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -230,64 +232,128 @@ class ProxyCachePluginTest {
     }
 
     @Test
-    void redisStoreCachesAcrossRequestsAndGracefullyBypassesOnRedisFailure() throws Exception {
-        try (EmbeddedMockRedisServer mockRedis = new EmbeddedMockRedisServer()) {
-            RedisClientOptions opts = RedisClientOptions.builder()
-                    .host("127.0.0.1")
-                    .port(mockRedis.port())
-                    .commandTimeoutMillis(300)
-                    .connectTimeoutMillis(300)
-                    .build();
-            try (AsyncRedisClient redisClient = new AsyncRedisClient(opts)) {
-                RedisStore redisStore = new RedisStore(redisClient, false, "test:cache:");
-                ProxyCachePlugin plugin = ProxyCachePluginFactory.createWithStore(
-                        Map.of("store", "redis", "ttlSeconds", 30), redisStore);
+    void redisStoreSharesClientViaRegistryAndReleasesOnZeroRefCount() {
+        ProxyCachePluginFactory factory = new ProxyCachePluginFactory();
+        Map<String, Object> config = Map.of(
+                "store", "redis",
+                "redisHost", "127.0.0.1",
+                "redisPort", 26389,
+                "redisDatabase", 5,
+                "redisTimeoutMs", 150,
+                "ttlSeconds", 30);
 
-                AtomicInteger upstreamHits = new AtomicInteger();
-                FullHttpResponse first = runEmbeddedGet(plugin, "/api/redis-item", Map.of(),
-                        upstreamHits, 200, Map.of(), "{\"source\":\"origin\"}");
-                try {
-                    assertEquals("MISS", first.headers().get("X-Cache-Status"));
-                    assertEquals(1, upstreamHits.get());
-                } finally {
-                    first.release();
-                }
-
-                // 等待异步 SETEX 落盘
-                Thread.sleep(80L);
-
-                FullHttpResponse second = runEmbeddedGet(plugin, "/api/redis-item", Map.of(),
-                        upstreamHits, 200, Map.of(), "{\"source\":\"origin-2\"}");
-                try {
-                    assertEquals("HIT", second.headers().get("X-Cache-Status"));
-                    assertEquals("{\"source\":\"origin\"}", second.content().toString(StandardCharsets.UTF_8));
-                    assertEquals(1, upstreamHits.get());
-                } finally {
-                    second.release();
-                }
-
-                // 模拟 Redis 宕机 -> 必须优雅 BYPASS 到上游，不返回 500
-                mockRedis.stopAccepting();
-                EmbeddedChannel bypassCh = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
-                try {
-                    DefaultFullHttpRequest req = new DefaultFullHttpRequest(
-                            HttpVersion.HTTP_1_1, HttpMethod.GET, "/api/redis-item");
-                    GatewayRequestContext gw = new GatewayRequestContext(
-                            bypassCh.pipeline().lastContext(), req, "/api/redis-item");
-                    AtomicInteger fallbackUpstream = new AtomicInteger();
-                    plugin.execute(gw, c -> {
-                        fallbackUpstream.incrementAndGet();
-                        return CompletableFuture.completedFuture(null);
-                    }).get(3, TimeUnit.SECONDS);
-                    assertEquals(1, fallbackUpstream.get());
-                    assertTrue(gw.responseHeaderOps().stream()
-                            .anyMatch(op -> "X-Cache-Status".equals(op.name()) && "BYPASS".equals(op.value())));
-                    req.release();
-                } finally {
-                    bypassCh.finishAndReleaseAll();
-                }
-            }
+        List<ProxyCachePlugin> plugins = new ArrayList<>(10);
+        for (int i = 0; i < 10; i++) {
+            plugins.add(assertInstanceOf(ProxyCachePlugin.class, factory.create(config)));
         }
+
+        AsyncRedisClient sharedClient = plugins.get(0).redisClient();
+        assertNotNull(sharedClient);
+        ClientResources sharedResources = sharedClient.clientResources();
+        assertSame(SharedRedisClientRegistry.sharedClientResources(), sharedResources);
+        for (int i = 1; i < plugins.size(); i++) {
+            assertSame(sharedClient, plugins.get(i).redisClient(),
+                    "同端点 proxy-cache 插件必须复用同一个共享 AsyncRedisClient");
+            assertSame(sharedResources, plugins.get(i).redisClient().clientResources(),
+                    "所有 Redis 插件必须共享同一份全局 ClientResources");
+        }
+
+        for (int i = 0; i < 9; i++) {
+            plugins.get(i).close();
+            assertFalse(sharedClient.isClosed(), "关闭前 9 个插件时不得关闭共享 AsyncRedisClient");
+        }
+        plugins.get(9).close();
+        assertTrue(sharedClient.isClosed(), "最后一个插件关闭后引用计数归零，共享客户端必须干净关闭");
+
+        // 归零回收后可透明重建，同时验证 redisUri / redisTls 透传
+        ProxyCachePlugin tlsPlugin = assertInstanceOf(ProxyCachePlugin.class, factory.create(Map.of(
+                "store", "redis",
+                "redisUri", "rediss://127.0.0.1:26390/2",
+                "redisTls", true,
+                "redisTimeoutMs", 150,
+                "ttlSeconds", 30)));
+        try {
+            assertNotSame(sharedClient, tlsPlugin.redisClient());
+            assertTrue(tlsPlugin.redisClient().options().tls());
+            assertEquals("rediss://127.0.0.1:26390/2", tlsPlugin.redisClient().options().uri());
+            assertSame(sharedResources, tlsPlugin.redisClient().clientResources());
+        } finally {
+            tlsPlugin.close();
+        }
+        assertTrue(tlsPlugin.redisClient().isClosed());
+    }
+
+    @Test
+    void asyncStoreCachesAcrossRequestsAndRedisStoreGracefullyBypassesWhenUnreachable() throws Exception {
+        // 1. 异步 Store 完整覆盖 MISS -> 捕获写入 -> 二次 HIT 短路链路
+        Map<String, byte[]> backing = new ConcurrentHashMap<>();
+        Store asyncStubStore = new Store() {
+            @Override
+            public CompletableFuture<CachedResponse> getAsync(String key) {
+                byte[] raw = backing.get(key);
+                return CompletableFuture.completedFuture(raw == null ? null : CachedResponse.decode(raw));
+            }
+
+            @Override
+            public CompletableFuture<Void> putAsync(String key, CachedResponse response, int ttlSeconds) {
+                backing.put(key, response.encode());
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+        ProxyCachePlugin asyncPlugin = ProxyCachePluginFactory.createWithStore(
+                Map.of("store", "redis", "ttlSeconds", 30), asyncStubStore);
+        AtomicInteger upstreamHits = new AtomicInteger();
+        FullHttpResponse first = runEmbeddedGet(asyncPlugin, "/api/redis-item", Map.of(),
+                upstreamHits, 200, Map.of(), "{\"source\":\"origin\"}");
+        try {
+            assertEquals("MISS", first.headers().get("X-Cache-Status"));
+            assertEquals(1, upstreamHits.get());
+        } finally {
+            first.release();
+        }
+
+        FullHttpResponse second = runEmbeddedGet(asyncPlugin, "/api/redis-item", Map.of(),
+                upstreamHits, 200, Map.of(), "{\"source\":\"origin-2\"}");
+        try {
+            assertEquals("HIT", second.headers().get("X-Cache-Status"));
+            assertEquals("{\"source\":\"origin\"}", second.content().toString(StandardCharsets.UTF_8));
+            assertEquals(1, upstreamHits.get());
+        } finally {
+            second.release();
+        }
+
+        // 2. 真实 Lettuce RedisStore 指向不可达端口时必须优雅 BYPASS 到上游，绝不返回 500
+        int deadPort = freePort();
+        ProxyCachePluginFactory factory = new ProxyCachePluginFactory();
+        ProxyCachePlugin redisPlugin = assertInstanceOf(ProxyCachePlugin.class, factory.create(Map.of(
+                "store", "redis",
+                "redisHost", "127.0.0.1",
+                "redisPort", deadPort,
+                "redisTimeoutMs", 100,
+                "ttlSeconds", 30)));
+        try {
+            EmbeddedChannel bypassCh = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+            try {
+                DefaultFullHttpRequest req = new DefaultFullHttpRequest(
+                        HttpVersion.HTTP_1_1, HttpMethod.GET, "/api/redis-item");
+                GatewayRequestContext gw = new GatewayRequestContext(
+                        bypassCh.pipeline().lastContext(), req, "/api/redis-item");
+                AtomicInteger fallbackUpstream = new AtomicInteger();
+                redisPlugin.execute(gw, c -> {
+                    fallbackUpstream.incrementAndGet();
+                    return CompletableFuture.completedFuture(null);
+                }).get(3, TimeUnit.SECONDS);
+                assertEquals(1, fallbackUpstream.get());
+                assertTrue(gw.responseHeaderOps().stream()
+                        .anyMatch(op -> "X-Cache-Status".equals(op.name()) && "BYPASS".equals(op.value())));
+                req.release();
+            } finally {
+                bypassCh.finishAndReleaseAll();
+            }
+        } finally {
+            redisPlugin.close();
+        }
+        assertTrue(redisPlugin.redisClient().isClosed());
     }
 
     @Test

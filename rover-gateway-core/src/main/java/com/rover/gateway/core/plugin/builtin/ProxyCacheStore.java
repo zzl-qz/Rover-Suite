@@ -2,6 +2,7 @@ package com.rover.gateway.core.plugin.builtin;
 
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.redis.AsyncRedisClient;
+import com.rover.gateway.core.redis.SharedRedisClientRegistry;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -258,15 +259,30 @@ public final class ProxyCacheStore {
     public static final class RedisStore implements Store {
 
         private final AsyncRedisClient redisClient;
+        private final SharedRedisClientRegistry.Lease redisLease;
         private final boolean ownsClient;
         private final String keyPrefix;
         private final AtomicLong lastWarnNanos = new AtomicLong();
 
+        /** 通过共享客户端租约构造：关闭时仅归还租约（引用计数归零时自动关闭底层客户端）。 */
+        public RedisStore(SharedRedisClientRegistry.Lease redisLease, String keyPrefix) {
+            this.redisLease = Checks.isNotNull(
+                    redisLease, () -> new IllegalArgumentException("redisLease 不能为空"));
+            this.redisClient = redisLease.client();
+            this.ownsClient = false;
+            this.keyPrefix = keyPrefix == null ? "" : keyPrefix;
+        }
+
         public RedisStore(AsyncRedisClient redisClient, boolean ownsClient, String keyPrefix) {
             this.redisClient = Checks.isNotNull(
                     redisClient, () -> new IllegalArgumentException("redisClient 不能为空"));
+            this.redisLease = null;
             this.ownsClient = ownsClient;
             this.keyPrefix = keyPrefix == null ? "" : keyPrefix;
+        }
+
+        AsyncRedisClient redisClient() {
+            return redisClient;
         }
 
         @Override
@@ -296,10 +312,9 @@ public final class ProxyCacheStore {
             if ((prev == 0L || now - prev >= WARN_LOG_INTERVAL_NANOS)
                     && lastWarnNanos.compareAndSet(prev, now)) {
                 log.warn(
-                        "proxy-cache Redis {}失败，已优雅旁路 ({}:{}): {}",
+                        "proxy-cache Redis {}失败，已优雅旁路 ({}): {}",
                         op,
-                        redisClient.options().host(),
-                        redisClient.options().port(),
+                        redisClient.options().displayTarget(),
                         err == null ? "unknown" : err.getMessage());
             } else {
                 log.debug("proxy-cache Redis {}失败: {}", op, err == null ? "unknown" : err.getMessage());
@@ -308,7 +323,9 @@ public final class ProxyCacheStore {
 
         @Override
         public void close() {
-            if (ownsClient) {
+            if (redisLease != null) {
+                redisLease.close();
+            } else if (ownsClient) {
                 redisClient.close();
             }
         }

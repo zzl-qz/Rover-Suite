@@ -16,6 +16,7 @@ import com.rover.gateway.core.plugin.builtin.ProxyCacheStore.RedisStore;
 import com.rover.gateway.core.plugin.builtin.ProxyCacheStore.Store;
 import com.rover.gateway.core.redis.AsyncRedisClient;
 import com.rover.gateway.core.redis.RedisClientOptions;
+import com.rover.gateway.core.redis.SharedRedisClientRegistry;
 import com.rover.gateway.core.route.RouteConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
@@ -161,6 +162,7 @@ public final class ProxyCachePluginFactory implements RoutePluginFactory {
         if (STORE_MEMORY.equals(settings.storeType)) {
             return new MemoryStore(settings.maxEntries);
         }
+        String redisUri = PluginConfigReader.string(config, "redisUri", null);
         String redisHost = Checks.isNotBlank(
                 PluginConfigReader.string(config, "redisHost", RedisClientOptions.DEFAULT_HOST),
                 () -> new IllegalArgumentException("配置项 'redisHost' 不能为空"));
@@ -168,6 +170,9 @@ public final class ProxyCachePluginFactory implements RoutePluginFactory {
         String redisUsername = PluginConfigReader.string(config, "redisUsername", null);
         String redisPassword = PluginConfigReader.string(config, "redisPassword", null);
         int redisDatabase = PluginConfigReader.intValue(config, "redisDatabase", RedisClientOptions.DEFAULT_DATABASE);
+        boolean redisTls = PluginConfigReader.boolValue(config, "redisTls", false);
+        String redisSentinelMasterId = PluginConfigReader.string(config, "redisSentinelMasterId", null);
+        List<String> redisClusterNodes = BuiltinPluginSupport.stringOrList(config, "redisClusterNodes");
         int redisTimeoutMs = PluginConfigReader.intValue(
                 config, "redisTimeoutMs", RedisClientOptions.DEFAULT_COMMAND_TIMEOUT_MILLIS);
         int redisPoolSize = PluginConfigReader.intValue(
@@ -177,17 +182,26 @@ public final class ProxyCachePluginFactory implements RoutePluginFactory {
                 () -> new IllegalArgumentException("配置项 'redisKeyPrefix' 不能为空"));
 
         RedisClientOptions options = RedisClientOptions.builder()
+                .uri(redisUri)
                 .host(redisHost)
                 .port(redisPort)
                 .username(redisUsername)
                 .password(redisPassword)
                 .database(redisDatabase)
+                .tls(redisTls)
+                .sentinelMasterId(redisSentinelMasterId)
+                .clusterNodes(redisClusterNodes)
                 .commandTimeoutMillis(redisTimeoutMs)
                 .connectTimeoutMillis(Math.max(redisTimeoutMs, RedisClientOptions.DEFAULT_COMMAND_TIMEOUT_MILLIS))
                 .maxConnections(redisPoolSize)
                 .build();
-        AsyncRedisClient client = new AsyncRedisClient(options);
-        return new RedisStore(client, true, redisKeyPrefix);
+        SharedRedisClientRegistry.Lease redisLease = SharedRedisClientRegistry.acquire(options);
+        try {
+            return new RedisStore(redisLease, redisKeyPrefix);
+        } catch (RuntimeException ex) {
+            redisLease.close();
+            throw ex;
+        }
     }
 
     private static Set<Integer> parseCacheStatuses(Map<String, Object> config) {
@@ -282,6 +296,10 @@ public final class ProxyCachePluginFactory implements RoutePluginFactory {
 
         Store store() {
             return store;
+        }
+
+        AsyncRedisClient redisClient() {
+            return store instanceof RedisStore redisStore ? redisStore.redisClient() : null;
         }
 
         @Override

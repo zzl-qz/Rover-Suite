@@ -166,7 +166,7 @@ test('upgraded jwt-auth, rate-limit, and waf presets expose scenario examples an
     assert.deepEqual(Array.from(oidcCfg.algorithms), ['RS256', 'ES256']);
     assert.ok(oidcCfg.oidcIssuer);
 
-    // rate-limit: local default + redis policy with honest single-node / TLS / Sentinel / Cluster note
+    // rate-limit & proxy-cache: shared Lettuce client supports standalone, TLS rediss://, Sentinel, and Cluster
     const rlDefault = helpers.presetConfigFor('rate-limit');
     assert.equal(rlDefault.policy, 'local');
     const rlRedis = helpers.presetConfigFor('rate-limit', 'redis-distributed');
@@ -175,10 +175,21 @@ test('upgraded jwt-auth, rate-limit, and waf presets expose scenario examples an
     assert.equal(rlRedis.redisPort, 6379);
     assert.equal(rlRedis.fallbackToLocal, true);
     const rlHint = helpers.presetMetaFor('rate-limit').hint;
+    assert.match(rlHint, /Lettuce/);
     assert.match(rlHint, /单机/);
     assert.match(rlHint, /TLS/);
+    assert.match(rlHint, /rediss:\/\//);
     assert.match(rlHint, /Sentinel/);
     assert.match(rlHint, /Cluster/);
+    assert.doesNotMatch(rlHint, /仅支持单机明文|不支持\s*TLS/);
+    const cacheHint = helpers.presetMetaFor('proxy-cache').hint;
+    assert.match(cacheHint, /Lettuce/);
+    assert.match(cacheHint, /单机/);
+    assert.match(cacheHint, /TLS/);
+    assert.match(cacheHint, /rediss:\/\//);
+    assert.match(cacheHint, /Sentinel/);
+    assert.match(cacheHint, /Cluster/);
+    assert.doesNotMatch(cacheHint, /仅支持单机明文|不支持\s*TLS/);
 
     // waf: inspectBody, maxBodyInspectBytes, customRules
     const wafBody = helpers.presetConfigFor('waf', 'body-and-custom-rules');
