@@ -17,6 +17,7 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.WriteBufferWaterMark;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
+import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpRequest;
@@ -497,7 +498,7 @@ final class NettyUpstreamClient {
                     handedOff = true;
                     frame = lastChunk;
                 } else if (lastChunk.trailingHeaders().isEmpty()) {
-                    frame = readable > 0 ? new DefaultLastHttpContent(data.retain())
+                    frame = readable > 0 ? new DefaultLastHttpContent(data.retain(), EmptyHttpHeaders.INSTANCE)
                             : LastHttpContent.EMPTY_LAST_CONTENT;
                 } else {
                     frame = readable > 0 ? ProxyHeaderSupport.copyLastContent(lastChunk, data.retain())

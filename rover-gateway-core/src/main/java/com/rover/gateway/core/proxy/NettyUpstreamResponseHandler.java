@@ -6,6 +6,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.DefaultHttpContent;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
+import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpResponse;
@@ -150,10 +151,13 @@ final class NettyUpstreamResponseHandler extends ChannelInboundHandlerAdapter {
             LastHttpContent lastContent = (LastHttpContent) content;
             LastHttpContent frame;
             if (size > 0) {
-                ByteBuf chunk = content.content().retain();
-                frame = lastContent.trailingHeaders().isEmpty()
-                        ? new DefaultLastHttpContent(chunk)
-                        : ProxyHeaderSupport.copyLastContent(lastContent, chunk);
+                if (lastContent.trailingHeaders().isEmpty()) {
+                    frame = !(lastContent instanceof HttpResponse)
+                            ? (LastHttpContent) content.retain()
+                            : new DefaultLastHttpContent(content.content().retain(), EmptyHttpHeaders.INSTANCE);
+                } else {
+                    frame = ProxyHeaderSupport.copyLastContent(lastContent, content.content().retain());
+                }
             } else {
                 frame = ProxyHeaderSupport.copyLastContent(lastContent);
             }

@@ -6,6 +6,7 @@ import com.rover.common.spi.plugin.ResponseHeaderOp;
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.proxy.InboundBodyPipe;
+import com.rover.gateway.core.proxy.ProxyHeaderSupport;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteTarget;
 import com.rover.gateway.core.server.GatewayHttpServerHandler;
@@ -16,13 +17,13 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoop;
-import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
-import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.QueryStringDecoder;
+import io.netty.util.AsciiString;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -63,9 +64,23 @@ public class GatewayRequestContext implements RequestContext {
     @Getter(AccessLevel.NONE)
     private volatile long startMillis;
 
-    /** 懒分配的过滤器共享属性（鉴权结果、traceId 等）；首次写入或显式取 Map 时才初始化。 */
+    /** 懒分配的过滤器共享属性（非热点键或显式调用 getAttributes 时才初始化，热点键走强类型槽位零 HashMap 分配）。 */
     @Getter(AccessLevel.NONE)
     private Map<String, Object> attributes;
+    @Getter(AccessLevel.NONE)
+    private Object traceIdAttr;
+    @Getter(AccessLevel.NONE)
+    private Object pathParamsAttr;
+    @Getter(AccessLevel.NONE)
+    private Object consumerAttr;
+    @Getter(AccessLevel.NONE)
+    private Object jwtClaimsAttr;
+    @Getter(AccessLevel.NONE)
+    private Object jwtSubjectAttr;
+    @Getter(AccessLevel.NONE)
+    private Object wafHitAttr;
+    @Getter(AccessLevel.NONE)
+    private boolean attributesMaterialized;
 
     /** 懒分配的链路时间线阶段耗时（纳秒），按标记顺序排列；未标记时保持 null，热路径零分配。 */
     @Getter(AccessLevel.NONE)
@@ -140,7 +155,10 @@ public class GatewayRequestContext implements RequestContext {
     private volatile String failurePhase = "UNKNOWN";
     private volatile String rejectReason;
     private volatile boolean responseComplete = true;
-    /** 懒分配的上游尝试记录列表；短路响应（mock/限流/鉴权拒绝）零分配。 */
+    /** 单次转发无重试时复用的不可变单元素视图，零 ArrayList/Object[] 分配与零拷贝。 */
+    @Getter(AccessLevel.NONE)
+    private List<ResponseObservation.Attempt> singleAttempt;
+    /** 仅在发生重试（>=2 次上游尝试）时懒分配的可变列表；单次转发或短路响应保持 null。 */
     @Getter(AccessLevel.NONE)
     private List<ResponseObservation.Attempt> attempts;
     private final AtomicBoolean metricsRecorded = new AtomicBoolean();
@@ -183,18 +201,28 @@ public class GatewayRequestContext implements RequestContext {
 
     public synchronized void recordAttempt(String hostPort, RouteTarget target,
                                            com.rover.gateway.core.proxy.HttpProxyClient.ProxyResult result) {
-        if (attempts == null) {
-            attempts = new ArrayList<>(INITIAL_ATTEMPTS_CAPACITY);
-        }
-        attempts.add(new com.rover.gateway.core.trace.ResponseObservation.Attempt(hostPort,
+        ResponseObservation.Attempt attempt = new ResponseObservation.Attempt(hostPort,
                 target == null ? null : target.serviceName(),
                 target == null ? null : target.group(), result.statusCode(),
-                result.responseOrigin(), result.failurePhase(), result.upstreamCostMillis(), result.responseComplete()));
+                result.responseOrigin(), result.failurePhase(), result.upstreamCostMillis(), result.responseComplete());
+        if (attempts == null && singleAttempt == null) {
+            singleAttempt = List.of(attempt);
+            return;
+        }
+        if (attempts == null) {
+            attempts = new ArrayList<>(INITIAL_ATTEMPTS_CAPACITY);
+            attempts.add(singleAttempt.get(0));
+            singleAttempt = null;
+        }
+        attempts.add(attempt);
     }
 
-    /** 返回上游尝试记录列表（只读）；无转发尝试时零分配返回 {@link List#of()}。 */
+    /** 返回上游尝试记录列表（只读）；无转发尝试或单次尝试均零额外集合分配。 */
     public synchronized List<ResponseObservation.Attempt> getAttempts() {
-        return attempts == null ? List.of() : Collections.unmodifiableList(attempts);
+        if (attempts != null) {
+            return Collections.unmodifiableList(attempts);
+        }
+        return singleAttempt == null ? List.of() : singleAttempt;
     }
 
     public synchronized void completeProxy(com.rover.gateway.core.proxy.HttpProxyClient.ProxyResult result) {
@@ -209,14 +237,15 @@ public class GatewayRequestContext implements RequestContext {
         completed.set(true);
     }
 
-    public synchronized com.rover.gateway.core.trace.ResponseObservation responseObservation() {
+    public synchronized ResponseObservation responseObservation() {
         boolean internalError = statusCode == null;
-        return new com.rover.gateway.core.trace.ResponseObservation(route == null ? "__unmatched__" : route.getId(),
+        List<ResponseObservation.Attempt> recorded = attempts != null ? attempts : singleAttempt;
+        return new ResponseObservation(route == null ? "__unmatched__" : route.getId(),
                 routeUid, routeGeneration,
                 routeTarget == null ? null : routeTarget.serviceName(),
                 routeTarget == null ? null : routeTarget.group(),
                 upstreamHostPort, internalError ? "GATEWAY" : responseOrigin,
-                internalError ? "INTERNAL" : failurePhase, rejectReason, responseComplete, attempts);
+                internalError ? "INTERNAL" : failurePhase, rejectReason, responseComplete, recorded);
     }
 
     public boolean markMetricsRecorded() {
@@ -256,6 +285,15 @@ public class GatewayRequestContext implements RequestContext {
     private static final String ORIGIN_GATEWAY = "GATEWAY";
     private static final String PHASE_FILTER = "FILTER";
     private static final String PHASE_INTERNAL = "INTERNAL";
+    private static final String ATTR_TRACE_ID = GatewayContextKeys.TRACE_ID;
+    private static final String ATTR_PATH_PARAMS = GatewayContextKeys.PATH_PARAMS;
+    private static final String ATTR_PLUGIN_CONSUMER = "rover.plugin.consumer";
+    private static final String ATTR_PLUGIN_JWT_CLAIMS = "rover.plugin.jwt.claims";
+    private static final String ATTR_PLUGIN_JWT_SUBJECT = "rover.plugin.jwt.subject";
+    private static final String ATTR_PLUGIN_WAF_HIT = "rover.plugin.waf.hit";
+    private static final AsciiString MEDIA_TYPE_TEXT_UTF8 = AsciiString.cached(HttpConstants.MEDIA_TYPE_TEXT_UTF8);
+    private static final AsciiString REJECT_REASON_HEADER = AsciiString.cached(HttpConstants.REJECT_REASON_HEADER);
+    private static final AsciiString ZERO_CONTENT_LENGTH = AsciiString.cached("0");
     private static final int INITIAL_ATTRIBUTES_CAPACITY = 4;
     private static final int INITIAL_PHASES_CAPACITY = 4;
     private static final int INITIAL_ATTEMPTS_CAPACITY = 2;
@@ -345,20 +383,49 @@ public class GatewayRequestContext implements RequestContext {
     }
 
     /**
-     * 返回共享属性表（可变映射，兼容外部直接读写契约）；首次访问时才懒初始化。
-     * 热路径读取优先使用 {@link #getAttribute(String)} 以避免无谓分配。
+     * 返回共享属性表（可变映射，兼容外部直接读写契约）；首次访问时才懒初始化并将热点槽位同步合入。
+     * 热路径读取优先使用 {@link #getAttribute(String)} 以避免无谓 HashMap 分配。
      */
     public Map<String, Object> getAttributes() {
-        if (attributes == null) {
-            attributes = new HashMap<>(INITIAL_ATTRIBUTES_CAPACITY);
+        if (!attributesMaterialized) {
+            if (attributes == null) {
+                attributes = new HashMap<>(INITIAL_ATTRIBUTES_CAPACITY);
+            }
+            flushHotAttr(ATTR_TRACE_ID, traceIdAttr);
+            flushHotAttr(ATTR_PATH_PARAMS, pathParamsAttr);
+            flushHotAttr(ATTR_PLUGIN_CONSUMER, consumerAttr);
+            flushHotAttr(ATTR_PLUGIN_JWT_CLAIMS, jwtClaimsAttr);
+            flushHotAttr(ATTR_PLUGIN_JWT_SUBJECT, jwtSubjectAttr);
+            flushHotAttr(ATTR_PLUGIN_WAF_HIT, wafHitAttr);
+            attributesMaterialized = true;
         }
         return attributes;
+    }
+
+    private void flushHotAttr(String key, Object value) {
+        if (value != null) {
+            attributes.put(key, value);
+        }
     }
 
     /** @param key 属性名 @return 属性值，不存在时 null */
     @Override
     public Object getAttribute(String key) {
-        return attributes == null ? null : attributes.get(key);
+        if (key == null) {
+            return attributes == null ? null : attributes.get(null);
+        }
+        if (!attributesMaterialized) {
+            return switch (key) {
+                case ATTR_TRACE_ID -> traceIdAttr;
+                case ATTR_PATH_PARAMS -> pathParamsAttr;
+                case ATTR_PLUGIN_CONSUMER -> consumerAttr;
+                case ATTR_PLUGIN_JWT_CLAIMS -> jwtClaimsAttr;
+                case ATTR_PLUGIN_JWT_SUBJECT -> jwtSubjectAttr;
+                case ATTR_PLUGIN_WAF_HIT -> wafHitAttr;
+                default -> attributes == null ? null : attributes.get(key);
+            };
+        }
+        return attributes.get(key);
     }
 
     /** 读取请求头，Netty Headers 已经提供大小写不敏感匹配。 */
@@ -423,14 +490,16 @@ public class GatewayRequestContext implements RequestContext {
     @Override
     public void setRequestHeader(String name, String value) {
         if (request != null && name != null && !name.isBlank() && value != null) {
-            request.headers().set(name, value);
+            request.headers().set(ProxyHeaderSupport.trustedHeaderName(name),
+                    ProxyHeaderSupport.trustedHeaderValue(value));
         }
     }
 
     @Override
     public void addRequestHeader(String name, String value) {
         if (request != null && name != null && !name.isBlank() && value != null) {
-            request.headers().add(name, value);
+            request.headers().add(ProxyHeaderSupport.trustedHeaderName(name),
+                    ProxyHeaderSupport.trustedHeaderValue(value));
         }
     }
 
@@ -518,13 +587,31 @@ public class GatewayRequestContext implements RequestContext {
         return traceContext().outboundTraceparent();
     }
 
-    /** 写入过滤器共享属性。 */
+    /** 写入过滤器共享属性；内置高频键优先写入强类型槽位，零 HashMap 分配。 */
     @Override
     public void setAttribute(String key, Object value) {
+        if (key != null && !attributesMaterialized && writeHotAttr(key, value)) {
+            return;
+        }
         if (attributes == null) {
             attributes = new HashMap<>(INITIAL_ATTRIBUTES_CAPACITY);
         }
         attributes.put(key, value);
+    }
+
+    private boolean writeHotAttr(String key, Object value) {
+        switch (key) {
+            case ATTR_TRACE_ID -> traceIdAttr = value;
+            case ATTR_PATH_PARAMS -> pathParamsAttr = value;
+            case ATTR_PLUGIN_CONSUMER -> consumerAttr = value;
+            case ATTR_PLUGIN_JWT_CLAIMS -> jwtClaimsAttr = value;
+            case ATTR_PLUGIN_JWT_SUBJECT -> jwtSubjectAttr = value;
+            case ATTR_PLUGIN_WAF_HIT -> wafHitAttr = value;
+            default -> {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** @return 请求是否已结束（响应已写回或不再继续转发） */
@@ -547,37 +634,32 @@ public class GatewayRequestContext implements RequestContext {
 
     /** 供插件短路回写自定义状态码、Content-Type、响应头与 UTF-8 正文；已结束的请求不再重复写出。 */
     @Override
-    public synchronized void writeResponse(
-            int status,
-            String contentType,
-            Map<String, String> headers,
-            String body) {
+    public synchronized void writeResponse(int status, String contentType, Map<String, String> headers, String body) {
         if (completed.get()) {
             return;
         }
         HttpResponseStatus responseStatus = HttpResponseStatus.valueOf(status);
         byte[] payload = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
-        FullHttpResponse response = new DefaultFullHttpResponse(
-                HttpVersion.HTTP_1_1,
-                responseStatus,
-                payload.length == 0 ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(payload));
+        FullHttpResponse response = ProxyHeaderSupport.newUnvalidatedFullResponse(
+                responseStatus, payload.length == 0 ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(payload));
         try {
             if (headers != null && !headers.isEmpty()) {
                 for (Map.Entry<String, String> entry : headers.entrySet()) {
                     String name = entry.getKey();
                     String value = entry.getValue();
                     if (name != null && !name.isBlank() && value != null) {
-                        response.headers().set(name, value);
+                        response.headers().set(ProxyHeaderSupport.trustedHeaderName(name),
+                                ProxyHeaderSupport.trustedHeaderValue(value));
                     }
                 }
             }
             if (contentType != null && !contentType.isBlank()) {
-                response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+                response.headers().set(HttpHeaderNames.CONTENT_TYPE, ProxyHeaderSupport.trustedHeaderValue(contentType));
             } else if (!response.headers().contains(HttpHeaderNames.CONTENT_TYPE)) {
-                response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_TEXT_UTF8);
+                response.headers().set(HttpHeaderNames.CONTENT_TYPE, MEDIA_TYPE_TEXT_UTF8);
             }
             response.headers().remove(HttpHeaderNames.TRANSFER_ENCODING);
-            response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, payload.length);
+            setContentLength(response, payload.length);
         } catch (RuntimeException ex) {
             response.release();
             throw ex;
@@ -587,25 +669,12 @@ public class GatewayRequestContext implements RequestContext {
             return;
         }
         this.responseOrigin = ORIGIN_GATEWAY;
-        this.failurePhase = status == HttpResponseStatus.INTERNAL_SERVER_ERROR.code()
-                ? PHASE_INTERNAL
-                : PHASE_FILTER;
+        this.failurePhase = status == HttpResponseStatus.INTERNAL_SERVER_ERROR.code() ? PHASE_INTERNAL : PHASE_FILTER;
         this.statusCode = responseStatus.code();
-        if (channelContext != null) {
-            writeFinalResponseOnEventLoop(response, false);
-        } else {
-            releaseInboundSlot();
-            response.release();
-        }
+        dispatchShortCircuitResponse(response, false);
     }
 
-    /**
-     * 供过滤器短路时直接回写文本响应。
-     * 例如鉴权失败、路由不存在时，可以直接调用这个方法结束请求。
-     *
-     * @param status       HTTP 状态码
-     * @param responseBody 响应正文（text/plain）
-     */
+    /** 供过滤器短路时直接回写纯文本响应（text/plain）。 */
     public void writeText(HttpResponseStatus status, String responseBody) {
         writeText(status, responseBody, null);
     }
@@ -617,10 +686,7 @@ public class GatewayRequestContext implements RequestContext {
 
     /** closeConnection=true 写完就关，413 这种半截请求别留着复用。 */
     public synchronized void writeText(
-            HttpResponseStatus status,
-            String responseBody,
-            String rejectReason,
-            boolean closeConnection) {
+            HttpResponseStatus status, String responseBody, String rejectReason, boolean closeConnection) {
         if (!completed.compareAndSet(false, true)) {
             return;
         }
@@ -632,40 +698,45 @@ public class GatewayRequestContext implements RequestContext {
         this.rejectReason = rejectReason;
         this.statusCode = status.code();
         byte[] body = responseBody.getBytes(StandardCharsets.UTF_8);
-        FullHttpResponse response = new DefaultFullHttpResponse(
-                HttpVersion.HTTP_1_1,
-                status,
-                Unpooled.wrappedBuffer(body));
-        response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_TEXT_UTF8);
-        response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
+        FullHttpResponse response = ProxyHeaderSupport.newUnvalidatedFullResponse(
+                status, body.length == 0 ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(body));
+        response.headers().set(HttpHeaderNames.CONTENT_TYPE, MEDIA_TYPE_TEXT_UTF8);
+        setContentLength(response, body.length);
         if (rejectReason != null && !rejectReason.isBlank()) {
-            response.headers().set(HttpConstants.REJECT_REASON_HEADER, rejectReason);
+            response.headers().set(REJECT_REASON_HEADER, ProxyHeaderSupport.trustedHeaderValue(rejectReason));
         }
         if (closeConnection) {
-            response.headers().set(HttpHeaderNames.CONNECTION, "close");
+            response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
         }
-        if (channelContext != null) {
-            writeFinalResponseOnEventLoop(response, closeConnection);
+        dispatchShortCircuitResponse(response, closeConnection);
+    }
+
+    private static void setContentLength(FullHttpResponse response, int length) {
+        if (length == 0) {
+            response.headers().set(HttpHeaderNames.CONTENT_LENGTH, ZERO_CONTENT_LENGTH);
         } else {
-            releaseInboundSlot();
-            response.release();
+            response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, length);
         }
     }
 
-    /** 在客户端 EventLoop 上先释放 Keep-Alive 占用槽位再刷出最终响应帧，杜绝下一笔请求撞 429。 */
-    private void writeFinalResponseOnEventLoop(FullHttpResponse response, boolean closeConnection) {
+    private void dispatchShortCircuitResponse(FullHttpResponse response, boolean closeConnection) {
+        if (channelContext == null) {
+            releaseInboundSlot();
+            response.release();
+            return;
+        }
         EventLoop loop = channelContext.channel() == null ? null : channelContext.channel().eventLoop();
         if (loop == null || loop.inEventLoop()) {
             flushFinalResponse(response, closeConnection);
-            return;
+        } else {
+            loop.execute(() -> flushFinalResponse(response, closeConnection));
         }
-        loop.execute(() -> flushFinalResponse(response, closeConnection));
     }
 
     private void flushFinalResponse(FullHttpResponse response, boolean closeConnection) {
         if (!closeConnection) {
             releaseInboundSlot();
-            channelContext.writeAndFlush(response);
+            channelContext.writeAndFlush(response, channelContext.voidPromise());
             return;
         }
         channelContext.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);

@@ -97,7 +97,7 @@ public class GatewayHttpServer {
     /** CORS 跨域配置，未启用时为默认关闭对象。 */
     private final CorsSettings corsSettings;
 
-    /** true：业务 Handler 挂 EventLoop；false：挂 biz 池。有阻塞插件必须 false。 */
+    /** true：过滤器链直接跑在 EventLoop；false：仅将过滤器链/管理 API 投递到 bizGroup，body 仍留 EventLoop。 */
     private final boolean dispatchOnEventLoop;
 
     /** 运行期传输、连接池与流控强类型配置。 */
@@ -523,14 +523,10 @@ public class GatewayHttpServer {
     }
 
     private void addBusinessHandler(ChannelPipeline pipeline) {
-        GatewayHttpServerHandler handler = new GatewayHttpServerHandler(
-                runtime, manageApi, maxContentLengthBytes);
-        if (dispatchOnEventLoop) {
-            // 轻路径：别再 hop 到 biz 池。插件禁止阻塞 EventLoop。
-            pipeline.addLast(handler);
-        } else {
-            pipeline.addLast(bizGroup, handler);
-        }
+        // Handler 始终挂在原生 EventLoop，消灭 H2 短命流销毁管线锁与大包 body 跨线程队列；
+        // EL=false 时由 Handler 仅将过滤器链/管理 API 入口投递到 bizGroup，完整保留阻塞隔离。
+        pipeline.addLast(new GatewayHttpServerHandler(
+                runtime, manageApi, maxContentLengthBytes, dispatchOnEventLoop ? null : bizGroup));
     }
 
     /**

@@ -2,6 +2,7 @@ package com.rover.gateway.core.proxy;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
+import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.LastHttpContent;
@@ -68,7 +69,7 @@ public final class InboundBodyPipe {
         InboundBodyPipe pipe = new InboundBodyPipe(maxBytes);
         HttpContent last = content.readableBytes() == 0
                 ? LastHttpContent.EMPTY_LAST_CONTENT
-                : new DefaultLastHttpContent(content.retainedDuplicate());
+                : new DefaultLastHttpContent(content.retainedDuplicate(), EmptyHttpHeaders.INSTANCE);
         pipe.offer(last);
         return pipe;
     }
@@ -271,7 +272,8 @@ public final class InboundBodyPipe {
         if (pending == null && received == 0) {
             if (bytesFuture != null && !attached) {
                 bytesFuture.complete(EMPTY_BYTES);
-            } else if (!attached) {
+            } else if (sink != DISCARD_SINK) {
+                // 即使已挂接真实 sink 但正处于 draining（如前一个 0 字节分片在排空），仍需保留末块避免丢流结束信号。
                 emptyLastPending = true;
             }
             lastSeen = true;

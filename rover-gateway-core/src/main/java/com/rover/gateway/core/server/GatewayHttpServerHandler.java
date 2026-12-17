@@ -16,22 +16,29 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.TooLongFrameException;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.DefaultHttpHeadersFactory;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
+import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeadersFactory;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.util.AsciiString;
 import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.EventExecutorGroup;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import lombok.extern.slf4j.Slf4j;
@@ -61,6 +68,11 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             AtomicReferenceFieldUpdater.newUpdater(
                     GatewayHttpServerHandler.class, InboundExchange.class, "activeInbound");
 
+    private static final HttpHeadersFactory UNVALIDATED_HEADERS_FACTORY =
+            DefaultHttpHeadersFactory.headersFactory().withValidation(false);
+    private static final AsciiString MEDIA_TYPE_JSON_UTF8 =
+            AsciiString.cached(HttpConstants.MEDIA_TYPE_JSON_UTF8);
+    private static final AsciiString CACHE_CONTROL_NO_STORE = AsciiString.cached("no-store");
     private static final String HEALTHZ_PATH = "/healthz";
     private static final String READYZ_PATH = "/readyz";
     private static final byte[] HEALTHZ_UP_BODY = "{\"status\":\"UP\"}".getBytes(StandardCharsets.UTF_8);
@@ -72,6 +84,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     private final GatewayManageApi manageApi;
     private final int maxBodyBytes;
     private final int requestIdleTimeoutSeconds;
+    /** 非空时（EL=false）仅将过滤器链与管理 API 投递至该业务线程池，body 分片全程留守原生 EventLoop。 */
+    private final EventExecutorGroup bizGroup;
     /** 连接级槽位归属（null=空闲，PROVISIONAL_SLOT=已占位，InboundExchange=当前在途请求）。 */
     private volatile Object slotOwner;
     /** 当前正在接收请求体的交换对象，按 CAS 精确匹配清理，杜绝误清下一笔请求。 */
@@ -82,13 +96,13 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     private volatile boolean responseStarted;
     /** 已写出响应头对应的状态码。 */
     private volatile Integer responseStatus;
-    /** 连接级缓存的客户端 IP（每条连接仅解析一次 InetSocketAddress）。 */
+    /** 连接级缓存的客户端 IP（每条连接仅解析一次 InetSocketAddress，volatile 标志保障跨 bizGroup 可见性）。 */
     private String cachedClientIp;
-    private boolean clientIpResolved;
+    private volatile boolean clientIpResolved;
     /** 当前批读周期内是否收到过非末块 body chunk，用于 channelReadComplete 合并刷新半包超时。 */
     private boolean sawNonLastBodyChunk;
     /** 连接级入站请求超时槽位缓存：同一条 Keep-Alive 连接热路径无需反复查 channel.attr。 */
-    private InboundRequestStall.Watch stallWatch;
+    private volatile InboundRequestStall.Watch stallWatch;
 
     public GatewayHttpServerHandler(GatewayRuntime runtime) {
         this(runtime, true);
@@ -99,14 +113,27 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     public GatewayHttpServerHandler(GatewayRuntime runtime, boolean adminEnabled, int maxBodyBytes) {
-        this(runtime, adminEnabled ? new GatewayManageApi(runtime) : null, maxBodyBytes);
+        this(runtime, adminEnabled ? new GatewayManageApi(runtime) : null, maxBodyBytes, null);
     }
 
     /** 复用 GatewayHttpServer 共享的 GatewayManageApi，避免每条连接 / H2 流重复构建。 */
     GatewayHttpServerHandler(GatewayRuntime runtime, GatewayManageApi manageApi, int maxBodyBytes) {
+        this(runtime, manageApi, maxBodyBytes, null);
+    }
+
+    /**
+     * EventLoop 驻留构造：{@code bizGroup == null} 时全链路留在 EventLoop，
+     * 非空时仅将过滤器链与管理 API 入口投递到 {@code bizGroup} 执行，请求体分片零跨线程直驱管道。
+     */
+    GatewayHttpServerHandler(
+            GatewayRuntime runtime,
+            GatewayManageApi manageApi,
+            int maxBodyBytes,
+            EventExecutorGroup bizGroup) {
         this.runtime = runtime;
         this.manageApi = manageApi;
         this.maxBodyBytes = maxBodyBytes;
+        this.bizGroup = bizGroup;
         this.requestIdleTimeoutSeconds = runtime.getOptions().requestIdleTimeoutSeconds();
     }
 
@@ -119,15 +146,29 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             }
         }
         if (msg instanceof HttpContent content) {
-            if (msg instanceof FullHttpRequest) {
+            if (msg instanceof FullHttpRequest fullRequest) {
                 if (content.refCnt() <= 0) {
+                    return;
+                }
+                if (drain) {
+                    drain = false;
+                    ReferenceCountUtil.safeRelease(content);
                     return;
                 }
                 // FullHttpRequest 同时是 LastHttpContent：管道持有 body 副本，原对象在收尾统一释放避免直接内存泄漏。
                 ByteBuf data = content.content();
-                HttpContent copy = data.readableBytes() == 0
-                        ? LastHttpContent.EMPTY_LAST_CONTENT
-                        : new DefaultLastHttpContent(data.retainedDuplicate());
+                HttpContent copy;
+                if (fullRequest.trailingHeaders().isEmpty()) {
+                    copy = data.readableBytes() == 0
+                            ? LastHttpContent.EMPTY_LAST_CONTENT
+                            : new DefaultLastHttpContent(data.retainedDuplicate(), EmptyHttpHeaders.INSTANCE);
+                } else {
+                    DefaultLastHttpContent withTrailers = new DefaultLastHttpContent(
+                            data.readableBytes() == 0 ? Unpooled.EMPTY_BUFFER : data.retainedDuplicate(),
+                            false);
+                    withTrailers.trailingHeaders().set(fullRequest.trailingHeaders());
+                    copy = withTrailers;
+                }
                 try {
                     onContent(ctx, copy);
                 } finally {
@@ -345,6 +386,12 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             return;
         }
 
+        // Content-Length 显式超限时在 EventLoop 前置快路径直接回 413，不投递 bizGroup、不触碰上游
+        if (HttpUtil.getContentLength(request, -1L) > maxBodyBytes) {
+            rejectTooLargeEarly(ctx);
+            return;
+        }
+
         // FullHttpRequest 已含完整报文，无需挂接半包超时监控。
         if (!(request instanceof LastHttpContent)) {
             armRequestStall(ctx.channel());
@@ -392,13 +439,24 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
 
     private void writeProbeResponse(ChannelHandlerContext ctx, HttpResponseStatus status, byte[] body) {
         FullHttpResponse response = new DefaultFullHttpResponse(
-                HttpVersion.HTTP_1_1, status, Unpooled.wrappedBuffer(body));
-        response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_JSON_UTF8);
+                HttpVersion.HTTP_1_1,
+                status,
+                Unpooled.wrappedBuffer(body),
+                UNVALIDATED_HEADERS_FACTORY.newHeaders(),
+                EmptyHttpHeaders.INSTANCE);
+        response.headers().set(HttpHeaderNames.CONTENT_TYPE, MEDIA_TYPE_JSON_UTF8);
         response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
-        response.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-store");
+        response.headers().set(HttpHeaderNames.CACHE_CONTROL, CACHE_CONTROL_NO_STORE);
         drain = true;
         releaseProvisionalSlot(ctx.channel());
-        ctx.writeAndFlush(response);
+        ctx.writeAndFlush(response, ctx.voidPromise());
+    }
+
+    private void rejectTooLargeEarly(ChannelHandlerContext ctx) {
+        drain = true;
+        releaseProvisionalSlot(ctx.channel());
+        InboundResponseWriter.writeText(
+                ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, "Request body too large", true);
     }
 
     private void rejectPipelined(ChannelHandlerContext ctx, HttpRequest request, String requestPath) {
@@ -461,6 +519,29 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         bindExchangeSlot(exchange);
         context.setOnBeforeFinalWrite(() -> releaseExchangeSlot(ctx.channel(), exchange));
 
+        if (bizGroup == null) {
+            executeBusinessChain(ctx, context, exchange, requestPath, permitRelease);
+            return;
+        }
+        try {
+            bizGroup.execute(() -> executeBusinessChain(ctx, context, exchange, requestPath, permitRelease));
+        } catch (RejectedExecutionException err) {
+            log.warn("Gateway business dispatch rejected, requestPath={}", requestPath, err);
+            context.getBodyPipe().abort();
+            releaseExchangeSlot(ctx.channel(), exchange);
+            runtime.getMetricsRegistry().requestFinished();
+            permitRelease.run();
+            InboundResponseWriter.writeText(
+                    ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, "Gateway is shutting down", true);
+        }
+    }
+
+    private void executeBusinessChain(
+            ChannelHandlerContext ctx,
+            GatewayRequestContext context,
+            InboundExchange exchange,
+            String requestPath,
+            Runnable permitRelease) {
         boolean handedOff = false;
         try {
             CompletableFuture<Void> chainFuture;
@@ -476,6 +557,7 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             if (!handedOff) {
                 context.getBodyPipe().abort();
                 releaseExchangeSlot(ctx.channel(), exchange);
+                runtime.getMetricsRegistry().requestFinished();
                 permitRelease.run();
             }
         }
@@ -510,7 +592,23 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             sawNonLastBodyChunk = true;
         }
         if (last && exchange.manage) {
+            dispatchManage(ctx, exchange);
+        }
+    }
+
+    private void dispatchManage(ChannelHandlerContext ctx, InboundExchange exchange) {
+        if (bizGroup == null) {
             finishManage(ctx, exchange);
+            return;
+        }
+        try {
+            bizGroup.execute(() -> finishManage(ctx, exchange));
+        } catch (RejectedExecutionException err) {
+            log.warn("Gateway manage dispatch rejected, path={}", exchange.path, err);
+            exchange.body().abort();
+            releaseExchangeSlot(ctx.channel(), exchange);
+            InboundResponseWriter.writeText(
+                    ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, "Gateway is shutting down", true);
         }
     }
 
