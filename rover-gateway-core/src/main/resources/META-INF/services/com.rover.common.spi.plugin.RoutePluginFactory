@@ -12,3 +12,7 @@ com.rover.gateway.core.plugin.builtin.ResponseRewritePluginFactory
 com.rover.gateway.core.plugin.builtin.TrafficMirrorPluginFactory
 com.rover.gateway.core.plugin.builtin.AccessLogPluginFactory
 com.rover.gateway.core.plugin.builtin.ResponseCompressPluginFactory
+com.rover.gateway.core.plugin.builtin.ProxyCachePluginFactory
+com.rover.gateway.core.plugin.builtin.RequestValidationPluginFactory
+com.rover.gateway.core.plugin.builtin.CircuitBreakerPluginFactory
+com.rover.gateway.core.plugin.builtin.GrpcTranscodePluginFactory

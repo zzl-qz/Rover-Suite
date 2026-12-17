@@ -5,6 +5,18 @@ window.RoverAdminPages = window.RoverAdminPages || {};
     'use strict';
 
     const PLUGIN_PRESETS = {
+        'access-log': {
+            defaultPriority: 10,
+            label: '访问日志',
+            config: {
+                sink: 'stdout',
+                sampleRate: 1.0,
+                alwaysLogErrors: true,
+                slowThresholdMs: 1000,
+                includeHeaders: ['User-Agent', 'X-Request-Id'],
+                redactHeaders: ['Authorization', 'Cookie'],
+            },
+        },
         'mock-response': {
             defaultPriority: 50,
             label: 'Mock 响应',
@@ -13,6 +25,18 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 contentType: 'application/json; charset=UTF-8',
                 headers: { 'X-Mock': 'true' },
                 body: '{"ok":true}',
+            },
+        },
+        'proxy-cache': {
+            defaultPriority: 80,
+            label: '代理响应缓存',
+            config: {
+                store: 'memory',
+                maxEntries: 1024,
+                maxBodyBytes: 262144,
+                ttlSeconds: 30,
+                cacheStatuses: [200, 301, 302, 404],
+                varyHeaders: ['Accept-Language'],
             },
         },
         'ip-restriction': {
@@ -25,6 +49,23 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 message: 'Forbidden',
             },
         },
+        'request-validation': {
+            defaultPriority: 115,
+            label: '请求参数校验',
+            config: {
+                requiredHeaders: ['X-Tenant-Id'],
+                requiredQueryParams: [],
+                queryPatterns: {},
+                maxBodyBytes: 65536,
+                bodySchema: {
+                    type: 'object',
+                    required: ['name'],
+                    properties: {
+                        name: { type: 'string', minLength: 1, maxLength: 64 },
+                    },
+                },
+            },
+        },
         waf: {
             defaultPriority: 120,
             label: 'WAF 安全防护',
@@ -33,6 +74,9 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 rulesets: ['sqli', 'xss', 'path-traversal', 'cmd-injection', 'ssrf', 'scanner'],
                 inspectPath: true,
                 inspectQuery: true,
+                inspectBody: false,
+                maxBodyInspectBytes: 65536,
+                customRules: [],
                 status: 403,
                 message: 'Blocked by WAF',
             },
@@ -46,6 +90,21 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 allowHeaders: ['*'],
                 allowCredentials: false,
                 maxAgeSeconds: 3600,
+            },
+        },
+        'circuit-breaker': {
+            defaultPriority: 170,
+            label: '路由熔断器',
+            config: {
+                windowSeconds: 10,
+                minRequests: 20,
+                errorRateThreshold: 0.5,
+                slowCallMs: 2000,
+                slowCallRateThreshold: 0.8,
+                openDurationSeconds: 15,
+                halfOpenMaxCalls: 3,
+                fallbackStatus: 503,
+                fallbackBody: '{"error":"circuit_open"}',
             },
         },
         'fault-injection': {
@@ -112,6 +171,16 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 message: 'Too Many Requests',
             },
         },
+        'grpc-transcode': {
+            defaultPriority: 390,
+            label: 'gRPC 透明转码',
+            config: {
+                service: 'demo.Greeter',
+                method: 'SayHello',
+                timeoutMs: 3000,
+                contentType: 'application/grpc+json',
+            },
+        },
         'header-rewrite': {
             defaultPriority: 400,
             label: '请求头/路径改写',
@@ -130,6 +199,16 @@ window.RoverAdminPages = window.RoverAdminPages || {};
                 remove: [],
             },
         },
+        'response-compress': {
+            defaultPriority: 460,
+            label: '响应流式压缩',
+            config: {
+                level: 6,
+                minLength: 1024,
+                encodings: ['gzip', 'deflate'],
+                contentTypes: ['application/json', 'text/*', 'application/javascript', 'application/xml'],
+            },
+        },
         'traffic-mirror': {
             defaultPriority: 480,
             label: '影子流量镜像',
@@ -143,17 +222,23 @@ window.RoverAdminPages = window.RoverAdminPages || {};
     };
 
     const BUILTIN_PLUGIN_ORDER = [
+        'access-log',
         'mock-response',
+        'proxy-cache',
         'ip-restriction',
+        'request-validation',
         'waf',
         'cors',
+        'circuit-breaker',
         'fault-injection',
         'key-auth',
         'jwt-auth',
         'ext-plugin-pre-req',
         'rate-limit',
+        'grpc-transcode',
         'header-rewrite',
         'response-rewrite',
+        'response-compress',
         'traffic-mirror',
     ];
 

@@ -5,37 +5,52 @@ import com.rover.common.spi.filter.RequestContext;
 import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.filter.GatewayRequestContext;
+import io.netty.buffer.ByteBuf;
+import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.util.AsciiString;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * 线性时间抗 ReDoS WAF 路由插件运行时实现：
- * 使用预编译的 {@link AhoCorasickMatcher} 与预编译 Netty {@link AsciiString} 头名数组在热路径上零分配扫描路径、Query 与目标请求头。
+ * 使用预编译的 {@link AhoCorasickMatcher} 与预编译 Netty {@link AsciiString} 头名数组在热路径上零分配扫描路径、Query、目标请求头
+ * 以及可选的有界小 Body（仅当 {@code inspectBody=true} 且入站为 {@link FullHttpRequest} 且长度不超过 {@code maxBodyInspectBytes}）。
  */
 public final class WafPlugin implements RoutePlugin {
 
     /** 命中 WAF 规则后写入 {@link RequestContext} 的共享属性键。 */
     public static final String ATTR_WAF_HIT = "rover.plugin.waf.hit";
+    /** 命中热加载自定义规则时写入 {@link RequestContext} 的规则 ID 属性键。 */
+    public static final String ATTR_WAF_RULE_ID = "rover.plugin.waf.ruleId";
 
     private static final Logger log = LoggerFactory.getLogger(WafPlugin.class);
     private static final String FIELD_PATH = "path";
     private static final String FIELD_QUERY = "query";
+    private static final String FIELD_BODY = "body";
     private static final String FIELD_HEADER_PREFIX = "header:";
+    private static final String FORM_URLENCODED = "application/x-www-form-urlencoded";
 
     private final AhoCorasickMatcher matcher;
     private final WafMode mode;
     private final boolean inspectPath;
     private final boolean inspectQuery;
+    private final boolean inspectBody;
+    private final int maxBodyInspectBytes;
     private final String[] inspectHeaders;
     private final AsciiString[] inspectHeadersAscii;
     private final String[] headerHitFields;
     private final int maxInspectChars;
     private final int status;
     private final String message;
+    private final Map<String, String> customRuleIds;
 
     public WafPlugin(WafConfig config, AhoCorasickMatcher matcher) {
         Checks.isNotNull(config, () -> new IllegalArgumentException("WAF 配置不能为空"));
@@ -43,6 +58,8 @@ public final class WafPlugin implements RoutePlugin {
         this.mode = config.mode();
         this.inspectPath = config.inspectPath();
         this.inspectQuery = config.inspectQuery();
+        this.inspectBody = config.inspectBody();
+        this.maxBodyInspectBytes = config.maxBodyInspectBytes();
         List<String> headers = config.inspectHeaders();
         int headerCount = headers.size();
         this.inspectHeaders = new String[headerCount];
@@ -57,6 +74,7 @@ public final class WafPlugin implements RoutePlugin {
         this.maxInspectChars = config.maxInspectChars();
         this.status = config.status();
         this.message = config.message();
+        this.customRuleIds = buildCustomRuleIdIndex(config.customRules());
     }
 
     /** 暴露底层预编译自动机，供测试与诊断读取状态数和规则数。 */
@@ -130,6 +148,15 @@ public final class WafPlugin implements RoutePlugin {
             }
         }
 
+        if (inspectBody
+                && context instanceof GatewayRequestContext gatewayContext
+                && gatewayContext.getRequest() instanceof FullHttpRequest fullRequest) {
+            WafRule bodyHit = scanBoundedFullBody(fullRequest);
+            if (bodyHit != null) {
+                return handleHit(context, chain, bodyHit, FIELD_BODY);
+            }
+        }
+
         return chain.doFilter(context);
     }
 
@@ -145,16 +172,59 @@ public final class WafPlugin implements RoutePlugin {
         return matcher.findFirst(path, 0, path.length(), maxInspectChars, true, false);
     }
 
+    /**
+     * 有界小 Body 零拷贝扫描：仅当 {@link FullHttpRequest} 正文长度 {@code <= maxBodyInspectBytes} 时执行，
+     * 纯 ASCII 负载直接通过 {@link ByteBufAsciiCharSequence} 零拷贝扫过，绝不修改 {@code readerIndex}，绝不缓冲大流式上传。
+     */
+    private WafRule scanBoundedFullBody(FullHttpRequest fullRequest) {
+        ByteBuf content = fullRequest.content();
+        if (content == null) {
+            return null;
+        }
+        int readable = content.readableBytes();
+        if (readable <= 0 || readable > maxBodyInspectBytes) {
+            return null;
+        }
+        int readerIdx = content.readerIndex();
+        String contentType = fullRequest.headers().get(HttpHeaderNames.CONTENT_TYPE);
+        boolean plusAsSpace = contentType != null
+                && contentType.toLowerCase(Locale.ROOT).startsWith(FORM_URLENCODED);
+
+        if (isAllAscii(content, readerIdx, readable)) {
+            CharSequence view = new ByteBufAsciiCharSequence(content, readerIdx, readable);
+            return matcher.findFirst(view, 0, readable, maxBodyInspectBytes, true, plusAsSpace);
+        }
+        String decoded = content.toString(readerIdx, readable, StandardCharsets.UTF_8);
+        return matcher.findFirst(decoded, 0, decoded.length(), maxBodyInspectBytes, true, plusAsSpace);
+    }
+
+    private static boolean isAllAscii(ByteBuf buf, int offset, int length) {
+        int end = offset + length;
+        for (int i = offset; i < end; i++) {
+            if (buf.getByte(i) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private CompletableFuture<Void> handleHit(
             RequestContext context,
             FilterChain chain,
             WafRule rule,
             String field) {
-        context.setAttribute(ATTR_WAF_HIT, rule.hitLabel());
+        String customRuleId = resolveCustomRuleId(rule);
+        String hitLabel = customRuleId == null
+                ? rule.hitLabel()
+                : rule.category() + ":" + customRuleId + ":" + rule.pattern();
+        context.setAttribute(ATTR_WAF_HIT, hitLabel);
+        if (customRuleId != null) {
+            context.setAttribute(ATTR_WAF_RULE_ID, customRuleId);
+        }
         if (mode == WafMode.LOG) {
             log.warn(
                     "WAF 观测命中: rule={}, field={}, method={}, path={}, clientIp={}",
-                    rule.hitLabel(),
+                    hitLabel,
                     field,
                     context.requestMethod(),
                     context.requestPath(),
@@ -163,7 +233,7 @@ public final class WafPlugin implements RoutePlugin {
         }
         log.warn(
                 "WAF 拦截请求: rule={}, field={}, status={}, method={}, path={}, clientIp={}",
-                rule.hitLabel(),
+                hitLabel,
                 field,
                 status,
                 context.requestMethod(),
@@ -171,5 +241,58 @@ public final class WafPlugin implements RoutePlugin {
                 context.clientIp());
         context.reject(status, message);
         return CompletableFuture.completedFuture(null);
+    }
+
+    private String resolveCustomRuleId(WafRule rule) {
+        if (customRuleIds == null) {
+            return null;
+        }
+        return customRuleIds.get(rule.category() + "\0" + rule.pattern());
+    }
+
+    private static Map<String, String> buildCustomRuleIdIndex(List<WafConfig.CustomRule> customRules) {
+        if (customRules == null || customRules.isEmpty()) {
+            return null;
+        }
+        Map<String, String> index = new HashMap<>(customRules.size() * 2);
+        for (WafConfig.CustomRule custom : customRules) {
+            String key = custom.category() + "\0" + WafRuleSets.normalizePattern(custom.pattern());
+            index.putIfAbsent(key, custom.id());
+        }
+        return index;
+    }
+
+    /** 面向纯 ASCII {@link ByteBuf} 切片的零拷贝 {@link CharSequence} 视图，不移动 {@code readerIndex}。 */
+    private static final class ByteBufAsciiCharSequence implements CharSequence {
+
+        private final ByteBuf buf;
+        private final int offset;
+        private final int length;
+
+        ByteBufAsciiCharSequence(ByteBuf buf, int offset, int length) {
+            this.buf = buf;
+            this.offset = offset;
+            this.length = length;
+        }
+
+        @Override
+        public int length() {
+            return length;
+        }
+
+        @Override
+        public char charAt(int index) {
+            return (char) (buf.getByte(offset + index) & 0x7F);
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return new ByteBufAsciiCharSequence(buf, offset + start, end - start);
+        }
+
+        @Override
+        public String toString() {
+            return buf.toString(offset, length, StandardCharsets.US_ASCII);
+        }
     }
 }

@@ -275,20 +275,24 @@ class RewriteSpiAndBenchmarkTest {
         Map<String, Integer> expectedPriorities = new LinkedHashMap<>();
         expectedPriorities.put(AccessLogPluginFactory.NAME, 10);
         expectedPriorities.put(MockResponsePluginFactory.NAME, 50);
+        expectedPriorities.put(ProxyCachePluginFactory.NAME, 80);
         expectedPriorities.put(IpRestrictionPluginFactory.NAME, 100);
+        expectedPriorities.put(RequestValidationPluginFactory.NAME, 115);
         expectedPriorities.put(WafPluginFactory.NAME, 120);
         expectedPriorities.put(CorsPluginFactory.NAME, 150);
+        expectedPriorities.put(CircuitBreakerPluginFactory.NAME, 170);
         expectedPriorities.put(FaultInjectionPluginFactory.NAME, 180);
         expectedPriorities.put(KeyAuthPluginFactory.NAME, 200);
         expectedPriorities.put(JwtAuthPluginFactory.NAME, 210);
         expectedPriorities.put(ExtPluginPreReqFactory.NAME, 250);
         expectedPriorities.put(RateLimitPluginFactory.NAME, 300);
+        expectedPriorities.put(GrpcTranscodePluginFactory.NAME, 390);
         expectedPriorities.put(HeaderRewritePluginFactory.NAME, 400);
         expectedPriorities.put(ResponseRewritePluginFactory.NAME, 450);
         expectedPriorities.put(ResponseCompressPluginFactory.NAME, 460);
         expectedPriorities.put(TrafficMirrorPluginFactory.NAME, 480);
 
-        assertEquals(14, expectedPriorities.size());
+        assertEquals(18, expectedPriorities.size());
         assertEquals(expectedPriorities.size(), discovered.size());
         for (Map.Entry<String, Integer> entry : expectedPriorities.entrySet()) {
             RoutePluginFactory factory = discovered.get(entry.getKey());

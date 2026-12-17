@@ -12,13 +12,24 @@ import com.rover.common.spi.filter.RequestContext;
 import com.rover.common.spi.plugin.PluginMetadata;
 import com.rover.common.spi.plugin.RoutePlugin;
 import com.rover.common.spi.plugin.RoutePluginConstants;
+import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.plugin.builtin.WafPluginFactory;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpVersion;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -286,6 +297,112 @@ class WafPluginTest {
         assertNull(cleanCtx.getAttribute(WafPluginFactory.ATTR_WAF_HIT));
         assertTrue(elapsedMillis < 500.0,
                 "100,000 clean requests exceeded 500ms budget: " + elapsedMillis + "ms");
+    }
+
+    @Test
+    void supportsOptionalBoundedBodyInspectionWithoutMutatingReaderIndexOrBufferingStreams() {
+        // 1. 默认 inspectBody=false 保持零缓冲向后兼容：正文含 SQLi 仍放行
+        RoutePlugin defaultWaf = factory.create(Map.of());
+        assertBodyInspection(defaultWaf, "{\"sql\":\"1 UNION SELECT password FROM users\"}",
+                "application/json", false, null);
+
+        // 2. inspectBody=true 拦截小包 ASCII JSON、表单及 UTF-8 自定义规则，且不移动 readerIndex
+        RoutePlugin bodyWaf = factory.create(Map.of(
+                "inspectBody", true,
+                "maxBodyInspectBytes", 128,
+                "customRules", List.of(Map.of(
+                        "id", "dlp-secret-01",
+                        "category", "dlp",
+                        "pattern", "绝密口令"))));
+        assertBodyInspection(bodyWaf, "{\"q\":\"1 UNION SELECT * FROM users\"}",
+                "application/json", true, "sqli:");
+        assertBodyInspection(bodyWaf, "comment=%3cscript%3ealert(1)%3c/script%3e",
+                "application/x-www-form-urlencoded", true, "xss:");
+        assertBodyInspection(bodyWaf, "{\"note\":\"包含绝密口令字段\"}",
+                "application/json", true, "dlp:dlp-secret-01:");
+        assertBodyInspection(bodyWaf, "{\"name\":\"alice\",\"age\":28}",
+                "application/json", false, null);
+
+        // 3. 超过 maxBodyInspectBytes(128B) 的 FullHttpRequest 跳过正文扫描，避免大包开销
+        String largePayload = "{\"pad\":\"" + "a".repeat(140) + "\",\"x\":\"UNION SELECT\"}";
+        assertBodyInspection(bodyWaf, largePayload, "application/json", false, null);
+
+        // 4. 非 FullHttpRequest 的流式请求绝不缓冲，直接放行
+        EmbeddedChannel ch = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+        try {
+            DefaultHttpRequest streamingReq = new DefaultHttpRequest(
+                    HttpVersion.HTTP_1_1, HttpMethod.POST, "/api/upload");
+            GatewayRequestContext gw = new GatewayRequestContext(ch.pipeline().lastContext(), streamingReq, "/api/upload");
+            AtomicBoolean passed = new AtomicBoolean();
+            bodyWaf.execute(gw, c -> {
+                passed.set(true);
+                return CompletableFuture.completedFuture(null);
+            }).join();
+            assertTrue(passed.get(), "流式上传请求绝不缓冲且不得误拦");
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void supportsHotLoadedCustomRulesInAhoCorasickAndValidatesConfig() {
+        RoutePlugin customOnly = factory.create(Map.of(
+                "rulesets", List.of(),
+                "customRules", List.of(
+                        Map.of("id", "biz-001", "category", "business-ban", "pattern", "FORBIDDEN_COUPON"),
+                        Map.of("id", "biz-002", "category", "dlp", "pattern", "内部机密"))));
+
+        TestRequestContext hit1 = ctx("/api/redeem?code=forbidden_coupon");
+        assertBlocked(customOnly, hit1, "business-ban:biz-001:forbidden_coupon");
+        assertEquals("biz-001", hit1.getAttribute(WafPlugin.ATTR_WAF_RULE_ID));
+
+        TestRequestContext hit2 = ctx("/api/export?tag=内部机密");
+        assertBlocked(customOnly, hit2, "dlp:biz-002:内部机密");
+        assertEquals("biz-002", hit2.getAttribute(WafPlugin.ATTR_WAF_RULE_ID));
+
+        // 正常流量放行
+        TestRequestContext clean = ctx("/api/redeem?code=WELCOME2026");
+        customOnly.execute(clean, clean.trackingChain()).join();
+        assertTrue(clean.chainInvoked());
+
+        // 非法 customRules 与 maxBodyInspectBytes 校验
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of(
+                "maxBodyInspectBytes", 16)));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of(
+                "customRules", List.of(Map.of("id", "r1", "category", "dlp")))));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of(
+                "customRules", List.of(Map.of("id", "  ", "pattern", "abc")))));
+        assertThrows(IllegalArgumentException.class, () -> factory.create(Map.of(
+                "customRules", "not-a-list")));
+    }
+
+    private static void assertBodyInspection(
+            RoutePlugin plugin, String body, String contentType, boolean expectBlocked, String expectedHitPrefix) {
+        EmbeddedChannel ch = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+        try {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            DefaultFullHttpRequest req = new DefaultFullHttpRequest(
+                    HttpVersion.HTTP_1_1, HttpMethod.POST, "/api/submit", Unpooled.wrappedBuffer(bytes));
+            req.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+            req.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, bytes.length);
+            GatewayRequestContext gw = new GatewayRequestContext(ch.pipeline().lastContext(), req, "/api/submit");
+            AtomicBoolean passed = new AtomicBoolean();
+            plugin.execute(gw, c -> {
+                passed.set(true);
+                return CompletableFuture.completedFuture(null);
+            }).join();
+            assertEquals(0, req.content().readerIndex(), "WAF 正文扫描不得移动 readerIndex");
+            assertEquals(!expectBlocked, passed.get());
+            if (expectBlocked) {
+                Object hit = gw.getAttribute(WafPluginFactory.ATTR_WAF_HIT);
+                assertNotNull(hit);
+                assertTrue(String.valueOf(hit).startsWith(expectedHitPrefix),
+                        "期望命中前缀 '" + expectedHitPrefix + "'，实际: " + hit);
+            }
+            req.release();
+        } finally {
+            ch.finishAndReleaseAll();
+        }
     }
 
     private static long measureMillis(Runnable task) {

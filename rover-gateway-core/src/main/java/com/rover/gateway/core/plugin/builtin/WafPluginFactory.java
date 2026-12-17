@@ -47,7 +47,8 @@ public final class WafPluginFactory implements RoutePluginFactory {
     @Override
     public RoutePlugin create(Map<String, Object> config) {
         WafConfig parsed = WafConfig.parse(config);
-        List<WafRule> rules = WafRuleSets.collectRules(parsed.rulesets(), parsed.customKeywords());
+        List<WafRule> rules = WafRuleSets.collectRules(
+                parsed.rulesets(), parsed.customKeywords(), parsed.customRules());
         AhoCorasickMatcher matcher = AhoCorasickMatcher.compile(rules);
         return new WafPlugin(parsed, matcher);
     }

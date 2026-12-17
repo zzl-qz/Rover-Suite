@@ -22,4 +22,12 @@ public record WafRule(String category, String pattern, String hitLabel) {
     public static WafRule of(String category, String pattern) {
         return new WafRule(category, pattern, category + ":" + pattern);
     }
+
+    /** 构造带自定义规则 ID 的规则并预计算命中标签。 */
+    public static WafRule of(String id, String category, String pattern) {
+        if (id == null || id.isBlank()) {
+            return of(category, pattern);
+        }
+        return new WafRule(category, pattern, category + ":" + id.strip() + ":" + pattern);
+    }
 }

@@ -60,20 +60,58 @@ public final class WafRuleSets {
 
     /** 按选定内置规则集与自定义关键词汇总全部 {@link WafRule} 列表。 */
     public static List<WafRule> collectRules(List<String> enabledRulesets, List<String> customKeywords) {
+        return collectRules(enabledRulesets, customKeywords, List.of());
+    }
+
+    /** 按选定内置规则集、自定义关键词与热加载自定义规则汇总全部 {@link WafRule} 列表。 */
+    public static List<WafRule> collectRules(
+            List<String> enabledRulesets,
+            List<String> customKeywords,
+            List<WafConfig.CustomRule> customRules) {
         List<WafRule> rules = new ArrayList<>();
-        for (String setName : enabledRulesets) {
-            String validated = validateName(setName);
-            for (String pattern : BUILTIN_SETS.get(validated)) {
-                rules.add(WafRule.of(validated, pattern));
+        if (enabledRulesets != null) {
+            for (String setName : enabledRulesets) {
+                String validated = validateName(setName);
+                for (String pattern : BUILTIN_SETS.get(validated)) {
+                    rules.add(WafRule.of(validated, pattern));
+                }
             }
         }
-        for (String keyword : customKeywords) {
-            Checks.isTrue(
-                    keyword != null && !keyword.isBlank(),
-                    () -> new IllegalArgumentException("配置项 'customKeywords' 中的规则不能为空白字符串"));
-            rules.add(WafRule.of(CATEGORY_CUSTOM, keyword));
+        if (customKeywords != null) {
+            for (String keyword : customKeywords) {
+                Checks.isTrue(
+                        keyword != null && !keyword.isBlank(),
+                        () -> new IllegalArgumentException("配置项 'customKeywords' 中的规则不能为空白字符串"));
+                rules.add(WafRule.of(CATEGORY_CUSTOM, keyword));
+            }
+        }
+        if (customRules != null) {
+            for (WafConfig.CustomRule customRule : customRules) {
+                Checks.isNotNull(customRule, () -> new IllegalArgumentException("配置项 'customRules' 中不允许包含 null"));
+                rules.add(WafRule.of(customRule.id(), customRule.category(), customRule.pattern()));
+            }
         }
         return rules;
+    }
+
+    /** 与 {@link AhoCorasickMatcher} 一致的模式归一化：小写化并折叠连续 ASCII 空白。 */
+    static String normalizePattern(String raw) {
+        String lower = raw.toLowerCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder(lower.length());
+        boolean prevSpace = false;
+        for (int i = 0; i < lower.length(); i++) {
+            char ch = lower.charAt(i);
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f') {
+                if (!prevSpace) {
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                sb.append(ch);
+                prevSpace = false;
+            }
+        }
+        return sb.toString();
     }
 
     private static Map<String, List<String>> buildBuiltinSets() {

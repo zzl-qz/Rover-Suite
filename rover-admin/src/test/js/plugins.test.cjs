@@ -52,12 +52,13 @@ function loadPages(apiOverrides = {}, globals = {}) {
     return { state, helpers: context.window.RoverAdminPluginHelpers };
 }
 
-test('provides valid ready-to-edit presets for all 12 built-in plugins', () => {
+test('provides valid ready-to-edit presets for all 18 built-in plugins', () => {
     const { helpers } = loadPages();
     const expected = [
-        'mock-response', 'ip-restriction', 'waf', 'cors', 'fault-injection',
-        'key-auth', 'jwt-auth', 'ext-plugin-pre-req', 'rate-limit',
-        'header-rewrite', 'response-rewrite', 'traffic-mirror',
+        'access-log', 'mock-response', 'proxy-cache', 'ip-restriction', 'request-validation',
+        'waf', 'cors', 'circuit-breaker', 'fault-injection',
+        'key-auth', 'jwt-auth', 'ext-plugin-pre-req', 'rate-limit', 'grpc-transcode',
+        'header-rewrite', 'response-rewrite', 'response-compress', 'traffic-mirror',
     ];
     assert.deepEqual(Array.from(helpers.BUILTIN_PLUGIN_ORDER).sort(), expected.slice().sort());
     for (const name of expected) {
