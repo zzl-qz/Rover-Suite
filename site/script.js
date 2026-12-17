@@ -1,36 +1,46 @@
 (function () {
-  var copyBtn = document.querySelector("#copy-cmd");
-  var command = document.querySelector("#quick-start-cmd");
-  if (copyBtn && command) {
-    copyBtn.addEventListener("click", function () {
-      var text = command.innerText.replace(/\n+$/, "");
-      var markDone = function () {
-        copyBtn.classList.add("is-done");
-        copyBtn.setAttribute("aria-label", "已复制");
-        window.setTimeout(function () {
-          copyBtn.classList.remove("is-done");
-          copyBtn.setAttribute("aria-label", "复制命令");
-        }, 2000);
-      };
-      var fallback = function () {
-        var area = document.createElement("textarea");
-        area.value = text;
-        area.setAttribute("readonly", "");
-        area.style.position = "fixed";
-        area.style.left = "-9999px";
-        document.body.appendChild(area);
-        area.select();
-        document.execCommand("copy");
-        area.remove();
-        markDone();
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(markDone).catch(fallback);
-      } else {
-        fallback();
-      }
-    });
+  function copyText(text, btn) {
+    var markDone = function () {
+      btn.classList.add("is-done");
+      btn.setAttribute("aria-label", "已复制");
+      var label = btn.querySelector(".copy-text");
+      if (label) label.textContent = "已复制";
+      window.setTimeout(function () {
+        btn.classList.remove("is-done");
+        btn.setAttribute("aria-label", "复制命令");
+        if (label) label.textContent = "复制";
+      }, 2000);
+    };
+
+    var fallback = function () {
+      var area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.left = "-9999px";
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+      markDone();
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(markDone).catch(fallback);
+    } else {
+      fallback();
+    }
   }
+
+  document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var targetId = btn.getAttribute("data-copy-target");
+      var target = targetId ? document.getElementById(targetId) : null;
+      if (!target) return;
+      var text = target.innerText.replace(/\n+$/, "");
+      copyText(text, btn);
+    });
+  });
 
   var toggle = document.querySelector(".nav-toggle");
   var nav = document.querySelector("#site-nav");
@@ -38,6 +48,77 @@
     toggle.addEventListener("click", function () {
       var open = nav.classList.toggle("is-open");
       toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    nav.querySelectorAll("a").forEach(function (link) {
+      link.addEventListener("click", function () {
+        if (nav.classList.contains("is-open")) {
+          nav.classList.remove("is-open");
+          toggle.setAttribute("aria-expanded", "false");
+        }
+      });
+    });
+  }
+
+  function bindTabGroup(groupSelector, panelAttr) {
+    var group = document.querySelector(groupSelector);
+    if (!group) return;
+    var tabs = Array.prototype.slice.call(group.querySelectorAll('[role="tab"]'));
+    if (!tabs.length) return;
+
+    function activate(tab, focusTab) {
+      var targetKey = tab.getAttribute("data-tab");
+      tabs.forEach(function (item) {
+        var active = item === tab;
+        item.classList.toggle("is-active", active);
+        item.setAttribute("aria-selected", active ? "true" : "false");
+        item.setAttribute("tabindex", active ? "0" : "-1");
+      });
+      document.querySelectorAll("[" + panelAttr + "]").forEach(function (panel) {
+        var match = panel.getAttribute(panelAttr) === targetKey;
+        if (match) panel.removeAttribute("hidden");
+        else panel.setAttribute("hidden", "");
+      });
+      if (focusTab) tab.focus();
+    }
+
+    tabs.forEach(function (tab, idx) {
+      tab.addEventListener("click", function () {
+        activate(tab, false);
+      });
+      tab.addEventListener("keydown", function (event) {
+        var nextIdx = -1;
+        if (event.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+        else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+        else if (event.key === "Home") nextIdx = 0;
+        else if (event.key === "End") nextIdx = tabs.length - 1;
+        if (nextIdx >= 0) {
+          event.preventDefault();
+          activate(tabs[nextIdx], true);
+        }
+      });
+    });
+  }
+
+  bindTabGroup("#bench-tabs", "data-bench-panel");
+  bindTabGroup("#qs-tabs", "data-qs-panel");
+
+  var pluginFilters = document.querySelectorAll("[data-plugin-filter]");
+  var pluginCards = document.querySelectorAll("[data-plugin-cat]");
+  if (pluginFilters.length && pluginCards.length) {
+    pluginFilters.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var cat = btn.getAttribute("data-plugin-filter");
+        pluginFilters.forEach(function (item) {
+          var active = item === btn;
+          item.classList.toggle("is-active", active);
+          item.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        pluginCards.forEach(function (card) {
+          var show = cat === "all" || card.getAttribute("data-plugin-cat") === cat;
+          if (show) card.removeAttribute("hidden");
+          else card.setAttribute("hidden", "");
+        });
+      });
     });
   }
 
@@ -112,7 +193,7 @@
       entry.target.classList.add("is-in");
       observer.unobserve(entry.target);
     });
-  }, { threshold: 0.12 });
+  }, { threshold: 0.08 });
 
   nodes.forEach(function (el) { observer.observe(el); });
 })();

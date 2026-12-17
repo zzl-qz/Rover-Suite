@@ -1,36 +1,52 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <!--
-外链清单。发布前逐条核对，任一 404 改为 docs-public/README.md。
-1. https://github.com/zzl-qz/Rover-Suite/blob/main/README.zh-CN.md
-2. https://github.com/zzl-qz/Rover-Suite
-3. https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/service-registration.zh-CN.md
-4. https://github.com/zzl-qz/Rover-Suite/blob/main/examples/http-registration/README.md
-5. https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/user-guide.zh-CN.md
-6. https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/admin-guide.zh-CN.md
-7. https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/admin-api.zh-CN.md
-8. https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/plugin-development.zh-CN.md
-9. https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/ops-agent.zh-CN.md
-10. https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/README.md
-11. https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/architecture.zh-CN.md
-12. https://github.com/zzl-qz/Rover-Suite/blob/main/LICENSE
-13. https://github.com/zzl-qz/Rover-Suite/blob/main/deploy/docker/README.md
+外链清单（全部对应当前仓库真实文件，发布前脚本校验零 404）：
+- https://github.com/zzl-qz/Rover-Suite
+- https://github.com/zzl-qz/Rover-Suite/blob/main/README.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/CHANGELOG.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/LICENSE
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/README.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/quick-start.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/user-guide.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/configuration-reference.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/architecture.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/ROUTE_PLUGINS.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/PERFORMANCE_BENCHMARK.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/performance-report.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/ROVERCTL.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/production-deployment.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/admin-guide.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/admin-api.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/service-registration.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/plugin-development.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/CODEBASE_TOUR.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/troubleshooting.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/small-team-go-live.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/gateway-operation-receipts.zh-CN.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/deploy/docker/README.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/deploy/helm/README.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/deploy/observability/README.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/deploy/production/README.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/ext-runners/README.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/clients/README.md
+- https://github.com/zzl-qz/Rover-Suite/blob/main/examples/http-registration/README.md
 -->
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Rover-Suite · 轻量微服务基础设施</title>
-  <meta name="description" content="Rover-Suite 是自带 Nameserver 与 Gateway 的轻量微服务基础设施。服务自行注册，Gateway 只将请求转发到健康实例。">
+  <title>Rover-Suite · 纯粹高性能 Java API 网关套件</title>
+  <meta name="description" content="Rover-Suite 是基于纯 Java 17 + Netty 4.1 原生 Epoll + BoringSSL 打造的纯粹高性能 API 网关套件：4C/4G 稳态 59.6k QPS，18 大内置编译态插件，全协议 HTTP/2・gRPC・mTLS，轻量 53 MB 控制面与零依赖 Rust CLI。">
   <meta name="robots" content="index,follow">
   <meta name="author" content="Rover-Suite">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="zh_CN">
   <meta property="og:site_name" content="Rover-Suite">
-  <meta property="og:title" content="Rover-Suite · 轻量微服务基础设施">
-  <meta property="og:description" content="自带注册中心与网关路由。服务向 Nameserver 注册，Gateway 只路由到健康实例。">
+  <meta property="og:title" content="Rover-Suite · 纯粹高性能 Java API 网关套件">
+  <meta property="og:description" content="纯 Java 17 + Netty 4.1 原生 Epoll + BoringSSL：4C/4G 稳态 59.6k QPS，同机 HTTP/1.1 超越 Nginx +8.5%，18 大内置编译态插件，53 MB 精简控制面 + HA 租约。">
   <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="Rover-Suite · 轻量微服务基础设施">
-  <meta name="twitter:description" content="自带注册中心与网关路由。服务向 Nameserver 注册，Gateway 只路由到健康实例。">
+  <meta name="twitter:title" content="Rover-Suite · 纯粹高性能 Java API 网关套件">
+  <meta name="twitter:description" content="纯 Java 17 + Netty 4.1 原生 Epoll + BoringSSL 高性能 API 网关套件，18 大内置编译态插件，全协议 HTTP/2・gRPC・mTLS 与云原生运维套件。">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <script type="application/ld+json">
   {
@@ -40,7 +56,7 @@
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, macOS, Windows",
     "softwareVersion": "1.0.0-SNAPSHOT",
-    "description": "自带 Nameserver 与 Gateway 的轻量微服务基础设施。服务自行注册，Gateway 只将请求转发到健康实例。",
+    "description": "基于 Java 17 + Netty 4.1 原生 Epoll + BoringSSL 的纯粹高性能 API 网关与微服务注册发现套件，内置 18 大编译态插件、精简 53 MB 控制面与零依赖 Rust CLI。",
     "codeRepository": "https://github.com/zzl-qz/Rover-Suite",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -51,273 +67,952 @@
 </head>
 <body id="top">
   <a class="skip" href="#content">跳到正文</a>
+
   <header class="bar">
     <div class="bar-inner">
-      <a class="brand" href="#top">Rover-Suite</a>
+      <a class="brand" href="#top">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="6" fill="#0d0d12" stroke="#f97316" stroke-width="1.2"/>
+          <path d="M8 22V10h6.2c2.8 0 4.6 1.6 4.6 4s-1.8 4-4.6 4H8m6.2 0L22 22" fill="none" stroke="#f97316" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Rover-Suite</span>
+        <span class="brand-ver">Netty 4.1</span>
+      </a>
       <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">菜单</button>
-      <nav id="site-nav" class="nav" aria-label="页内">
-        <a href="#highlights">核心能力</a>
-        <a href="#flow">请求路径</a>
-        <a href="#paths">接入方式</a>
-        <a href="#docs">文档</a>
+      <nav id="site-nav" class="nav" aria-label="页内导航">
+        <a href="#architecture">架构能力</a>
+        <a href="#plugins">18 大插件</a>
+        <a href="#benchmarks">实测性能</a>
+        <a href="#quickstart">快速上手</a>
+        <a href="#docs">文档地图</a>
         <a href="#boundaries">运行边界</a>
-      <a href="#contact">反馈</a>
-        <a href="https://github.com/zzl-qz/Rover-Suite" target="_blank" rel="noopener">GitHub</a>
+        <a class="nav-ext" href="https://github.com/zzl-qz/Rover-Suite" target="_blank" rel="noopener">GitHub ↗</a>
       </nav>
     </div>
   </header>
 
   <main id="content">
+    <!-- Hero -->
     <section class="hero hero-reveal" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <h1 id="hero-title">轻量微服务基础设施</h1>
-        <p class="sub">自带注册中心与网关路由。<br>小团队无需在每个 Nginx 或前端配置中硬编码后端地址。</p>
-        <p class="manifesto"><span>Rover-Suite</span> 是一套让微服务在网络中<span class="em">自由漫游</span>的基础设施。</p>
+        <span class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Java 17+ · Netty 4.1 Native Epoll · BoringSSL · Apache 2.0</span>
+        <h1 id="hero-title">纯粹高性能 API 网关套件</h1>
+        <p class="manifesto">基于纯 Java 17 + Netty 4.1 原生 Epoll 与 BoringSSL 打造，集数据面网关、服务注册发现、18 大编译态插件、精简控制面与零依赖 Rust CLI 于一体，让微服务在网络中<span class="em">自由漫游</span>。</p>
+        <p class="sub">无重型依赖、无冗余包装——4C/4G 稳态直通 59.6k QPS（直连 98.6%），同机 HTTP/1.1 实测超越 Nginx +8.5%，Rover 自研代码仅占 1.2%–8.0% CPU。</p>
         <div class="actions">
-          <a class="btn btn-ghost" href="https://github.com/zzl-qz/Rover-Suite" target="_blank" rel="noopener">GitHub</a>
+          <a class="btn btn-primary" href="#quickstart">3 步快速上手</a>
+          <a class="btn btn-ghost" href="#benchmarks">查看实测数据</a>
+          <a class="btn btn-ghost" href="https://github.com/zzl-qz/Rover-Suite" target="_blank" rel="noopener">GitHub 仓库 ↗</a>
         </div>
         <figure class="term">
-        <figcaption class="term-bar">
-          <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span>Quick Start</span>
-          <button class="copy" id="copy-cmd" type="button" aria-label="复制命令">
-            <svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M6 16H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
-            <svg class="copy-done" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 9.5 17 19 7"/></svg>
-            <span class="copy-text">复制</span>
-          </button>
-        </figcaption>
-        <pre id="quick-start-cmd"><code>git clone https://github.com/zzl-qz/Rover-Suite.git roverSuite
-cd roverSuite/deploy/docker
-docker compose up --build
+          <figcaption class="term-bar">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span>Docker Compose · 一键本地体验</span>
+            <button class="copy" type="button" data-copy-target="hero-cmd" aria-label="复制命令">
+              <svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M6 16H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
+              <svg class="copy-done" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 9.5 17 19 7"/></svg>
+              <span class="copy-text">复制</span>
+            </button>
+          </figcaption>
+          <pre id="hero-cmd"><code>git clone https://github.com/zzl-qz/Rover-Suite.git roverSuite
+cd roverSuite/deploy/docker &amp;&amp; docker compose up --build
 curl -i http://127.0.0.1:8080/api/hello</code></pre>
-        <p class="term-note">
-          Admin 控制台：<a href="http://127.0.0.1:9090" target="_blank" rel="noopener">http://127.0.0.1:9090</a>
-          <span aria-hidden="true"> · </span>
-          清理环境：<code>docker compose down</code>
-        </p>
+          <p class="term-note">
+            Admin 控制台：<a href="http://127.0.0.1:9090" target="_blank" rel="noopener">http://127.0.0.1:9090</a>
+            <span aria-hidden="true"> · </span>
+            清理：<code>docker compose down</code>
+          </p>
         </figure>
       </div>
+
       <figure class="shot">
-        <figcaption>Admin · 127.0.0.1:9090</figcaption>
-        <img src="assets/admin-dashboard.jpg" alt="Rover Admin 仪表盘，来自本地演示进程，指标由实际 HTTP 请求产生">
-        <p class="shot-note">截图来自真实运行的本地演示进程，指标由实际 HTTP 请求产生。</p>
+        <figcaption>
+          <span>Rover Admin · 127.0.0.1:9090</span>
+          <span class="shot-badge">53 MB 纯控制面</span>
+        </figcaption>
+        <img src="assets/admin-dashboard.jpg" alt="Rover Admin 实时仪表盘，展示 QPS、延迟、状态码、在途请求与 JVM 进程状态">
+        <p class="shot-note">真实运行的本地演示进程截图，指标由实际 HTTP 请求产生。支持实时暂停、SRE 安全姿态横幅与数据库主备 HA 租约。</p>
       </figure>
     </section>
 
-    <section class="block reveal" id="highlights" aria-labelledby="highlights-title">
-      <div class="head">
-        <h2 id="highlights-title">核心能力</h2>
-        <p>注册、路由、诊断与运维调查（Preview）。</p>
-      </div>
-      <div class="bento">
-        <article class="card">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 12h16M4 17h8"/></svg>
-          <h3>网关与发现</h3>
-          <p>Gateway 通过本地实例缓存转发请求，Nameserver 负责注册、健康检查和快照推送。请求不在每次调用时去问注册中心。</p>
-          <a class="more" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/architecture.zh-CN.md" target="_blank" rel="noopener">查看详情 →</a>
-        </article>
-        <article class="card">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 8h10M7 12h10M7 16h6"/></svg>
-          <h3>混合语言</h3>
-          <p>Java 服务使用 Starter。Node.js、Python、Go、PHP 与 C++ 通过 HTTP+JSON API 注册。</p>
-          <a class="more" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/service-registration.zh-CN.md" target="_blank" rel="noopener">查看详情 →</a>
-        </article>
-        <article class="card">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V9M10 19V5M15 19v-6M20 19V8"/></svg>
-          <h3>运行时可见</h3>
-          <p>Admin 提供仪表盘与指标诊断，包括全局 P95/P99、路由版本、上游实例，以及采样追踪和可热更新配置。</p>
-          <a class="more" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/admin-guide.zh-CN.md" target="_blank" rel="noopener">查看详情 →</a>
-        </article>
-        <article class="card">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v4M12 16v4M4 12h4M16 12h4M7 7l2.5 2.5M14.5 14.5 17 17M17 7l-2.5 2.5M9.5 14.5 7 17"/></svg>
-          <h3>运维调查 <span class="tag">Preview</span></h3>
-          <p>Ops Agent 基于 Gateway 与 Nameserver 的运行时数据做只读故障调查，返回结论、证据来源和采集时间。灰度版本权重调整需开成待人工审批的变更单，批准后才执行，执行后回读确认，并可补偿回滚。</p>
-          <a class="more" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/ops-agent.zh-CN.md" target="_blank" rel="noopener">查看详情 →</a>
-        </article>
-      </div>
-      <p class="extend">轻量扩展：Java SPI Filter / LoadBalancer 覆盖常见定制，不必一上来引入完整服务网格。详见 <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/plugin-development.zh-CN.md" target="_blank" rel="noopener">插件开发与接入</a>。</p>
+    <!-- 6-KPI Telemetry Strip -->
+    <section class="kpi-strip hero-reveal" aria-label="核心实测指标">
+      <article class="kpi">
+        <span class="kpi-val"><span class="accent">59.6k</span> QPS</span>
+        <span class="kpi-label">4C/4G Epoll 稳态直通</span>
+        <span class="kpi-sub">直连保留率 98.6% · 0 错误</span>
+      </article>
+      <article class="kpi">
+        <span class="kpi-val"><span class="accent">+8.5%</span></span>
+        <span class="kpi-label">1v1 HTTP/1.1 胜 Nginx</span>
+        <span class="kpi-sub">50.8k vs 46.8k · P99 -16.1%</span>
+      </article>
+      <article class="kpi">
+        <span class="kpi-val"><span class="accent">6.50</span> GiB/s</span>
+        <span class="kpi-label">1MB 流式大包代理</span>
+        <span class="kpi-sub">+90.3% vs Nginx · CPU -32.9%</span>
+      </article>
+      <article class="kpi">
+        <span class="kpi-val"><span class="accent">+87.1%</span></span>
+        <span class="kpi-label">BoringSSL TLS 1.3 握手</span>
+        <span class="kpi-sub">4,247.5 hs/s · P99 -63.6%</span>
+      </article>
+      <article class="kpi">
+        <span class="kpi-val"><span class="accent">18</span> 大插件</span>
+        <span class="kpi-label">内置编译态路由插件链</span>
+        <span class="kpi-sub">0 插件 7.77 ns · 8 插件 &lt;1.6% CPU</span>
+      </article>
+      <article class="kpi">
+        <span class="kpi-val"><span class="accent">53</span> MB</span>
+        <span class="kpi-label">精简纯粹控制面 + HA</span>
+        <span class="kpi-sub">rover_cluster_leases 防脑裂租约</span>
+      </article>
     </section>
 
-    <section class="block reveal" id="flow" aria-labelledby="flow-title">
+    <!-- Architecture Pillars -->
+    <section class="block reveal" id="architecture" aria-labelledby="arch-title">
       <div class="head">
-        <h2 id="flow-title">请求路径</h2>
-        <p>服务登记之后，Gateway 只把流量交给还健康的实例。</p>
+        <span class="head-kicker">Architecture</span>
+        <h2 id="arch-title">三层纯粹工程架构</h2>
+        <p>数据面贴近 Linux Epoll 与 BoringSSL 硬件极限，控制面回归轻量路由治理与分布式高可用，无冗余抽象。</p>
       </div>
-      <ol class="steps">
+
+      <div class="pillars">
+        <article class="card">
+          <div class="card-top">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+            <h3>数据面内核</h3>
+            <span class="card-tag">Netty 4.1</span>
+          </div>
+          <p class="card-lead">零整包堆缓冲、单 EventLoop 无锁路径与全协议原生传输。</p>
+          <ul class="spec-list">
+            <li>原生 Linux <strong>Epoll</strong> / macOS <strong>KQueue</strong>，内置 <code>SO_REUSEPORT</code> 与 <code>TCP_FASTOPEN</code> 内核选项。</li>
+            <li>单 EventLoop 无锁出站连接池（<code>EventLoopChannelPool</code>）、O(1) 时间轮与分片无锁准入闸门（锁争用 <code>-98.4%</code>）。</li>
+            <li>EventLoop 常驻直驱流式大包管道：4MB POST 达 <strong>4.52–4.98 GB/s</strong>、<strong>0 GC</strong>、满载 RSS 增量 <code>&lt;90 MiB</code>。</li>
+            <li>内置 <strong>BoringSSL</strong>（<code>sslProvider=OPENSSL</code>）TLS 1.3/1.2 SNI 热重载、入站/出站双向 <strong>mTLS</strong> 及防伪造证书头透传。</li>
+            <li>端到端多路复用 HTTP/2（<code>h2://</code> / <code>h2c://</code>）、gRPC（<code>grpc://</code> / <code>grpcs://</code> 全 Trailers）、SSE 与 WebSocket（<code>ws/wss</code>）。</li>
+          </ul>
+          <a class="more" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/architecture.zh-CN.md" target="_blank" rel="noopener">阅读架构与权衡 →</a>
+        </article>
+
+        <article class="card">
+          <div class="card-top">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h14"/><circle cx="19" cy="12" r="2"/></svg>
+            <h3>Radix 路由与编译态插件</h3>
+            <span class="card-tag">O(L) · 18 Plugins</span>
+          </div>
+          <p class="card-lead">启动与热更新期预编译不可变执行链，热路径零配置解析、零冗余分配。</p>
+          <ul class="spec-list">
+            <li><strong>压缩 Radix Tree</strong> 多维路由匹配（<code>hosts</code>、<code>methods</code>、<code>priority</code>、<code>conditions</code>、<code>:param</code>、<code>*wildcard</code>），1,000 条动态路由零退化（<code>53.9k QPS</code>）。</li>
+            <li><strong>18 大内置编译态插件</strong>：按路由编排、<code>pluginConfigs</code> 模板复用与 <code>_disabled</code> 一键止血。</li>
+            <li>路由快照与操作回执同事务持久化，支持 <code>revision</code> 乐观锁、幂等 <code>operationId</code> 原子热更新与秒级回滚。</li>
+            <li>三层扩展体系：Java 1 行 Lambda / <code>plugins/</code> SPI 外挂 JAR / Netty 原生 UDS &amp; TCP 多语言外部 Runner（Rust / Python）。</li>
+          </ul>
+          <a class="more" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/ROUTE_PLUGINS.zh-CN.md" target="_blank" rel="noopener">查看 18 插件手册 →</a>
+        </article>
+
+        <article class="card">
+          <div class="card-top">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="8.5" y="13" width="7" height="7" rx="1.5"/><path d="M6.5 11v1.5h11V11M12 12.5V13"/></svg>
+            <h3>分布式与云原生生态</h3>
+            <span class="card-tag">HA · K8s · CLI</span>
+          </div>
+          <p class="card-lead">单节点零依赖开箱，多副本原生平滑扩展至集群与 Kubernetes。</p>
+          <ul class="spec-list">
+            <li>默认嵌入式 <strong>SQLite</strong> 零依赖启动，一键切换 <strong>MySQL / PostgreSQL / H2</strong>；共享 <code>Lettuce 6.3.2</code> Redis 连接池（单机 / <code>rediss://</code> / Sentinel / Cluster）。</li>
+            <li>多节点配置实时同步：真 Docker 实测 Redis Pub/Sub <strong>57.8 ms</strong>、PostgreSQL <code>LISTEN/NOTIFY</code> <strong>88.3 ms</strong>。</li>
+            <li>多副本 <strong>Admin HA 分布式租约</strong>（<code>rover_cluster_leases</code> + 单调防脑裂 <code>fencingToken</code>），主节点宕机自动接管。</li>
+            <li>零三方 SDK 的 K8s <code>Ingress</code> &amp; Gateway API <code>HTTPRoute</code> Watch 适配器、生产 Helm Chart、Grafana 21 面板 + Prometheus 14 条告警。</li>
+            <li>零依赖 Rust <code>roverctl</code> 单二进制 CLI（<code>diff</code> / <code>apply</code> / <code>doctor</code> / <code>bench</code>）与 Python / Node.js / Go 零依赖 SDK。</li>
+          </ul>
+          <a class="more" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/production-deployment.zh-CN.md" target="_blank" rel="noopener">查看生产部署指南 →</a>
+        </article>
+      </div>
+
+      <ol class="steps" aria-label="请求处理链路">
         <li>
-          <h3>登记</h3>
-          <p>Java 服务用 Starter 向 Nameserver 注册。Node.js、Python、Go、PHP、C++ 走 HTTP+JSON API。Docker 演示里 Nameserver 的 HTTP 口在 <code>127.0.0.1:8889</code>。</p>
+          <h3>注册与实时同步</h3>
+          <p>Java Starter 或 Python/Node/Go SDK 向 Nameserver 注册，Gateway 本地缓存快照；多节点路由变更经 Redis / PG 亚百毫秒同步。</p>
         </li>
         <li>
-          <h3>快照</h3>
-          <p>Nameserver 做健康检查，并把实例快照推给 Gateway。Gateway 记在本地缓存里，转发时不再逐次查询。</p>
+          <h3>TLS 终结与 Radix 匹配</h3>
+          <p>BoringSSL 原生终结 TLS 1.3 / mTLS 并完成 ALPN 协商，压缩 Radix Tree 以 O(L) 精准匹配目标路由与灰度版本权重。</p>
         </li>
         <li>
-          <h3>转发</h3>
-          <p>调用方访问 Gateway <code>127.0.0.1:8080</code>。已支持按组发现和 <code>targets</code> 加权版本路由。下线实例不再接到流量。</p>
+          <h3>CompiledPlugin[] 热链</h3>
+          <p>按优先级推进预编译插件数组（WAF、JWT、限流、缓存、校验、改写等），无插件路由以 7.77 ns 零分配短路放行。</p>
+        </li>
+        <li>
+          <h3>EventLoop 多协议转发</h3>
+          <p>单 EventLoop 无锁出站连接池直驱 HTTP/1.1、<code>h2</code>/<code>h2c</code>、<code>grpc</code>/<code>grpcs</code>、SSE 与 WS，流式回写并采集无锁指标与 W3C/OTLP 追踪。</p>
         </li>
       </ol>
     </section>
 
-    <section class="block reveal" id="console" aria-labelledby="console-title">
+    <!-- 18 Built-in Compiled Plugins -->
+    <section class="block reveal" id="plugins" aria-labelledby="plugins-title">
       <div class="head">
-        <h2 id="console-title">运行时诊断</h2>
-        <p>Admin 同时提供实时仪表盘和完整指标诊断。</p>
+        <span class="head-kicker">18 Built-in Route Plugins</span>
+        <h2 id="plugins-title">18 大内置编译态路由插件</h2>
+        <p>全部预编译为不可变 <code>CompiledPlugin[]</code> 快照，支持 <code>pluginConfigs</code> 模板复用、Admin 可视化编排、乐观锁热更新与秒级回滚。</p>
       </div>
-      <figure class="shot shot-wide">
-        <figcaption>Admin · 指标诊断</figcaption>
-        <img src="assets/admin-metrics.jpg" alt="Rover Admin 完整指标诊断，来自本地演示进程">
-        <p class="shot-note">可见全局 P95/P99、路由版本、上游实例、累计拒绝与重试计数，以及采样追踪、注册事件和可热更新配置。截图来自真实运行的本地演示进程。</p>
-      </figure>
+
+      <div class="filter-bar" role="group" aria-label="按插件类别筛选">
+        <button class="filter-btn is-active" type="button" data-plugin-filter="all" aria-pressed="true">全部 <span class="count-pill">18</span></button>
+        <button class="filter-btn" type="button" data-plugin-filter="security" aria-pressed="false">安全鉴权 <span class="count-pill">5</span></button>
+        <button class="filter-btn" type="button" data-plugin-filter="traffic" aria-pressed="false">流量治理 <span class="count-pill">6</span></button>
+        <button class="filter-btn" type="button" data-plugin-filter="protocol" aria-pressed="false">协议改写 <span class="count-pill">5</span></button>
+        <button class="filter-btn" type="button" data-plugin-filter="observe" aria-pressed="false">观测扩展 <span class="count-pill">2</span></button>
+      </div>
+
+      <div class="plugins-grid">
+        <!-- Security (5) -->
+        <article class="plugin-card" data-plugin-cat="security">
+          <div class="plugin-head">
+            <span class="plugin-name">jwt-auth</span>
+            <span class="plugin-cat" data-cat="security">安全鉴权</span>
+            <span class="plugin-prio">P210</span>
+          </div>
+          <p class="plugin-desc">支持 HS256/384/512、非对称 RS256 / ES256、静态 PEM、远程 JWKS 与 OIDC 自动发现轮转；拒 <code>alg:none</code> 与公钥混淆，内置 4,096 槽位验签缓存。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="security">
+          <div class="plugin-head">
+            <span class="plugin-name">waf</span>
+            <span class="plugin-cat" data-cat="security">安全鉴权</span>
+            <span class="plugin-prio">P120</span>
+          </div>
+          <p class="plugin-desc">紧凑 <code>char[]</code> Aho-Corasick DFA 严格 O(n) 线性扫描，免疫 ReDoS；覆盖 SQLi/XSS/SSRF/命令注入，支持 <code>inspectBody</code> 小请求体扫描与 <code>customRules</code>。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="security">
+          <div class="plugin-head">
+            <span class="plugin-name">key-auth</span>
+            <span class="plugin-cat" data-cat="security">安全鉴权</span>
+            <span class="plugin-prio">P200</span>
+          </div>
+          <p class="plugin-desc">请求头或 Query API Key 鉴权，编译期预编码 <code>byte[][]</code>，采用常量时间 <code>MessageDigest.isEqual</code> 防时序侧信道，支持隐藏凭据与透传 Consumer ID。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="security">
+          <div class="plugin-head">
+            <span class="plugin-name">ip-restriction</span>
+            <span class="plugin-cat" data-cat="security">安全鉴权</span>
+            <span class="plugin-prio">P100</span>
+          </div>
+          <p class="plugin-desc">IPv4 / IPv6 与 IPv4-mapped IPv6 黑白名单过滤；编译期将 CIDR 预编译为位掩码，热路径纯位运算判定，黑名单优先拒绝。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="security">
+          <div class="plugin-head">
+            <span class="plugin-name">request-validation</span>
+            <span class="plugin-cat" data-cat="security">安全鉴权</span>
+            <span class="plugin-prio">P115</span>
+          </div>
+          <p class="plugin-desc">预编译必填请求头、Query 正则与递归 JSON Schema 树，经 <code>InboundBodyPipe</code> 非破坏性有界收集兼容流式请求体，违例短路返回结构化 400。</p>
+        </article>
+
+        <!-- Traffic Governance (6) -->
+        <article class="plugin-card" data-plugin-cat="traffic">
+          <div class="plugin-head">
+            <span class="plugin-name">rate-limit</span>
+            <span class="plugin-cat" data-cat="traffic">流量治理</span>
+            <span class="plugin-prio">P300</span>
+          </div>
+          <p class="plugin-desc">本地无锁 GCRA / 滑窗 + 共享 Lettuce Redis 集群 Lua（<code>EVALSHA</code>/<code>NOSCRIPT</code> 自动重载）；Redis 断连自动降级本地限流（0 个 500）并自动恢复。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="traffic">
+          <div class="plugin-head">
+            <span class="plugin-name">circuit-breaker</span>
+            <span class="plugin-cat" data-cat="traffic">流量治理</span>
+            <span class="plugin-prio">P170</span>
+          </div>
+          <p class="plugin-desc">路由级无锁滑动时间窗熔断器，按错误率与慢调用率双阈值自动流转 <code>CLOSED → OPEN → HALF_OPEN</code>，短路返回 <code>X-Circuit-Breaker: OPEN</code>。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="traffic">
+          <div class="plugin-head">
+            <span class="plugin-name">proxy-cache</span>
+            <span class="plugin-cat" data-cat="traffic">流量治理</span>
+            <span class="plugin-prio">P80</span>
+          </div>
+          <p class="plugin-desc">支持单机内存 LRU 与多节点共享 Lettuce Redis 缓存 <code>GET</code>/<code>HEAD</code> 响应，写入 <code>X-Cache-Status: HIT/MISS</code> 并遵守 <code>Cache-Control</code> 语义。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="traffic">
+          <div class="plugin-head">
+            <span class="plugin-name">fault-injection</span>
+            <span class="plugin-cat" data-cat="traffic">流量治理</span>
+            <span class="plugin-prio">P180</span>
+          </div>
+          <p class="plugin-desc">按比例与条件注入延迟或中止响应，用于全链路混沌演练；直接复用 Netty EventLoop 定时调度，严禁 <code>Thread.sleep</code> 阻塞线程。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="traffic">
+          <div class="plugin-head">
+            <span class="plugin-name">traffic-mirror</span>
+            <span class="plugin-cat" data-cat="traffic">流量治理</span>
+            <span class="plugin-prio">P480</span>
+          </div>
+          <p class="plugin-desc">按采样率异步复制主流量至影子集群做回归验证，<code>maxInflight</code> 硬限流超限即丢弃、零缓冲丢弃影子响应体，主链路零等待。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="traffic">
+          <div class="plugin-head">
+            <span class="plugin-name">mock-response</span>
+            <span class="plugin-cat" data-cat="traffic">流量治理</span>
+            <span class="plugin-prio">P50</span>
+          </div>
+          <p class="plugin-desc">编译期冻结状态码、响应头与正文，网关入口直接短路返回不建上游连接；4C/4G 达 65.5k QPS，适合挡板联调与维护公告。</p>
+        </article>
+
+        <!-- Protocol & Rewrite (5) -->
+        <article class="plugin-card" data-plugin-cat="protocol">
+          <div class="plugin-head">
+            <span class="plugin-name">header-rewrite</span>
+            <span class="plugin-cat" data-cat="protocol">协议改写</span>
+            <span class="plugin-prio">P400</span>
+          </div>
+          <p class="plugin-desc">转发上游前批量增删改请求头，支持 <code>uriPrefix</code> 与预编译 <code>regexUri</code> 路径改写，热路径零 Map 迭代与正则编译。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="protocol">
+          <div class="plugin-head">
+            <span class="plugin-name">response-rewrite</span>
+            <span class="plugin-cat" data-cat="protocol">协议改写</span>
+            <span class="plugin-prio">P450</span>
+          </div>
+          <p class="plugin-desc">编译期预构建 <code>ResponseHeaderOp[]</code> 与 <code>AsciiString</code> 头值，按序改写回传响应头并禁止破坏 <code>Content-Length</code> / 分帧头。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="protocol">
+          <div class="plugin-head">
+            <span class="plugin-name">response-compress</span>
+            <span class="plugin-cat" data-cat="protocol">协议改写</span>
+            <span class="plugin-prio">P460</span>
+          </div>
+          <p class="plugin-desc">按 <code>Accept-Encoding</code> 协商流式压缩响应（<strong>明确仅支持 <code>gzip</code> / <code>deflate</code></strong>，不含 brotli/zstd），自动跳过小于 <code>minLength</code> 与 SSE 流，6KB JSON 省 89.4% 带宽。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="protocol">
+          <div class="plugin-head">
+            <span class="plugin-name">cors</span>
+            <span class="plugin-cat" data-cat="protocol">协议改写</span>
+            <span class="plugin-prio">P150</span>
+          </div>
+          <p class="plugin-desc"><code>OPTIONS</code> 预检短路返回 204，普通请求附加预编译跨域头；<code>allowCredentials=true</code> 配合 <code>*</code> 自动回显 <code>Origin</code> 并补 <code>Vary</code>。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="protocol">
+          <div class="plugin-head">
+            <span class="plugin-name">grpc-transcode</span>
+            <span class="plugin-cat" data-cat="protocol">协议改写</span>
+            <span class="plugin-prio">P390</span>
+          </div>
+          <p class="plugin-desc">将入站 HTTP/1.1 JSON 封装为 5 字节 gRPC 长度前缀帧转发至 HTTP/2 上游，自动将上游 <code>grpc-status</code> 映射为标准 HTTP 状态码。</p>
+        </article>
+
+        <!-- Observability & Extensibility (2) -->
+        <article class="plugin-card" data-plugin-cat="observe">
+          <div class="plugin-head">
+            <span class="plugin-name">access-log</span>
+            <span class="plugin-cat" data-cat="observe">观测扩展</span>
+            <span class="plugin-prio">P10</span>
+          </div>
+          <p class="plugin-desc">无锁有界 MPSC 队列异步输出结构化 JSON（滚动 JSONL 文件 / stdout / HTTP NDJSON / OTLP），默认自动脱敏 <code>Authorization</code>/<code>Cookie</code>/<code>X-API-Key</code>，211 万条 0 丢。</p>
+        </article>
+
+        <article class="plugin-card" data-plugin-cat="observe">
+          <div class="plugin-head">
+            <span class="plugin-name">ext-plugin-pre-req</span>
+            <span class="plugin-cat" data-cat="observe">观测扩展</span>
+            <span class="plugin-prio">P250</span>
+          </div>
+          <p class="plugin-desc">基于 Netty EventLoop 非阻塞 TCP 与原生 UDS（<code>Epoll/KQueueDomainSocketChannel</code>）连接池，经 RVRP v1 二进制 RPC 驱动零依赖 Rust / Python 外部插件 Runner。</p>
+        </article>
+      </div>
+
+      <p class="extend">
+        需要业务定制？支持 1 行 Java Lambda、<code>plugins/</code> SPI 外挂 JAR 与跨语言 Runner。详见
+        <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/ROUTE_PLUGINS.zh-CN.md" target="_blank" rel="noopener">路由级插件手册</a>、
+        <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/ext-runners/README.md" target="_blank" rel="noopener">Rust/Python Runner 指南</a> 与
+        <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/plugin-development.zh-CN.md" target="_blank" rel="noopener">Java SPI 开发指南</a>。
+      </p>
     </section>
 
-    <section class="block reveal" id="solves" aria-labelledby="solves-title">
+    <!-- Interactive Benchmarks -->
+    <section class="block reveal" id="benchmarks" aria-labelledby="bench-title">
       <div class="head">
-        <h2 id="solves-title">解决问题</h2>
-        <p>服务地址变化时，不再逐处修改配置。</p>
+        <span class="head-kicker">Verified Benchmarks · 0 Errors</span>
+        <h2 id="bench-title">实测性能与诚实横评</h2>
+        <p>所有数字均取自独占零噪音环境 <strong>3 轮中位数</strong>（Wave 2 全 54 档 + Phase 3 全 30 场景 <strong>100.000% 2xx、0 错误</strong>），绝不混标环境、绝不隐瞒内存/CPU 权衡。</p>
       </div>
-      <div class="prose">
-        <p>Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的小团队。</p>
-        <p>服务向 Nameserver 注册。Gateway 只路由到健康实例，Nginx 与前端配置不必随后端地址逐处修改。</p>
+
+      <div class="tabs" id="bench-tabs" role="tablist" aria-label="压测维度切换">
+        <button class="tab-btn is-active" type="button" role="tab" aria-selected="true" tabindex="0" data-tab="4c4g">4C/4G 全档位</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" tabindex="-1" data-tab="nginx">Rover vs Nginx 1v1</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" tabindex="-1" data-tab="enterprise">BoringSSL · ZGC · 企业开销</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" tabindex="-1" data-tab="jfr">Pass-3 JFR CPU 归因</button>
       </div>
-      <div class="compare">
-        <article class="compare-old">
-          <h3>传统硬编码配置</h3>
-          <ul>
-            <li><s>后端地址写在 Nginx 中</s></li>
-            <li><s>地址变化后需逐处修改配置</s></li>
-            <li><s>配置不感知实例健康状态</s></li>
-          </ul>
-        </article>
-        <article class="compare-new">
-          <h3>注册与发现</h3>
-          <ul>
-            <li>服务自动向 Nameserver 注册</li>
-            <li>Gateway 通过本地实例缓存转发</li>
-            <li>请求只路由到健康实例</li>
-          </ul>
-        </article>
+
+      <div class="panel-shell">
+        <!-- Tab 1: 4C/4G All Tiers -->
+        <div class="bench-panel" data-bench-panel="4c4g" role="tabpanel">
+          <div class="panel-meta">
+            <span>环境：<strong>Docker 4C/4G &amp; 2C/2G Linux 原生 Epoll</strong>（<code>eclipse-temurin-25</code>，<code>-Xms1g -Xmx1g -XX:+AlwaysPreTouch</code>）</span>
+            <span class="num">54/54 档 × 3 轮 = 100.000% 2xx</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>测试场景</th>
+                  <th>并发</th>
+                  <th>中位吞吐 / QPS</th>
+                  <th>延迟与资源效率</th>
+                  <th>说明与演进收益</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>0 插件直通转发</strong>（15s 稳态，<code>EL=true</code>）</td>
+                  <td class="num">c=64</td>
+                  <td><span class="metric-accent">59,557 QPS</span></td>
+                  <td class="num">GW CPU 157.6% · 7 锁 (0.55 ms)</td>
+                  <td>达直连上游的 <strong>98.6%</strong>；Rover 业务代码仅占 <code>6.12%</code> CPU</td>
+                </tr>
+                <tr>
+                  <td><strong>7+1 插件全安全可观测链</strong>（WAF+JWT+W3C，15s）</td>
+                  <td class="num">c=32</td>
+                  <td><span class="metric-hi">50,867 – 54,430 QPS</span></td>
+                  <td class="num">GW CPU 163.7% · 分配 562 MB/s</td>
+                  <td>8 个插件合计 <code>&lt;1.6%</code> CPU，锁争用较基线降 <strong>-98.8%</strong></td>
+                </tr>
+                <tr>
+                  <td><strong>1,000 条 Radix 动态 <code>:id</code> 路由</strong>（命中第 1,000 条）</td>
+                  <td class="num">c=32</td>
+                  <td><span class="metric-hi">50,840 – 53,865 QPS</span></td>
+                  <td class="num">P50 0.50 ms · P99 1.68–1.81 ms</td>
+                  <td>压缩 Radix Tree O(L) 查表零退化，RSS 稳定 1,176 MiB</td>
+                </tr>
+                <tr>
+                  <td><strong>端到端 <code>h2c://</code> 与 <code>grpc://</code> 多路复用</strong>（15s）</td>
+                  <td class="num">c=32</td>
+                  <td><span class="metric-hi">h2c 55,392</span> / <span class="metric-hi">grpc 49,822</span></td>
+                  <td class="num">P99 1.57–1.85 ms</td>
+                  <td>直通 <code>Http2Frame</code> 消灭 3.44 GB 映射，Pipeline 锁 <code>13,838 → 0</code></td>
+                </tr>
+                <tr>
+                  <td><strong><code>mock-response</code> 入口短路极限</strong></td>
+                  <td class="num">c=64</td>
+                  <td><span class="metric-hi">65,461 QPS</span></td>
+                  <td class="num">P50 0.49 ms · P99 1.71 ms</td>
+                  <td>编译期冻结响应帧，0 上游连接，全套 GC 次数减半</td>
+                </tr>
+                <tr>
+                  <td><strong>大包流式 GET 1MB / POST 4MB</strong>（零整包缓冲）</td>
+                  <td class="num">c=20</td>
+                  <td><span class="metric-accent">GET 6.98 GB/s</span><br><span class="metric-hi">POST 4.52–4.98 GB/s</span></td>
+                  <td class="num">4MB POST: <strong>0 GC</strong> · 32.1 MB/s 分配</td>
+                  <td>4MB POST 达直连 <strong>92.7%–98.8%</strong>，分配降 <strong>78×</strong>，RSS 增量 <code>&lt;90 MiB</code></td>
+                </tr>
+                <tr>
+                  <td><strong>2C/2G 公平对照</strong>（对标旧版 ~6,800 QPS）</td>
+                  <td class="num">c=50</td>
+                  <td><span class="metric-ok">最高 49,523 QPS（7.3×）</span></td>
+                  <td class="num">P50 0.61–0.80 ms · hey 15s 35.6k @ 105% CPU</td>
+                  <td>较 2026-08 初版 6.8k QPS 跃升 5.6×–7.3×，GC 次数 <code>70 → 38 (-45.7%)</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 2: Rover vs Nginx 1v1 -->
+        <div class="bench-panel" data-bench-panel="nginx" role="tabpanel" hidden>
+          <div class="panel-meta">
+            <span>同机 <strong>Docker 4C/4G Linux Epoll</strong> 公平 1v1：<code>Rover Gateway (Netty Epoll + BoringSSL)</code> vs <code>Nginx 1.31.11 (4 Workers + OpenSSL)</code></span>
+            <span class="num">Nginx: keepalive 128 · access_log off · proxy_buffering off</span>
+          </div>
+
+          <div class="vs-grid">
+            <div class="vs-card">
+              <div class="vs-title">
+                <h4>E1 · HTTP/1.1 透传 (c=64, 15s)</h4>
+                <span class="vs-delta">Rover +8.5% QPS</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-label">Rover</span>
+                <div class="bar-track"><div class="bar-fill bar-fill-rover" style="width:100%"></div></div>
+                <span class="bar-num">50,788 QPS</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-label">Nginx</span>
+                <div class="bar-track"><div class="bar-fill bar-fill-nginx" style="width:92.2%"></div></div>
+                <span class="bar-num">46,822 QPS</span>
+              </div>
+              <p class="vs-tradeoff"><strong>Rover 胜</strong> QPS (+8.5%) &amp; P99 (2.82 vs 3.36 ms)；<strong>Nginx 胜</strong> CPU (136.5% vs 224.1%) &amp; RSS (15.6 MiB vs 1,176 MiB，小 75×)。</p>
+            </div>
+
+            <div class="vs-card">
+              <div class="vs-title">
+                <h4>E2 · HTTPS/TLS 1.3 (c=32, 15s)</h4>
+                <span class="vs-delta is-tie">Rover 达 97.0%</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-label">Rover</span>
+                <div class="bar-track"><div class="bar-fill bar-fill-rover" style="width:97%"></div></div>
+                <span class="bar-num">45,961 QPS</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-label">Nginx</span>
+                <div class="bar-track"><div class="bar-fill bar-fill-nginx" style="width:100%"></div></div>
+                <span class="bar-num">47,360 QPS</span>
+              </div>
+              <p class="vs-tradeoff"><strong>Nginx 胜</strong> QPS (+3.1%)、CPU (145.3% vs 216.2%) &amp; RSS (14.2 MiB vs 1,183 MiB，小 83×)；<strong>Rover 胜</strong> P99 (2.06 vs 2.11 ms)。</p>
+            </div>
+
+            <div class="vs-card">
+              <div class="vs-title">
+                <h4>E3 · 1MB 流式 GET (c=20, 12s)</h4>
+                <span class="vs-delta">Rover +90.3% 带宽</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-label">Rover</span>
+                <div class="bar-track"><div class="bar-fill bar-fill-rover" style="width:100%"></div></div>
+                <span class="bar-num">6.50 GiB/s</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-label">Nginx</span>
+                <div class="bar-track"><div class="bar-fill bar-fill-nginx" style="width:52.6%"></div></div>
+                <span class="bar-num">3.42 GiB/s</span>
+              </div>
+              <p class="vs-tradeoff"><strong>Rover 胜</strong> 带宽 (+90.3%)、P99 (6.70 vs 14.60 ms) &amp; CPU (228.3% vs 340.4%)；<strong>Nginx 胜</strong> RSS (13.2 MiB vs 1,197 MiB，小 90×)。</p>
+            </div>
+          </div>
+
+          <div class="honest-note">
+            <strong>诚实工程归因：</strong>Nginx 作为纯 C 事件循环引擎，稳态内存 RSS 仅 <strong>13.2–15.6 MiB</strong>（比开启 <code>-Xms1g -XX:+AlwaysPreTouch</code> 的 JVM 网关小 <strong>75×–90×</strong>），在超低内存边缘盒子（&lt;256 MiB）且仅需静态反代时依然占优；Rover 在需要动态路由控制面、18 大内置治理插件、多语言 UDS 扩展、HTTP/2-gRPC 转码与开箱可观测的场景下，已在纯 Java 栈上做到小包 HTTP/1.1 超越 Nginx、TLS 逼近 Nginx 97%，且 1MB 无缓冲流式凭借 Netty 64 KB 池化直接缓冲领先 +90.3%（调大 Nginx <code>proxy_buffer_size</code> 可收窄流式差距）。
+          </div>
+        </div>
+
+        <!-- Tab 3: BoringSSL, ZGC & Enterprise Overhead -->
+        <div class="bench-panel" data-bench-panel="enterprise" role="tabpanel" hidden>
+          <div class="panel-meta">
+            <span>Phase 3 全功能企业特性实测（<strong>30 场景 × 3 轮 = 0 错误</strong>；Docker 4C/4G 与 macOS 原生严格分栏隔离）</span>
+            <span class="num">Lettuce 6.3.2 · BoringSSL 2.0.69 · Generational ZGC</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>特性与场景（Docker 4C/4G Epoll）</th>
+                  <th>实测中位数</th>
+                  <th>对比基线 / 诚实开销</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>原生 BoringSSL 全新 TLS 1.3 握手</strong>（<code>c=16</code>, 0% 复用）</td>
+                  <td><span class="metric-accent">4,247.5 hs/s</span> · P99 8.34 ms</td>
+                  <td>对比 JDK <code>SSLEngine</code>（2,270.4 hs/s）：<strong>+87.1% 握手、P99 -63.6%、CPU -23.9%</strong>；长连接 <code>EL=true</code> 达 43.1k–46.0k QPS</td>
+                </tr>
+                <tr>
+                  <td><strong>Generational ZGC vs G1GC</strong>（<code>c=256 × 20ms</code> 慢上游）</td>
+                  <td>ZGC <span class="metric-ok">最大 STW 0.040 ms (40 µs)</span></td>
+                  <td>吞吐持平（10,762 vs 10,827 QPS），对比 G1 6.788 ms <strong>缩短 170×</strong>，总 STW 耗时 <strong>-97.4%</strong>，CPU 更低（50.4% vs 54.3%）</td>
+                </tr>
+                <tr>
+                  <td><strong><code>jwt-auth</code> RS256 诚实双口径</strong>（<code>c=32</code>, 15s）</td>
+                  <td>热缓存 <span class="metric-hi">43,132 QPS</span><br>冷请求纯 RSA-2048 <span class="metric-accent">36,405 QPS</span></td>
+                  <td>20,000 个唯一令牌彻底击穿 4,096 槽位缓存后，4 核纯 <code>SHA256withRSA</code> 2048-bit 验签仍达 <strong>36.4k/s</strong>（P99 2.86 ms，0 错误）</td>
+                </tr>
+                <tr>
+                  <td><strong><code>rate-limit</code> 本地 GCRA vs Redis 7.4 Lettuce Lua</strong></td>
+                  <td>本地 <span class="metric-hi">46,428</span> / Redis Lua <span class="metric-hi">33,792 QPS</span></td>
+                  <td>相对本地 -27.2%、P50 仅 +0.27 ms（0.58 → 0.85 ms）；Redis 实证 173 万次 <code>EVALSHA</code>（9.00 µs/次）</td>
+                </tr>
+                <tr>
+                  <td><strong><code>proxy-cache</code> 内存 HIT vs Redis 7.4 Lettuce HIT</strong></td>
+                  <td>内存 <span class="metric-ok">44,503</span> / Redis <span class="metric-hi">39,547 QPS</span></td>
+                  <td>1KB JSON 直连基线 40,670 QPS：内存命中 <strong>+9.4% QPS / -24.3% CPU</strong>；跨节点 Redis 命中 39.5k QPS</td>
+                </tr>
+                <tr>
+                  <td><strong><code>response-compress</code>（仅支持 <code>gzip</code>/<code>deflate</code>）</strong></td>
+                  <td><span class="metric-hi">30,380 QPS</span>（6KB JSON, gzip L6）</td>
+                  <td>6,076 B → 645 B（<strong>省 89.38% / 9.42× 压缩比</strong>），出口带宽 264.7 → 22.7 MB/s；明确不含 brotli/zstd</td>
+                </tr>
+                <tr>
+                  <td><strong><code>access-log</code> 异步 JSONL 真写盘</strong>（<code>sampleRate=1.0</code>）</td>
+                  <td><span class="metric-hi">40,108 QPS</span>（OFF: 50,247）</td>
+                  <td>磁盘精确写入 <strong>2,116,121 / 2,116,121</strong> 行（589.3 MB），<strong><code>dropped = 0</code></strong>，P50 仅 +0.10 ms</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="split-grid" aria-label="ext-plugin-pre-req 跨语言插件严格分栏">
+            <div class="split-box">
+              <span class="badge-env badge-docker">Docker 4C/4G Linux Epoll · 容器环境</span>
+              <h4><code>ext-plugin-pre-req</code> → Python TCP Runner</h4>
+              <p>15s 稳态实测 <strong class="metric-hi">27,955 QPS</strong>（P50 <code>0.96 ms</code> / P99 <code>3.69 ms</code> / 0 错误），较旧版 JDK Selector 客户端提升 <strong>+19.9%</strong>；单轮 419k 请求零丢包。</p>
+            </div>
+            <div class="split-box">
+              <span class="badge-env badge-host">macOS 宿主机原生 KQueue · 非 Docker 数据</span>
+              <h4><code>ext-plugin-pre-req</code> → 编译版 Rust UDS Runner</h4>
+              <p>Netty <code>KQueueDomainSocketChannel</code> 真 UDS 实测 <strong class="metric-accent">54,889 QPS</strong>（P50 <code>0.55 ms</code> / P99 <code>1.45 ms</code>），较同机 Rust TCP（32.0k）<strong>+71.3% QPS / -69.4% P99</strong>，达原生 0 插件 <strong>82.8%</strong>。与 Docker 严格分栏，绝不混标。</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 4: Pass-3 JFR CPU Attribution -->
+        <div class="bench-panel" data-bench-panel="jfr" role="tabpanel" hidden>
+          <div class="panel-meta">
+            <span>JDK 25 <code>jdk.CPUTimeSample</code>（POSIX SIGPROF 真实 CPU 采样，含 JNI 与 Linux 内核 syscall）</span>
+            <span class="num">Rover 业务代码仅占 1.21% – 8.04% CPU</span>
+          </div>
+
+          <div class="jfr-list">
+            <div class="jfr-item">
+              <div class="jfr-head">
+                <span class="jfr-name">T1 · 0 插件透传（<code>c=64</code>, <code>EL=true</code>）</span>
+                <span class="jfr-stat">59,557 QPS · GW CPU 157.6% · Rover 仅 <strong>6.12%</strong></span>
+              </div>
+              <div class="stack-bar" aria-label="T1 CPU 归因占比条">
+                <span class="seg-kernel" style="width:61.01%" title="Linux 内核 Syscall: 61.01%"></span>
+                <span class="seg-netty" style="width:22.54%" title="Netty 框架: 22.54%"></span>
+                <span class="seg-jdk" style="width:10.33%" title="JDK Runtime: 10.33%"></span>
+                <span class="seg-rover" style="width:6.12%" title="Rover 业务代码: 6.12%"></span>
+              </div>
+              <div class="jfr-legend-row">
+                <span><i class="legend-dot seg-kernel"></i>内核 61.01%</span>
+                <span><i class="legend-dot seg-netty"></i>Netty 22.54%</span>
+                <span><i class="legend-dot seg-jdk"></i>JDK 10.33%</span>
+                <span><i class="legend-dot seg-rover"></i>Rover 6.12%</span>
+              </div>
+            </div>
+
+            <div class="jfr-item">
+              <div class="jfr-head">
+                <span class="jfr-name">T3 · 7+1 插件全安全链 + W3C（<code>c=32</code>, <code>EL=true</code>）</span>
+                <span class="jfr-stat">50,867 QPS · 8 插件合计 &lt;1.6% · Rover 仅 <strong>8.04%</strong></span>
+              </div>
+              <div class="stack-bar" aria-label="T3 CPU 归因占比条">
+                <span class="seg-kernel" style="width:55.26%" title="Linux 内核 Syscall: 55.26%"></span>
+                <span class="seg-netty" style="width:26.09%" title="Netty 框架: 26.09%"></span>
+                <span class="seg-jdk" style="width:10.62%" title="JDK Runtime: 10.62%"></span>
+                <span class="seg-rover" style="width:8.04%" title="Rover 业务代码: 8.04%"></span>
+              </div>
+              <div class="jfr-legend-row">
+                <span><i class="legend-dot seg-kernel"></i>内核 55.26%</span>
+                <span><i class="legend-dot seg-netty"></i>Netty 26.09%</span>
+                <span><i class="legend-dot seg-jdk"></i>JDK 10.62%</span>
+                <span><i class="legend-dot seg-rover"></i>Rover 8.04%</span>
+              </div>
+            </div>
+
+            <div class="jfr-item">
+              <div class="jfr-head">
+                <span class="jfr-name">T8 · 4MB 流式 POST（<code>c=20</code>, <code>EL=false</code>, 0 GC）</span>
+                <span class="jfr-stat">4.52 GB/s · 锁降 1,365× · Rover 仅 <strong>1.21%</strong></span>
+              </div>
+              <div class="stack-bar" aria-label="T8 CPU 归因占比条">
+                <span class="seg-kernel" style="width:88.79%" title="Linux 内核 Syscall: 88.79%"></span>
+                <span class="seg-netty" style="width:8.19%" title="Netty 框架: 8.19%"></span>
+                <span class="seg-jdk" style="width:1.82%" title="JDK Runtime: 1.82%"></span>
+                <span class="seg-rover" style="width:1.21%" title="Rover 业务代码: 1.21%"></span>
+              </div>
+              <div class="jfr-legend-row">
+                <span><i class="legend-dot seg-kernel"></i>内核 88.79%</span>
+                <span><i class="legend-dot seg-netty"></i>Netty 8.19%</span>
+                <span><i class="legend-dot seg-jdk"></i>JDK 1.82%</span>
+                <span><i class="legend-dot seg-rover"></i>Rover 1.21%</span>
+              </div>
+            </div>
+
+            <div class="jfr-item">
+              <div class="jfr-head">
+                <span class="jfr-name">T5 · 端到端 <code>h2c://</code> &amp; <code>grpc://</code> 多路复用</span>
+                <span class="jfr-stat">h2c 55,392 / grpc 49,822 QPS · Rover 仅 <strong>5.19%–6.87%</strong></span>
+              </div>
+              <div class="stack-bar" aria-label="T5 CPU 归因占比条">
+                <span class="seg-kernel" style="width:33.90%" title="Linux 内核 Syscall: 33.90%"></span>
+                <span class="seg-netty" style="width:48.21%" title="Netty H2 编解码与子流: 48.21%"></span>
+                <span class="seg-jdk" style="width:11.37%" title="JDK Runtime: 11.37%"></span>
+                <span class="seg-rover" style="width:6.52%" title="Rover 业务代码: 6.52%"></span>
+              </div>
+              <div class="jfr-legend-row">
+                <span><i class="legend-dot seg-kernel"></i>内核 33.90%</span>
+                <span><i class="legend-dot seg-netty"></i>Netty H2 48.21%</span>
+                <span><i class="legend-dot seg-jdk"></i>JDK 11.37%</span>
+                <span><i class="legend-dot seg-rover"></i>Rover 6.52%</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="honest-note">
+            <strong>硬天花板结论：</strong>全链路 <strong>92%–99% CPU</strong> 已被 Linux 内核 socket syscall、Netty 编解码/子流框架与 JDK Runtime 占据；全部 <code>com.rover.*</code> 业务代码仅占 <strong>1.21%–8.04%</strong>。完整三代 54 档原始数据与 8 笔优化提交代码对照见
+            <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/PERFORMANCE_BENCHMARK.zh-CN.md" target="_blank" rel="noopener">PERFORMANCE_BENCHMARK.zh-CN.md</a> 与
+            <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/performance-report.zh-CN.md" target="_blank" rel="noopener">performance-report.zh-CN.md</a>。
+          </div>
+        </div>
       </div>
     </section>
 
-    <section class="block reveal" id="paths" aria-labelledby="paths-title">
+    <!-- Control Plane & Quick Start -->
+    <section class="block reveal" id="quickstart" aria-labelledby="qs-title">
       <div class="head">
-        <h2 id="paths-title">接入方式</h2>
-        <p>按语言与场景进入对应文档。</p>
+        <span class="head-kicker">Control Plane &amp; Quick Start</span>
+        <h2 id="qs-title">精简控制面与 3 步快速上手</h2>
+        <p>剥离一切非核心重型依赖，53 MB 轻量控制面聚焦路由、18 插件编排、指标诊断、RBAC 加固与多副本数据库 HA 租约。</p>
       </div>
-      <div class="paths">
+
+      <div class="qs-layout">
+        <div>
+          <div class="tabs" id="qs-tabs" role="tablist" aria-label="部署方式切换">
+            <button class="tab-btn is-active" type="button" role="tab" aria-selected="true" tabindex="0" data-tab="docker">Docker Compose</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" tabindex="-1" data-tab="helm">Kubernetes Helm</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" tabindex="-1" data-tab="roverctl">roverctl doctor</button>
+          </div>
+
+          <!-- Docker -->
+          <div class="qs-panel" data-qs-panel="docker" role="tabpanel">
+            <figure class="term">
+              <figcaption class="term-bar">
+                <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span>本地一键拉起 Nameserver + Gateway + Admin + Demo</span>
+                <button class="copy" type="button" data-copy-target="qs-docker-cmd" aria-label="复制命令">
+                  <svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M6 16H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
+                  <svg class="copy-done" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 9.5 17 19 7"/></svg>
+                  <span class="copy-text">复制</span>
+                </button>
+              </figcaption>
+              <pre id="qs-docker-cmd"><code># 1. 克隆并启动全套演示拓扑
+git clone https://github.com/zzl-qz/Rover-Suite.git roverSuite
+cd roverSuite/deploy/docker
+docker compose up --build
+
+# 2. 验证 Gateway 转发与健康探针
+curl -i http://127.0.0.1:8080/api/hello
+curl -s http://127.0.0.1:8080/readyz</code></pre>
+              <p class="term-note">
+                Admin 控制台 <code>http://127.0.0.1:9090</code> · Nameserver HTTP <code>127.0.0.1:8889</code> · 详见 <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/deploy/docker/README.md" target="_blank" rel="noopener">Docker 部署说明</a>。
+              </p>
+            </figure>
+          </div>
+
+          <!-- Helm -->
+          <div class="qs-panel" data-qs-panel="helm" role="tabpanel" hidden>
+            <figure class="term">
+              <figcaption class="term-bar">
+                <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span>Helm Chart · PG + Redis + TLS/mTLS + ZGC + K8s Watch</span>
+                <button class="copy" type="button" data-copy-target="qs-helm-cmd" aria-label="复制命令">
+                  <svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M6 16H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
+                  <svg class="copy-done" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 9.5 17 19 7"/></svg>
+                  <span class="copy-text">复制</span>
+                </button>
+              </figcaption>
+              <pre id="qs-helm-cmd"><code>kubectl create namespace rover-system
+kubectl -n rover-system create secret generic rover-auth \
+  --from-literal=admin-token="$(openssl rand -hex 24)" \
+  --from-literal=protocol-token="$(openssl rand -hex 24)"
+
+helm upgrade --install rover deploy/helm/rover-suite \
+  --namespace rover-system \
+  --set global.auth.existingSecretName=rover-auth \
+  --set gateway.server.reusePort=true \
+  --set gateway.jvm.gcMode=zgc-generational \
+  --set gateway.k8sSync.enabled=true</code></pre>
+              <p class="term-note">
+                内置 HPA、PDB、非 root 只读文件系统、<code>/healthz</code> &amp; <code>/readyz</code> 探针与 Ingress/HTTPRoute RBAC · 详见 <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/deploy/helm/README.md" target="_blank" rel="noopener">Helm Chart 文档</a>。
+              </p>
+            </figure>
+          </div>
+
+          <!-- roverctl -->
+          <div class="qs-panel" data-qs-panel="roverctl" role="tabpanel" hidden>
+            <figure class="term">
+              <figcaption class="term-bar">
+                <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span>零依赖 Rust CLI · 离线构建、集群体检与 Keep-Alive 压测</span>
+                <button class="copy" type="button" data-copy-target="qs-cli-cmd" aria-label="复制命令">
+                  <svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M6 16H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
+                  <svg class="copy-done" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 9.5 17 19 7"/></svg>
+                  <span class="copy-text">复制</span>
+                </button>
+              </figcaption>
+              <pre id="qs-cli-cmd"><code># 离线构建 ~475 KB 单二进制（纯 Rust std，零三方 crate）
+cd roverctl &amp;&amp; cargo build --release --offline
+
+# 一键核验 BoringSSL、Epoll、ZGC 与 18 插件就绪状态
+./target/release/roverctl doctor \
+  --gateway http://127.0.0.1:8080 \
+  --nameserver http://127.0.0.1:8889</code></pre>
+              <p class="term-note">
+                同时支持 <code>diff</code> 路由预演、乐观锁 <code>apply</code> 发布与多线程 <code>bench</code> 压测 · 详见 <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/ROVERCTL.zh-CN.md" target="_blank" rel="noopener">roverctl 指南</a>。
+              </p>
+            </figure>
+          </div>
+        </div>
+
+        <figure class="shot">
+          <figcaption>
+            <span>Admin · 完整指标诊断与路由观测</span>
+            <span class="shot-badge">SQLite / MySQL / PG</span>
+          </figcaption>
+          <img src="assets/admin-metrics.jpg" alt="Rover Admin 完整指标诊断，展示全局 P95/P99、路由版本、上游实例及拒绝重试计数">
+          <p class="shot-note">覆盖全局 P95/P99、路由灰度版本、上游实例健康、采样追踪、落盘历史日志（<code>/api/logs</code>）与多副本 HA 租约状态（<code>/api/cluster/lease</code>）。</p>
+        </figure>
+      </div>
+
+      <!-- Ecosystem Integration Paths -->
+      <div class="paths paths-3" style="margin-top: 16px;">
         <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/service-registration.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">Java Spring Boot</span>
-          <span class="path-go">查看 Starter 接入指南 →</span>
+          <span class="path-k">Java Spring Boot Starter</span>
+          <span class="path-desc"><code>rover-nameserver-starter</code> 自动注册、心跳续约与优雅摘流。</span>
+          <span class="path-go">service-registration.zh-CN.md →</span>
         </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/examples/http-registration/README.md" target="_blank" rel="noopener">
-          <span class="path-k">Node.js / Python / Go / PHP / C++</span>
-          <span class="path-go">查看 Registrar 示例 →</span>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/clients/README.md" target="_blank" rel="noopener">
+          <span class="path-k">Python / Node.js / Go 零依赖 SDK</span>
+          <span class="path-desc">纯标准库实现注册、心跳与 ETag 304 增量发现，另附多语言 HTTP 示例。</span>
+          <span class="path-go">clients/README.md →</span>
         </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/user-guide.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">固定上游或动态发现</span>
-          <span class="path-go">查看使用指南 →</span>
-        </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/admin-guide.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">运行时配置</span>
-          <span class="path-go">查看 Admin 使用手册 →</span>
-        </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/admin-api.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">Admin API</span>
-          <span class="path-go">查看接口说明 →</span>
-        </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/plugin-development.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">Filter / LoadBalancer</span>
-          <span class="path-go">查看插件开发 →</span>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/deploy/observability/README.md" target="_blank" rel="noopener">
+          <span class="path-k">Grafana 21 面板 + Prometheus 14 告警</span>
+          <span class="path-desc">100% 严格对齐 <code>/_manage/prometheus</code>，开箱覆盖延迟、5xx、熔断与 GC 告警。</span>
+          <span class="path-go">deploy/observability/README.md →</span>
         </a>
       </div>
     </section>
 
+    <!-- Documentation Map -->
     <section class="block reveal" id="docs" aria-labelledby="docs-title">
       <div class="head">
-        <h2 id="docs-title">文档地图</h2>
-        <p>按任务进入仓库里的公开文档。中英文索引在 docs-public。</p>
+        <span class="head-kicker">Documentation Map</span>
+        <h2 id="docs-title">完整公开文档导航</h2>
+        <p>所有文档随源码同步维护并通过 CI 链接守卫校验，中英文完整索引见 <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/README.md" target="_blank" rel="noopener">docs-public/README.md</a>。</p>
       </div>
-      <div class="paths">
+
+      <div class="paths paths-4">
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/README.zh-CN.md" target="_blank" rel="noopener">
+          <span class="path-k">项目总览</span>
+          <span class="path-desc">核心特性、10 模块结构与实测总览。</span>
+          <span class="path-go">README.zh-CN.md →</span>
+        </a>
         <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/quick-start.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">第一次跑通请求</span>
-          <span class="path-go">快速上手 →</span>
+          <span class="path-k">快速上手</span>
+          <span class="path-desc">第一次跑通注册、路由与健康转发。</span>
+          <span class="path-go">quick-start →</span>
         </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/configuration-reference.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">配置项</span>
-          <span class="path-go">配置项参考 →</span>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/ROUTE_PLUGINS.zh-CN.md" target="_blank" rel="noopener">
+          <span class="path-k">18 大路由插件</span>
+          <span class="path-desc">优先级、YAML 模板、热更新与回滚。</span>
+          <span class="path-go">ROUTE_PLUGINS →</span>
         </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/architecture.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">系统设计</span>
-          <span class="path-go">架构与权衡 →</span>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/PERFORMANCE_BENCHMARK.zh-CN.md" target="_blank" rel="noopener">
+          <span class="path-k">数据面压测与调优</span>
+          <span class="path-desc">三代 54 档、BoringSSL、Nginx 1v1 与 JFR。</span>
+          <span class="path-go">PERFORMANCE_BENCHMARK →</span>
+        </a>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/ROVERCTL.zh-CN.md" target="_blank" rel="noopener">
+          <span class="path-k">roverctl CLI</span>
+          <span class="path-desc">diff / apply / doctor / bench 全命令。</span>
+          <span class="path-go">ROVERCTL →</span>
         </a>
         <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/production-deployment.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">部署与加固</span>
-          <span class="path-go">生产部署 →</span>
+          <span class="path-k">生产部署与加固</span>
+          <span class="path-desc">TLS/mTLS、MySQL/PG、同步总线与 HA。</span>
+          <span class="path-go">production-deployment →</span>
         </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/small-team-go-live.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">小团队上线</span>
-          <span class="path-go">上线 10 条 →</span>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/admin-guide.zh-CN.md" target="_blank" rel="noopener">
+          <span class="path-k">Admin 使用手册</span>
+          <span class="path-desc">RBAC 安全加固、插件中心与 HA 租约。</span>
+          <span class="path-go">admin-guide →</span>
+        </a>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/admin-api.zh-CN.md" target="_blank" rel="noopener">
+          <span class="path-k">Admin API 说明</span>
+          <span class="path-desc">路由、日志、指标与集群租约接口。</span>
+          <span class="path-go">admin-api →</span>
+        </a>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/configuration-reference.zh-CN.md" target="_blank" rel="noopener">
+          <span class="path-k">配置项参考</span>
+          <span class="path-desc">Gateway / Nameserver / Admin 全配置表。</span>
+          <span class="path-go">configuration-reference →</span>
+        </a>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/CODEBASE_TOUR.zh-CN.md" target="_blank" rel="noopener">
+          <span class="path-k">5~10 分钟源码导读</span>
+          <span class="path-desc">快速定位 Netty 热路径与各核心包职责。</span>
+          <span class="path-go">CODEBASE_TOUR →</span>
+        </a>
+        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/deploy/helm/README.md" target="_blank" rel="noopener">
+          <span class="path-k">Helm Chart</span>
+          <span class="path-desc">K8s 生产 Chart、HPA/PDB 与 ZGC 模版。</span>
+          <span class="path-go">deploy/helm →</span>
         </a>
         <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/troubleshooting.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">排查问题</span>
-          <span class="path-go">故障排查 →</span>
-        </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/performance-report.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">性能</span>
-          <span class="path-go">性能报告 →</span>
-        </a>
-        <a class="path" href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/development-guide.zh-CN.md" target="_blank" rel="noopener">
-          <span class="path-k">修改源码</span>
-          <span class="path-go">二次开发指南 →</span>
+          <span class="path-k">故障排查 &amp; 变更日志</span>
+          <span class="path-desc">常见排障路径、操作回执与版本演进。</span>
+          <span class="path-go">troubleshooting →</span>
         </a>
       </div>
     </section>
 
-    <section class="block reveal" id="roadmap" aria-labelledby="roadmap-title">
+    <!-- Honest Boundaries & Roadmap -->
+    <section class="block reveal" id="boundaries" aria-labelledby="bounds-title">
       <div class="head">
-        <h2 id="roadmap-title">路线图</h2>
-        <p>下列能力尚未纳入当前实现。</p>
+        <span class="head-kicker">Honest Boundaries &amp; Roadmap</span>
+        <h2 id="bounds-title">当前运行边界与路线图</h2>
+        <p>明确列出 <code>1.0.0-SNAPSHOT</code> 预览版的工程边界与尚未交付项，便于团队准确评估选型。</p>
       </div>
-      <ul class="plan">
-        <li>分布式追踪集成，超出 Gateway 本地请求时间线。</li>
-        <li>更完整的流量治理，例如鉴权策略和分布式限流。</li>
-        <li>Nameserver 集群高可用，继续保持租约软状态模型。</li>
-      </ul>
+
+      <div class="bounds-grid">
+        <div>
+          <ul class="bounds-list">
+            <li><strong>版本状态：</strong>当前为 <code>1.0.0-SNAPSHOT</code> 预览版；SDK 与可执行产物（<code>app.jar</code>）暂未发布至 Maven Central，需从源码构建。</li>
+            <li><strong>Nameserver 软状态：</strong>Nameserver 当前为纯内存软状态注册表，重启后由存活客户端重新注册，发现链路通过快照推送 + 周期对账恢复；<code>group</code> 仅用于路由过滤，不是租户安全边界。</li>
+            <li><strong>协议与安全边界：</strong>Gateway 已原生支持 BoringSSL TLS/SNI/ALPN、入站/出站 mTLS、<code>h2</code>/<code>h2c</code>、<code>grpc</code>/<code>grpcs</code>、SSE 与 WebSocket；Nameserver TCP（8888）与 HTTP（8889）跨信任边界仍需配置 token 并置于内网或外层 TLS 之后。</li>
+            <li><strong>分布式边界：</strong>基于共享 Lettuce Redis 的集群限流、跨节点缓存、Redis/PG 路由同步与 Admin HA 数据库租约均已落地；全局 <code>rover.gateway.circuitBreaker</code> 仍为单节点进程内状态，<code>response-compress</code> 明确仅支持 <code>gzip</code> / <code>deflate</code>（不含 <code>brotli</code>/<code>zstd</code>）。</li>
+            <li><strong>持久操作回执：</strong>路由变更支持快照与操作回执同事务提交、重启回查及同 <code>operationId</code> 异参拒绝（详见 <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/gateway-operation-receipts.zh-CN.md" target="_blank" rel="noopener">操作回执说明</a>）。</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <div class="card-top">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M5 10l7-7 7 7"/></svg>
+            <h3>下一阶段路线图</h3>
+          </div>
+          <ul class="spec-list">
+            <li>Nameserver 多节点集群高可用，继续保持租约软状态模型。</li>
+            <li>发布 Maven Central 公共 SDK 与 <code>roverctl</code> / <code>ext-runners</code> 预编译二进制产物。</li>
+          </ul>
+          <a class="more" href="https://github.com/zzl-qz/Rover-Suite/blob/main/CHANGELOG.md" target="_blank" rel="noopener">查看完整 CHANGELOG →</a>
+        </div>
+      </div>
     </section>
 
-    <section class="block reveal bounds" id="boundaries" aria-labelledby="bounds-title">
-      <div class="head">
-        <h2 id="bounds-title">运行边界</h2>
-        <p>当前版本为 1.0.0-SNAPSHOT 单节点预览。</p>
-      </div>
-      <ul>
-        <li>当前版本为 1.0.0-SNAPSHOT，单节点预览。</li>
-        <li>Nameserver 为内存软状态，重启后由客户端重新注册。</li>
-        <li>已支持按组发现和 <code>targets</code> 加权版本路由。<code>group</code> 只用来过滤路由，不是租户安全边界。</li>
-        <li>Gateway 不代理 WebSocket/SSE，也不终止客户端 HTTPS。发现链路依赖重新注册与查询对账恢复。</li>
-        <li>默认配置适合本地或可信网络。跨出信任边界前，需收紧监听地址，并配置管理面 token 和外层 TLS/ACL。</li>
-        <li>Nameserver 高可用与基于持久化的恢复尚未实现。</li>
-        <li>SDK 产物尚未发布至 Maven Central，需从源码构建。</li>
-      </ul>
-    </section>
-
+    <!-- Contact -->
     <section class="block reveal" id="contact" aria-labelledby="contact-title">
       <div class="head">
-        <h2 id="contact-title">反馈</h2>
-        <p>如果页面或产品有需要调整的地方，欢迎通过下面任一方式说明。</p>
+        <span class="head-kicker">Community &amp; Feedback</span>
+        <h2 id="contact-title">反馈与交流</h2>
+        <p>遇到问题、压测复现或功能建议，欢迎通过以下任一方式直接联系。</p>
       </div>
-      <div class="paths">
+      <div class="paths paths-3">
         <a class="path" href="https://github.com/zzl-qz/Rover-Suite/issues" target="_blank" rel="noopener">
-          <span class="path-k">GitHub Issue</span>
-          <span class="path-go">提交问题或建议 →</span>
+          <span class="path-k">GitHub Issues</span>
+          <span class="path-desc">缺陷反馈、架构讨论与 Pull Request。</span>
+          <span class="path-go">提交 Issue →</span>
         </a>
         <a class="path" href="https://wpa.qq.com/msgrd?v=3&amp;uin=2080879934&amp;site=qq&amp;menu=yes" target="_blank" rel="noopener">
-          <span class="path-k">QQ</span>
+          <span class="path-k">QQ 联系</span>
+          <span class="path-desc">快速沟通接入、压测与部署问题。</span>
           <span class="path-go">2080879934 →</span>
         </a>
         <a class="path" href="mailto:zl20040922@qq.com">
-          <span class="path-k">邮箱</span>
+          <span class="path-k">电子邮件</span>
+          <span class="path-desc">安全披露或长期使用反馈。</span>
           <span class="path-go">zl20040922@qq.com →</span>
         </a>
       </div>
@@ -325,18 +1020,20 @@ curl -i http://127.0.0.1:8080/api/hello</code></pre>
   </main>
 
   <footer class="foot">
-    <nav aria-label="页脚">
-      <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/README.md" target="_blank" rel="noopener">文档</a>
-      <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/architecture.zh-CN.md" target="_blank" rel="noopener">架构</a>
+    <nav aria-label="页脚链接">
+      <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/README.md" target="_blank" rel="noopener">公开文档</a>
+      <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/architecture.zh-CN.md" target="_blank" rel="noopener">系统架构</a>
+      <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/docs-public/PERFORMANCE_BENCHMARK.zh-CN.md" target="_blank" rel="noopener">性能基准</a>
+      <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/CHANGELOG.md" target="_blank" rel="noopener">变更日志</a>
       <a href="https://github.com/zzl-qz/Rover-Suite" target="_blank" rel="noopener">GitHub</a>
-      <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+      <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/LICENSE" target="_blank" rel="noopener">Apache 2.0</a>
     </nav>
-    <p>页面或产品需要调整时，可通过 <a href="https://github.com/zzl-qz/Rover-Suite/issues" target="_blank" rel="noopener">GitHub Issue</a>、QQ 2080879934，或邮件 <a href="mailto:zl20040922@qq.com">zl20040922@qq.com</a> 说明。</p>
-    <p>Rover-Suite is licensed under the Apache License 2.0.</p>
+    <p>Rover-Suite is licensed under the Apache License 2.0 · 反馈可通过 <a href="https://github.com/zzl-qz/Rover-Suite/issues" target="_blank" rel="noopener">GitHub Issues</a>、QQ 2080879934 或邮件 <a href="mailto:zl20040922@qq.com">zl20040922@qq.com</a>。</p>
   </footer>
+
   <div class="rover-bot" id="rover-bot">
-    <p class="rover-tip" id="rover-tip" hidden>需要帮助？查看 <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/README.zh-CN.md" target="_blank" rel="noopener">快速开始</a></p>
-    <button class="rover-toggle" id="rover-toggle" type="button" aria-expanded="false" aria-controls="rover-tip" aria-label="Rover Bot">
+    <p class="rover-tip" id="rover-tip" hidden>需要快速跑通或查看压测？去 <a href="#quickstart">3 步上手</a> 或阅读 <a href="https://github.com/zzl-qz/Rover-Suite/blob/main/README.zh-CN.md" target="_blank" rel="noopener">README</a>。</p>
+    <button class="rover-toggle" id="rover-toggle" type="button" aria-expanded="false" aria-controls="rover-tip" aria-label="Rover 终端助手">
       <svg class="rover-svg" viewBox="0 0 96 120" aria-hidden="true">
         <line class="antenna" x1="48" y1="30" x2="66" y2="12"/>
         <g class="wave">
@@ -352,6 +1049,7 @@ curl -i http://127.0.0.1:8080/api/hello</code></pre>
       </svg>
     </button>
   </div>
+
   <script src="script.js"></script>
 </body>
 </html>
