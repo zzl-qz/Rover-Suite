@@ -5,6 +5,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.DefaultHttpContent;
+import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpResponse;
@@ -52,6 +53,16 @@ final class NettyUpstreamResponseHandler extends ChannelInboundHandlerAdapter {
         }
     }
 
+    @Override
+    public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+        NettyUpstreamExchange exchange = ctx.channel().attr(NettyUpstreamClient.EXCHANGE).get();
+        if (exchange != null && exchange.pendingResponseFlush && !exchange.done.get()) {
+            exchange.pendingResponseFlush = false;
+            ProxyHeaderSupport.flushOnEventLoop(exchange.clientCtx);
+        }
+        super.channelReadComplete(ctx);
+    }
+
     /** 将上游 Channel 的 I/O 异常归入当前交换。 */
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
@@ -81,6 +92,9 @@ final class NettyUpstreamResponseHandler extends ChannelInboundHandlerAdapter {
         }
         ProxyHeaderSupport.writeNettyResponseHeaders(
                 exchange.clientCtx, response, exchange.eventStream, exchange.options.responseHeaderOps());
+        if (!exchange.eventStream) {
+            exchange.pendingResponseFlush = true;
+        }
     }
 
     private boolean admitAndRegisterEventStream(NettyUpstreamExchange exchange) {
@@ -132,19 +146,34 @@ final class NettyUpstreamResponseHandler extends ChannelInboundHandlerAdapter {
             client.touchStreamIdleTimeout(exchange);
         }
         boolean last = content instanceof LastHttpContent;
-        if (size > 0) {
-            ByteBuf chunk = content.content().retain();
-            ProxyHeaderSupport.writeOnEventLoop(
-                    exchange.clientCtx,
-                    new DefaultHttpContent(chunk),
-                    last || exchange.eventStream);
-        }
         if (last) {
-            ProxyHeaderSupport.writeOnEventLoop(
-                    exchange.clientCtx,
-                    ProxyHeaderSupport.copyLastContent((LastHttpContent) content),
-                    true);
+            LastHttpContent lastContent = (LastHttpContent) content;
+            LastHttpContent frame;
+            if (size > 0) {
+                ByteBuf chunk = content.content().retain();
+                frame = lastContent.trailingHeaders().isEmpty()
+                        ? new DefaultLastHttpContent(chunk)
+                        : ProxyHeaderSupport.copyLastContent(lastContent, chunk);
+            } else {
+                frame = ProxyHeaderSupport.copyLastContent(lastContent);
+            }
+            exchange.pendingResponseFlush = false;
+            ProxyHeaderSupport.writeFinalOnEventLoop(
+                    exchange.clientCtx, frame, exchange.options.requestContext());
             client.succeed(exchange, exchange.statusCode, exchange.keepAlive);
+            return;
+        }
+        if (size > 0) {
+            // 非 last 块直接透传 retain，避免二次包装 new DefaultHttpContent。
+            Object frame = content instanceof HttpResponse
+                    ? new DefaultHttpContent(content.content().retain())
+                    : content.retain();
+            if (exchange.eventStream) {
+                ProxyHeaderSupport.writeOnEventLoop(exchange.clientCtx, frame, true);
+            } else {
+                ProxyHeaderSupport.writeChunkOnEventLoop(exchange.clientCtx, frame);
+                exchange.pendingResponseFlush = true;
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ import java.util.concurrent.CompletableFuture;
  */
 public final class InboundBodyPipe {
 
+    private static final int INITIAL_PENDING_CAPACITY = 4;
     private static final byte[] EMPTY_BYTES = new byte[0];
     private static final CompletableFuture<byte[]> EMPTY_BYTES_FUTURE =
             CompletableFuture.completedFuture(EMPTY_BYTES);
@@ -23,12 +24,18 @@ public final class InboundBodyPipe {
     public interface Sink {
         /** chunk 所有权转给 sink，用完必须 release。 */
         void accept(HttpContent chunk);
+
+        /** 批读结束时触发合并 flush；默认空实现以保持调用方兼容。 */
+        default void flush() {
+        }
     }
 
     private final int maxBytes;
     /** 仅在有真实分片需要缓存时懒创建，空体和直通场景零队列分配。 */
     private ArrayDeque<HttpContent> pending;
-    private Sink sink;
+    private volatile Sink sink;
+    /** 保证同一时刻仅有一个线程在锁外向 sink 排空，兼顾严格 FIFO 顺序与零持锁 I/O。 */
+    private boolean draining;
     private int received;
     private volatile boolean lastSeen;
     private volatile boolean emptyCompleted;
@@ -75,18 +82,33 @@ public final class InboundBodyPipe {
         return pipe;
     }
 
-    /** 出站连上后挂上；已经排队的 chunk 马上冲下去。 */
-    public void attach(Sink sink) {
+    /** 出站连上后挂上；已经排队的 chunk 在锁外按 FIFO 顺序冲下去，避免持锁期间执行 I/O。 */
+    public void attach(Sink newSink) {
         if (aborted) {
             return;
         }
+        boolean shouldDrain = false;
         synchronized (this) {
             if (aborted) {
                 return;
             }
-            this.sink = sink;
+            this.sink = newSink;
             this.attached = true;
-            drainToSink();
+            if (!draining && (emptyLastPending || (pending != null && !pending.isEmpty()))) {
+                draining = true;
+                shouldDrain = true;
+            }
+        }
+        if (shouldDrain) {
+            drainOutsideLock(newSink, null);
+        }
+    }
+
+    /** 通知已挂载的出站 sink 合并 flush 尚未刷出的请求体缓冲（用于 channelReadComplete）。 */
+    public void flushSink() {
+        Sink current = sink;
+        if (current != null && !aborted) {
+            current.flush();
         }
     }
 
@@ -112,7 +134,7 @@ public final class InboundBodyPipe {
     }
 
     /**
-     * 收下入站 chunk（所有权转给管道）。
+     * 收下入站 chunk（所有权转给管道）；{@code sink.accept} 在锁外执行，避免持锁调用上游写导致锁争用。
      * @return false 超限，调用方回 413；chunk 已被释放
      */
     public boolean offer(HttpContent content) {
@@ -120,8 +142,10 @@ public final class InboundBodyPipe {
             content.release();
             return !overflow;
         }
-        Runnable callback;
-        boolean ok;
+        Sink directSink = null;
+        HttpContent directChunk = null;
+        Runnable callback = null;
+        boolean ok = true;
         synchronized (this) {
             if (aborted || lastSeen) {
                 content.release();
@@ -129,33 +153,50 @@ public final class InboundBodyPipe {
             }
             if (isEmptyLast(content) && received <= maxBytes) {
                 content.release();
-                handleEmptyLastLocked();
-                return true;
-            }
-            int size = content.content().readableBytes();
-            if (received + size > maxBytes) {
-                content.release();
-                overflow = true;
-                callback = markAborted();
-                ok = false;
-            } else {
-                received += size;
-                boolean isLast = content instanceof LastHttpContent;
-                if (isLast) {
+                if (sink != null && !draining && (pending == null || pending.isEmpty())) {
                     lastSeen = true;
-                }
-                if (sink != null && (pending == null || pending.isEmpty())) {
-                    sink.accept(content);
+                    draining = true;
+                    directSink = sink;
+                    directChunk = LastHttpContent.EMPTY_LAST_CONTENT;
                 } else {
-                    pendingQueue().add(content);
-                    if (isLast && bytesFuture != null && sink == null && !attached) {
-                        completeBytes();
+                    handleEmptyLastBufferedLocked();
+                    if (sink != null && !draining
+                            && (emptyLastPending || (pending != null && !pending.isEmpty()))) {
+                        draining = true;
+                        directSink = sink;
                     }
-                    drainToSink();
                 }
-                callback = null;
-                ok = true;
+            } else {
+                int size = content.content().readableBytes();
+                if (size > maxBytes - received) {
+                    content.release();
+                    overflow = true;
+                    callback = markAborted();
+                    ok = false;
+                } else {
+                    received += size;
+                    boolean isLast = content instanceof LastHttpContent;
+                    if (isLast) {
+                        lastSeen = true;
+                    }
+                    if (sink != null && !draining && (pending == null || pending.isEmpty())) {
+                        draining = true;
+                        directSink = sink;
+                        directChunk = content;
+                    } else {
+                        pendingQueue().add(content);
+                        if (isLast && bytesFuture != null && sink == null && !attached) {
+                            completeBytes();
+                        } else if (sink != null && !draining) {
+                            draining = true;
+                            directSink = sink;
+                        }
+                    }
+                }
             }
+        }
+        if (directSink != null) {
+            drainOutsideLock(directSink, directChunk);
         }
         fireAborted(callback);
         return ok;
@@ -226,12 +267,7 @@ public final class InboundBodyPipe {
         fireAborted(callback);
     }
 
-    private void handleEmptyLastLocked() {
-        if (sink != null && (pending == null || pending.isEmpty())) {
-            lastSeen = true;
-            sink.accept(LastHttpContent.EMPTY_LAST_CONTENT);
-            return;
-        }
+    private void handleEmptyLastBufferedLocked() {
         if (pending == null && received == 0) {
             if (bytesFuture != null && !attached) {
                 bytesFuture.complete(EMPTY_BYTES);
@@ -247,7 +283,6 @@ public final class InboundBodyPipe {
         if (bytesFuture != null && sink == null && !attached) {
             completeBytes();
         }
-        drainToSink();
     }
 
     private static boolean isEmptyLast(HttpContent content) {
@@ -258,7 +293,7 @@ public final class InboundBodyPipe {
 
     private ArrayDeque<HttpContent> pendingQueue() {
         if (pending == null) {
-            pending = new ArrayDeque<>(4);
+            pending = new ArrayDeque<>(INITIAL_PENDING_CAPACITY);
         }
         return pending;
     }
@@ -288,21 +323,41 @@ public final class InboundBodyPipe {
         }
     }
 
-    private void drainToSink() {
-        if (sink == null) {
-            return;
-        }
-        if (emptyLastPending) {
-            emptyLastPending = false;
-            sink.accept(LastHttpContent.EMPTY_LAST_CONTENT);
-            return;
-        }
-        if (pending == null) {
-            return;
-        }
-        HttpContent chunk;
-        while ((chunk = pending.poll()) != null) {
-            sink.accept(chunk);
+    /** 在锁外循环向 sink 排空所有已到达的分片，保证单写者 FIFO 顺序且不阻塞入站生产方。 */
+    private void drainOutsideLock(Sink initialSink, HttpContent firstChunk) {
+        Sink currentSink = initialSink;
+        HttpContent next = firstChunk;
+        try {
+            while (true) {
+                if (next != null) {
+                    HttpContent toDeliver = next;
+                    next = null;
+                    currentSink.accept(toDeliver);
+                }
+                synchronized (this) {
+                    if (aborted || sink == null) {
+                        draining = false;
+                        return;
+                    }
+                    currentSink = sink;
+                    if (emptyLastPending) {
+                        emptyLastPending = false;
+                        next = LastHttpContent.EMPTY_LAST_CONTENT;
+                        continue;
+                    }
+                    if (pending != null && !pending.isEmpty()) {
+                        next = pending.poll();
+                        continue;
+                    }
+                    draining = false;
+                    return;
+                }
+            }
+        } catch (Throwable err) {
+            synchronized (this) {
+                draining = false;
+            }
+            throw err;
         }
     }
 

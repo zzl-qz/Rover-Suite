@@ -17,9 +17,9 @@ import org.junit.jupiter.api.Test;
 class UpstreamRequestBodyFlushTest {
 
     @Test
-    @DisplayName("flush 阈值固定为 8KiB")
-    void flushThresholdIsEightKib() {
-        assertEquals(8 * 1024, NettyUpstreamClient.REQUEST_FLUSH_BYTES);
+    @DisplayName("flush 阈值固定为 64KiB")
+    void flushThresholdIsSixtyFourKib() {
+        assertEquals(64 * 1024, NettyUpstreamClient.REQUEST_FLUSH_BYTES);
     }
 
     @Test
@@ -38,12 +38,12 @@ class UpstreamRequestBodyFlushTest {
     }
 
     @Test
-    @DisplayName("1MB 请求体会被切成足够多的段，上游能提前拿到数据")
+    @DisplayName("1MB 请求体会被切成 16 段以上，上游能提前拿到数据")
     void oneMegabyteBodyIsSplitIntoManySegments() {
         int oneMb = 1024 * 1024;
         int segments = oneMb / NettyUpstreamClient.REQUEST_FLUSH_BYTES;
-        assertTrue(segments >= 100,
-                "1MB body 至少应切成 100 段，实际 " + segments);
+        assertTrue(segments >= 16,
+                "1MB body 至少应切成 16 段，实际 " + segments);
     }
 
     @Test

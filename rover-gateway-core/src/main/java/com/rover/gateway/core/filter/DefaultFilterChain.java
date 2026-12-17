@@ -17,8 +17,8 @@ public class DefaultFilterChain implements FilterChain {
     /** 当前请求要执行的过滤器列表，按 order 排好序。 */
     private final List<Filter> filters;
 
-    /** 下一个待执行过滤器的下标，每次 doFilter 推进一格。 */
-    private int index;
+    /** 下一个待执行过滤器的下标，每次 doFilter 推进一格；volatile 保障异步跨线程插件恢复后的可见性。 */
+    private volatile int index;
 
     /** 构造：传入已按 order 排好序的过滤器列表。 */
     public DefaultFilterChain(List<Filter> filters) {

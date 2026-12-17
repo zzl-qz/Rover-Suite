@@ -6,6 +6,7 @@ import com.rover.gateway.core.server.IoTransport;
 import com.rover.gateway.core.tls.OutboundTlsSupport;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.AdaptiveRecvByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
@@ -13,8 +14,9 @@ import io.netty.channel.ChannelOption;
 import io.netty.channel.ConnectTimeoutException;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
-import io.netty.handler.codec.http.DefaultHttpContent;
+import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpRequest;
@@ -44,13 +46,13 @@ import lombok.extern.slf4j.Slf4j;
 final class NettyUpstreamClient {
 
     static final AttributeKey<NettyUpstreamExchange> EXCHANGE = AttributeKey.valueOf("rover.netty.exchange");
-    /**
-     * 请求体每累计这么多字节就 flush 一次上游。
-     *
-     * <p>不在最后一片之前一直压着：慢客户端 + 慢上游时整段 body（最大 1MB）
-     * 会全堆在出站缓冲里，上游也拿不到任何字节去做前置校验。
-     */
-    static final int REQUEST_FLUSH_BYTES = 8 * 1024;
+    /** 请求体每累计 64 KiB 主动 flush 上游一次，兼顾大包 writev 合并与慢客户端及时下发。 */
+    static final int REQUEST_FLUSH_BYTES = 64 * 1024;
+    static final int RECV_BUF_MIN_BYTES = 2048;
+    static final int RECV_BUF_INITIAL_BYTES = 16_384;
+    static final int RECV_BUF_MAX_BYTES = 65_536;
+    static final int WRITE_WATER_MARK_LOW_BYTES = 64 * 1024;
+    static final int WRITE_WATER_MARK_HIGH_BYTES = 256 * 1024;
 
     private final int connectTimeoutMillis;
     private final int maxConnectionsPerEventLoop;
@@ -108,43 +110,28 @@ final class NettyUpstreamClient {
 
     /** 兼容完整请求：先把 body 包成管道，再走统一的流式转发。 */
     CompletableFuture<HttpProxyClient.ProxyResult> forwardAsync(
-            ChannelHandlerContext clientCtx,
-            FullHttpRequest request,
-            String targetUrl) {
-        return forwardAsync(
-                clientCtx,
-                request,
-                targetUrl,
+            ChannelHandlerContext clientCtx, FullHttpRequest request, String targetUrl) {
+        return forwardAsync(clientCtx, request, targetUrl,
                 InboundBodyPipe.fromFull(request, GatewayDefaults.MAX_REQUEST_BODY_BYTES));
     }
 
     /** 转发已经拆成请求头和 body 管道的入站请求。 */
     CompletableFuture<HttpProxyClient.ProxyResult> forwardAsync(
-            ChannelHandlerContext clientCtx,
-            HttpRequest request,
-            String targetUrl,
-            InboundBodyPipe body) {
+            ChannelHandlerContext clientCtx, HttpRequest request, String targetUrl, InboundBodyPipe body) {
         return forwardAsync(clientCtx, request, targetUrl, body, true);
     }
 
     /** 校验目标、借连接并启动一次 Netty 出站交换。 */
     CompletableFuture<HttpProxyClient.ProxyResult> forwardAsync(
-            ChannelHandlerContext clientCtx,
-            HttpRequest request,
-            String targetUrl,
-            InboundBodyPipe body,
-            boolean writeClientError) {
+            ChannelHandlerContext clientCtx, HttpRequest request, String targetUrl,
+            InboundBodyPipe body, boolean writeClientError) {
         return forwardAsync(clientCtx, request, targetUrl, body, writeClientError, ProxyOptions.NONE);
     }
 
     /** 同上，附带路由级超时与长连接归属。 */
     CompletableFuture<HttpProxyClient.ProxyResult> forwardAsync(
-            ChannelHandlerContext clientCtx,
-            HttpRequest request,
-            String targetUrl,
-            InboundBodyPipe body,
-            boolean writeClientError,
-            ProxyOptions options) {
+            ChannelHandlerContext clientCtx, HttpRequest request, String targetUrl,
+            InboundBodyPipe body, boolean writeClientError, ProxyOptions options) {
         long startNanos = System.nanoTime();
         ProxyOptions effectiveOptions = options == null ? ProxyOptions.NONE : options;
         String effectiveTargetUrl;
@@ -339,18 +326,10 @@ final class NettyUpstreamClient {
     }
 
     private void acquireAndSend(
-            EventLoopChannelPool pool,
-            EventLoop loop,
-            ChannelHandlerContext clientCtx,
-            HttpRequest request,
-            String targetUrl,
-            ParsedTarget target,
-            InboundBodyPipe body,
-            boolean writeClientError,
-            ProxyOptions options,
-            StreamAdmission.Permit preAdmitted,
-            long startNanos,
-            CompletableFuture<HttpProxyClient.ProxyResult> result,
+            EventLoopChannelPool pool, EventLoop loop, ChannelHandlerContext clientCtx,
+            HttpRequest request, String targetUrl, ParsedTarget target, InboundBodyPipe body,
+            boolean writeClientError, ProxyOptions options, StreamAdmission.Permit preAdmitted,
+            long startNanos, CompletableFuture<HttpProxyClient.ProxyResult> result,
             AtomicReference<NettyUpstreamExchange> exchangeRef) {
         try {
             if (loop.inEventLoop()) {
@@ -371,16 +350,9 @@ final class NettyUpstreamClient {
     }
 
     private void onChannelAcquired(
-            EventLoopChannelPool pool,
-            Channel upstream,
-            ChannelHandlerContext clientCtx,
-            HttpRequest request,
-            String targetUrl,
-            ParsedTarget target,
-            InboundBodyPipe body,
-            ProxyOptions options,
-            StreamAdmission.Permit preAdmitted,
-            long startNanos,
+            EventLoopChannelPool pool, Channel upstream, ChannelHandlerContext clientCtx,
+            HttpRequest request, String targetUrl, ParsedTarget target, InboundBodyPipe body,
+            ProxyOptions options, StreamAdmission.Permit preAdmitted, long startNanos,
             CompletableFuture<HttpProxyClient.ProxyResult> result,
             AtomicReference<NettyUpstreamExchange> exchangeRef) {
         if (result.isDone() || body.isAborted()) {
@@ -406,10 +378,8 @@ final class NettyUpstreamClient {
         }
         try {
             exchange.timeout = scheduleExchangeTimeout(
-                    exchange,
-                    options.requestTimeoutOr(requestTimeoutMillis.get()),
-                    TimeUnit.MILLISECONDS,
-                    "upstream request timeout");
+                    exchange, options.requestTimeoutOr(requestTimeoutMillis.get()),
+                    TimeUnit.MILLISECONDS, "upstream request timeout");
             startOutbound(exchange, request, target, body);
         } catch (Exception err) {
             fail(exchange, err);
@@ -417,13 +387,8 @@ final class NettyUpstreamClient {
     }
 
     private void onAcquireFailed(
-            ChannelHandlerContext clientCtx,
-            Throwable err,
-            String targetUrl,
-            InboundBodyPipe body,
-            boolean writeClientError,
-            long startNanos,
-            CompletableFuture<HttpProxyClient.ProxyResult> result) {
+            ChannelHandlerContext clientCtx, Throwable err, String targetUrl, InboundBodyPipe body,
+            boolean writeClientError, long startNanos, CompletableFuture<HttpProxyClient.ProxyResult> result) {
         if (result.isDone()) {
             return;
         }
@@ -435,24 +400,15 @@ final class NettyUpstreamClient {
 
     /** 在共享时间轮注册超时，触发时切回上游 Channel 所属 EventLoop 执行 fail。 */
     private Timeout scheduleExchangeTimeout(
-            NettyUpstreamExchange exchange,
-            long delay,
-            TimeUnit unit,
-            String message) {
+            NettyUpstreamExchange exchange, long delay, TimeUnit unit, String message) {
         return timeoutWheel.scheduleOnEventLoop(
-                exchange.upstream.eventLoop(),
-                delay,
-                unit,
-                exchange.done::get,
-                () -> fail(exchange, new TimeoutException(message)));
+                exchange.upstream.eventLoop(), delay, unit,
+                exchange.done::get, () -> fail(exchange, new TimeoutException(message)));
     }
 
     private void onInboundAborted(
-            AtomicReference<NettyUpstreamExchange> exchangeRef,
-            EventLoop loop,
-            CompletableFuture<HttpProxyClient.ProxyResult> result,
-            InboundBodyPipe body,
-            long startNanos) {
+            AtomicReference<NettyUpstreamExchange> exchangeRef, EventLoop loop,
+            CompletableFuture<HttpProxyClient.ProxyResult> result, InboundBodyPipe body, long startNanos) {
         NettyUpstreamExchange exchange = exchangeRef.get();
         if (exchange == null) {
             finish(result, abortedResult(body, startNanos));
@@ -495,8 +451,23 @@ final class NettyUpstreamClient {
         } else {
             HttpRequest outbound = ProxyHeaderSupport.buildOutboundRequest(
                     exchange.clientCtx, request, target, exchange.options.requestContext());
-            write = exchange.upstream.writeAndFlush(outbound);
-            body.attach(chunk -> writeInboundChunk(exchange, chunk));
+            // 先 write 头再 attach body，避免请求头与首批已缓冲 body 拆成两次 syscall。
+            write = exchange.upstream.write(outbound);
+            body.attach(new InboundBodyPipe.Sink() {
+                @Override
+                public void accept(HttpContent chunk) {
+                    writeInboundChunk(exchange, chunk);
+                }
+
+                @Override
+                public void flush() {
+                    flushPendingOutbound(exchange);
+                }
+            });
+            if (!exchange.done.get() && !exchange.lastRequestWritten) {
+                exchange.pendingRequestBytes = 0;
+                exchange.upstream.flush();
+            }
         }
         write.addListener(future -> {
             if (!future.isSuccess()) {
@@ -505,41 +476,68 @@ final class NettyUpstreamClient {
         });
     }
 
-    /** 将一片入站 body 转交给上游，并在最后一片结束请求。 */
+    /** 将一片入站 body 零二次包装转交给上游，并在最后一片合并结束请求。 */
     private void writeInboundChunk(NettyUpstreamExchange exchange, HttpContent chunk) {
         if (exchange.done.get()) {
             chunk.release();
             return;
         }
+        boolean handedOff = false;
         try {
             Channel upstream = exchange.upstream;
             boolean last = chunk instanceof LastHttpContent;
             ByteBuf data = chunk.content();
-            int pending = exchange.pendingRequestBytes;
-            if (data.isReadable()) {
-                upstream.write(new DefaultHttpContent(data.retain()));
-                pending += data.readableBytes();
-            }
+            int readable = data.readableBytes();
             if (last) {
                 exchange.pendingRequestBytes = 0;
-                upstream.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT).addListener(write -> {
+                exchange.lastRequestWritten = true;
+                LastHttpContent lastChunk = (LastHttpContent) chunk;
+                LastHttpContent frame;
+                if (lastChunk.trailingHeaders().isEmpty() && !(lastChunk instanceof HttpRequest)) {
+                    handedOff = true;
+                    frame = lastChunk;
+                } else if (lastChunk.trailingHeaders().isEmpty()) {
+                    frame = readable > 0 ? new DefaultLastHttpContent(data.retain())
+                            : LastHttpContent.EMPTY_LAST_CONTENT;
+                } else {
+                    frame = readable > 0 ? ProxyHeaderSupport.copyLastContent(lastChunk, data.retain())
+                            : ProxyHeaderSupport.copyLastContent(lastChunk);
+                }
+                upstream.writeAndFlush(frame).addListener(write -> {
                     if (!write.isSuccess()) {
                         fail(exchange, write.cause());
                     }
                 });
-            } else {
-                exchange.pendingRequestBytes = pending;
-                // 不在最后一片前一直压着不刷：两个阈值任一到就下发，
-                // 避免整段请求体（最大 1MB）堆在出站缓冲里等最后一片。
+            } else if (readable > 0) {
+                int pending = exchange.pendingRequestBytes + readable;
+                // 非末块直接透传原 chunk 并复用 voidPromise，消灭二次包装与 Promise 分配。
+                handedOff = true;
+                upstream.write(chunk, upstream.voidPromise());
                 if (pending >= REQUEST_FLUSH_BYTES) {
                     exchange.pendingRequestBytes = 0;
                     upstream.flush();
+                } else {
+                    exchange.pendingRequestBytes = pending;
                 }
             }
             // 上游写不动时暂停客户端读取，形成背压；可写后由监听器恢复。
             NettyRequestBackpressureHandler.apply(exchange, upstream);
         } finally {
-            chunk.release();
+            if (!handedOff) {
+                chunk.release();
+            }
+        }
+    }
+
+    /** 入站批读结束时刷出尚未达到 64 KiB 阈值的出站请求体，确保慢客户端不卡顿。 */
+    private void flushPendingOutbound(NettyUpstreamExchange exchange) {
+        if (exchange.done.get() || exchange.pendingRequestBytes <= 0) {
+            return;
+        }
+        Channel upstream = exchange.upstream;
+        if (upstream != null && upstream.isActive()) {
+            exchange.pendingRequestBytes = 0;
+            upstream.flush();
         }
     }
 
@@ -640,6 +638,10 @@ final class NettyUpstreamClient {
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMillis)
                 .option(ChannelOption.TCP_NODELAY, true)
                 .option(ChannelOption.SO_KEEPALIVE, true)
+                .option(ChannelOption.RCVBUF_ALLOCATOR, new AdaptiveRecvByteBufAllocator(
+                        RECV_BUF_MIN_BYTES, RECV_BUF_INITIAL_BYTES, RECV_BUF_MAX_BYTES))
+                .option(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(
+                        WRITE_WATER_MARK_LOW_BYTES, WRITE_WATER_MARK_HIGH_BYTES))
                 .remoteAddress(key.host, key.port);
         return new EventLoopChannelPool(
                 key.loop,

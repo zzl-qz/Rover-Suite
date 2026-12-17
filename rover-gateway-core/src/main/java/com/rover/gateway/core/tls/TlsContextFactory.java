@@ -19,8 +19,11 @@ import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
@@ -35,8 +38,26 @@ import javax.net.ssl.TrustManagerFactory;
 public final class TlsContextFactory {
 
     private static final String HTTPS_ENDPOINT_IDENTIFICATION = "HTTPS";
+    /** TLS 会话缓存容量，开启会话复用以减少完整握手开销。 */
+    static final long SESSION_CACHE_SIZE = 20_480L;
+    /** TLS 会话缓存超时（秒）。 */
+    static final long SESSION_TIMEOUT_SECONDS = 300L;
+    /** AES-NI 硬件加速下优先协商 TLS_AES_128_GCM_SHA256，兼顾安全与吞吐。 */
+    static final String PREFERRED_TLS13_CIPHER = "TLS_AES_128_GCM_SHA256";
+    private static final String FALLBACK_TLS13_AES256 = "TLS_AES_256_GCM_SHA384";
+    private static final String FALLBACK_TLS13_CHACHA20 = "TLS_CHACHA20_POLY1305_SHA256";
+    static final List<String> PREFERRED_CIPHERS = buildPreferredCiphers();
 
     private TlsContextFactory() {
+    }
+
+    private static List<String> buildPreferredCiphers() {
+        Set<String> ordered = new LinkedHashSet<>();
+        ordered.add(PREFERRED_TLS13_CIPHER);
+        ordered.add(FALLBACK_TLS13_AES256);
+        ordered.add(FALLBACK_TLS13_CHACHA20);
+        ordered.addAll(Http2SecurityUtil.CIPHERS);
+        return List.copyOf(new ArrayList<>(ordered));
     }
 
     /** 解析当前运行环境可用的最优 SSL 提供者。 */
@@ -58,15 +79,17 @@ public final class TlsContextFactory {
                 : protocols;
         SslContextBuilder builder = SslContextBuilder.forServer(certFile, keyFile, keyPassword)
                 .sslProvider(resolveSslProvider())
-                .protocols(effectiveProtocols.toArray(String[]::new));
+                .protocols(effectiveProtocols.toArray(String[]::new))
+                .ciphers(PREFERRED_CIPHERS, SupportedCipherSuiteFilter.INSTANCE)
+                .sessionCacheSize(SESSION_CACHE_SIZE)
+                .sessionTimeout(SESSION_TIMEOUT_SECONDS);
         if (http2Enabled) {
-            builder.ciphers(Http2SecurityUtil.CIPHERS, SupportedCipherSuiteFilter.INSTANCE)
-                    .applicationProtocolConfig(new ApplicationProtocolConfig(
-                            ApplicationProtocolConfig.Protocol.ALPN,
-                            ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
-                            ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
-                            ApplicationProtocolNames.HTTP_2,
-                            ApplicationProtocolNames.HTTP_1_1));
+            builder.applicationProtocolConfig(new ApplicationProtocolConfig(
+                    ApplicationProtocolConfig.Protocol.ALPN,
+                    ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
+                    ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
+                    ApplicationProtocolNames.HTTP_2,
+                    ApplicationProtocolNames.HTTP_1_1));
         }
         try {
             return builder.build();
@@ -90,14 +113,16 @@ public final class TlsContextFactory {
         TlsSettings effective = settings == null ? TlsSettings.disabled() : settings;
         SslContextBuilder builder = SslContextBuilder.forClient()
                 .sslProvider(resolveSslProvider())
-                .protocols(effective.protocols().toArray(String[]::new));
+                .protocols(effective.protocols().toArray(String[]::new))
+                .ciphers(PREFERRED_CIPHERS, SupportedCipherSuiteFilter.INSTANCE)
+                .sessionCacheSize(SESSION_CACHE_SIZE)
+                .sessionTimeout(SESSION_TIMEOUT_SECONDS);
         if (http2Alpn) {
-            builder.ciphers(Http2SecurityUtil.CIPHERS, SupportedCipherSuiteFilter.INSTANCE)
-                    .applicationProtocolConfig(new ApplicationProtocolConfig(
-                            ApplicationProtocolConfig.Protocol.ALPN,
-                            ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
-                            ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
-                            ApplicationProtocolNames.HTTP_2));
+            builder.applicationProtocolConfig(new ApplicationProtocolConfig(
+                    ApplicationProtocolConfig.Protocol.ALPN,
+                    ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
+                    ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
+                    ApplicationProtocolNames.HTTP_2));
         }
         if (effective.outboundInsecureSkipVerify()) {
             builder.trustManager(InsecureTrustManagerFactory.INSTANCE);

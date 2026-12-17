@@ -24,29 +24,51 @@ final class NettyRequestBackpressureHandler extends ChannelDuplexHandler {
             return;
         }
         if (upstream.isWritable()) {
-            setClientReadPaused(exchange, false);
+            if (exchange.clientReadPaused) {
+                setClientReadPaused(exchange, false);
+            }
             return;
         }
         setClientReadPaused(exchange, true);
-        upstream.eventLoop().execute(() -> {
-            if (exchange.done.get() || upstream.attr(NettyUpstreamClient.EXCHANGE).get() != exchange) {
-                return;
-            }
-            if (upstream.pipeline().get(HANDLER_NAME) == null) {
-                upstream.pipeline().addLast(HANDLER_NAME, new NettyRequestBackpressureHandler(exchange));
-            }
-            if (upstream.isWritable()) {
-                setClientReadPaused(exchange, false);
-                remove(exchange, upstream);
-            }
-        });
+        if (upstream.eventLoop().inEventLoop()) {
+            installIfStillUnwritable(exchange, upstream);
+            return;
+        }
+        upstream.eventLoop().execute(() -> installIfStillUnwritable(exchange, upstream));
     }
 
-    /** 交换结束时恢复客户端读取并卸下监听器。 */
+    /** 交换结束时恢复客户端读取并卸下监听器；未触发过背压时 O(1) 零分配直接返回。 */
     static void cleanup(NettyUpstreamExchange exchange) {
-        setClientReadPaused(exchange, false);
+        if (exchange.clientReadPaused) {
+            setClientReadPaused(exchange, false);
+        }
+        if (!exchange.requestBackpressureInstalled) {
+            return;
+        }
         Channel upstream = exchange.upstream;
+        if (upstream == null) {
+            exchange.requestBackpressureInstalled = false;
+            return;
+        }
+        if (upstream.eventLoop().inEventLoop()) {
+            remove(exchange, upstream);
+            return;
+        }
         upstream.eventLoop().execute(() -> remove(exchange, upstream));
+    }
+
+    private static void installIfStillUnwritable(NettyUpstreamExchange exchange, Channel upstream) {
+        if (exchange.done.get() || upstream.attr(NettyUpstreamClient.EXCHANGE).get() != exchange) {
+            return;
+        }
+        if (!exchange.requestBackpressureInstalled && upstream.pipeline().get(HANDLER_NAME) == null) {
+            exchange.requestBackpressureInstalled = true;
+            upstream.pipeline().addLast(HANDLER_NAME, new NettyRequestBackpressureHandler(exchange));
+        }
+        if (upstream.isWritable()) {
+            setClientReadPaused(exchange, false);
+            remove(exchange, upstream);
+        }
     }
 
     private static void setClientReadPaused(NettyUpstreamExchange exchange, boolean paused) {
@@ -59,10 +81,15 @@ final class NettyRequestBackpressureHandler extends ChannelDuplexHandler {
             return;
         }
         // 在客户端 EventLoop 上应用最新状态，避免旧任务覆盖新状态。
+        if (client.eventLoop().inEventLoop()) {
+            client.config().setAutoRead(!exchange.clientReadPaused);
+            return;
+        }
         client.eventLoop().execute(() -> client.config().setAutoRead(!exchange.clientReadPaused));
     }
 
     private static void remove(NettyUpstreamExchange exchange, Channel upstream) {
+        exchange.requestBackpressureInstalled = false;
         ChannelHandler handler = upstream.pipeline().get(HANDLER_NAME);
         if (handler != null) {
             upstream.pipeline().remove(handler);

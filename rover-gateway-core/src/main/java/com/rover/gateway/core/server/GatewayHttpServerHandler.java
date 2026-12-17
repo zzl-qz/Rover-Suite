@@ -28,9 +28,12 @@ import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -42,19 +45,21 @@ import lombok.extern.slf4j.Slf4j;
 public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
 
     /**
-     * 一条入站连接同时只跑一个请求。
-     * Handler 挂 biz 池时，pipeline 的第二个请求会进另一条业务线程，
-     * 两头一起 write 会把 body 拧在一起。
+     * 兜底连接占用属性（仅当单测直接对无 GatewayHttpServerHandler 的 Channel 调静态方法时使用）。
+     * 真实连接热路径全部走 Handler 实例字段，避免每请求扫描 channel.attr。
      */
     private static final AttributeKey<Boolean> CHANNEL_BUSY =
             AttributeKey.valueOf("rover.inbound.busy");
 
-    private static final AttributeKey<InboundExchange> INBOUND =
-            AttributeKey.valueOf("rover.inbound.exchange");
+    /** 抢占槽位到建立 InboundExchange 之间的过渡占位符。 */
+    private static final Object PROVISIONAL_SLOT = new Object();
 
-    /** 429 掉的那一下，后续 chunk 丢掉，别灌进上一个请求的管道。 */
-    private static final AttributeKey<Boolean> DRAIN =
-            AttributeKey.valueOf("rover.inbound.drain");
+    private static final AtomicReferenceFieldUpdater<GatewayHttpServerHandler, Object> SLOT_OWNER_UPDATER =
+            AtomicReferenceFieldUpdater.newUpdater(GatewayHttpServerHandler.class, Object.class, "slotOwner");
+
+    private static final AtomicReferenceFieldUpdater<GatewayHttpServerHandler, InboundExchange> INBOUND_UPDATER =
+            AtomicReferenceFieldUpdater.newUpdater(
+                    GatewayHttpServerHandler.class, InboundExchange.class, "activeInbound");
 
     private static final String HEALTHZ_PATH = "/healthz";
     private static final String READYZ_PATH = "/readyz";
@@ -67,6 +72,21 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     private final GatewayManageApi manageApi;
     private final int maxBodyBytes;
     private final int requestIdleTimeoutSeconds;
+    /** 连接级槽位归属（null=空闲，PROVISIONAL_SLOT=已占位，InboundExchange=当前在途请求）。 */
+    private volatile Object slotOwner;
+    /** 当前正在接收请求体的交换对象，按 CAS 精确匹配清理，杜绝误清下一笔请求。 */
+    private volatile InboundExchange activeInbound;
+    /** 429/503/413/探针已快速应答，后续残留 body chunk 直接丢弃。 */
+    private volatile boolean drain;
+    /** 当前请求是否已向客户端写出响应头（替代 channel.attr 扫描）。 */
+    private volatile boolean responseStarted;
+    /** 已写出响应头对应的状态码。 */
+    private volatile Integer responseStatus;
+    /** 连接级缓存的客户端 IP（每条连接仅解析一次 InetSocketAddress）。 */
+    private String cachedClientIp;
+    private boolean clientIpResolved;
+    /** 当前批读周期内是否收到过非末块 body chunk，用于 channelReadComplete 合并刷新半包超时。 */
+    private boolean sawNonLastBodyChunk;
     /** 连接级入站请求超时槽位缓存：同一条 Keep-Alive 连接热路径无需反复查 channel.attr。 */
     private InboundRequestStall.Watch stallWatch;
 
@@ -79,8 +99,13 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     public GatewayHttpServerHandler(GatewayRuntime runtime, boolean adminEnabled, int maxBodyBytes) {
+        this(runtime, adminEnabled ? new GatewayManageApi(runtime) : null, maxBodyBytes);
+    }
+
+    /** 复用 GatewayHttpServer 共享的 GatewayManageApi，避免每条连接 / H2 流重复构建。 */
+    GatewayHttpServerHandler(GatewayRuntime runtime, GatewayManageApi manageApi, int maxBodyBytes) {
         this.runtime = runtime;
-        this.manageApi = adminEnabled ? new GatewayManageApi(runtime) : null;
+        this.manageApi = manageApi;
         this.maxBodyBytes = maxBodyBytes;
         this.requestIdleTimeoutSeconds = runtime.getOptions().requestIdleTimeoutSeconds();
     }
@@ -117,6 +142,19 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     @Override
+    public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+        if (sawNonLastBodyChunk) {
+            sawNonLastBodyChunk = false;
+            armRequestStall(ctx.channel());
+        }
+        InboundExchange exchange = activeInbound;
+        if (exchange != null && !exchange.manage) {
+            exchange.body().flushSink();
+        }
+        super.channelReadComplete(ctx);
+    }
+
+    @Override
     public void channelActive(ChannelHandlerContext ctx) throws Exception {
         runtime.getMetricsRegistry().connectionOpened();
         super.channelActive(ctx);
@@ -124,11 +162,15 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-        InboundExchange exchange = ctx.channel().attr(INBOUND).getAndSet(null);
+        InboundExchange exchange = INBOUND_UPDATER.getAndSet(this, null);
         if (exchange != null) {
             exchange.body().abort();
-            releaseOccupy(ctx.channel());
         }
+        SLOT_OWNER_UPDATER.set(this, null);
+        sawNonLastBodyChunk = false;
+        drain = false;
+        responseStarted = false;
+        responseStatus = null;
         stallWatch = null;
         InboundRequestStall.unregister(ctx.channel());
         runtime.getMetricsRegistry().connectionClosed();
@@ -146,6 +188,51 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         ctx.close();
     }
 
+    /** 标记当前连接的响应头已开始写出（供 ProxyHeaderSupport 零 attr 扫描使用）。 */
+    public void markResponseStarted(int statusCode) {
+        this.responseStatus = statusCode;
+        this.responseStarted = true;
+    }
+
+    /** 当前连接是否已写出响应头。 */
+    public boolean isResponseStarted() {
+        return responseStarted;
+    }
+
+    /** 返回已写出响应头的状态码；未写出时为 null。 */
+    public Integer responseStatus() {
+        return responseStatus;
+    }
+
+    /** 清除响应已开始标记并返回旧值。 */
+    public boolean clearResponseStarted() {
+        this.responseStatus = null;
+        boolean previous = this.responseStarted;
+        this.responseStarted = false;
+        return previous;
+    }
+
+    /** 返回连接级缓存的客户端 IP，避免每请求重复解析 InetSocketAddress。 */
+    public String cachedClientIp(ChannelHandlerContext ctx) {
+        if (clientIpResolved) {
+            return cachedClientIp;
+        }
+        String resolved = resolveClientIp(ctx);
+        this.cachedClientIp = resolved;
+        this.clientIpResolved = true;
+        return resolved;
+    }
+
+    /** 在 EventLoop 刷出最终响应帧前释放当前活跃槽位，防止客户端立即发送下一笔 Keep-Alive 撞 429。 */
+    public void releaseActiveSlotBeforeFinalWrite(Channel channel) {
+        Object current = slotOwner;
+        if (current instanceof InboundExchange exchange) {
+            releaseExchangeSlot(channel, exchange);
+        } else if (current != null && SLOT_OWNER_UPDATER.compareAndSet(this, current, null)) {
+            cancelRequestStall(channel);
+        }
+    }
+
     static String rawPath(String uri) {
         return InboundResponseWriter.rawPath(uri);
     }
@@ -156,29 +243,99 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
 
     /** 占用连接槽位。 */
     static boolean tryOccupy(Channel channel) {
+        GatewayHttpServerHandler handler = handlerOf(channel);
+        if (handler != null) {
+            return handler.tryOccupyProvisional();
+        }
         return channel.attr(CHANNEL_BUSY).compareAndSet(null, Boolean.TRUE);
     }
 
     /** 释放连接槽位并取消请求级空闲超时。 */
     static void releaseOccupy(Channel channel) {
+        GatewayHttpServerHandler handler = handlerOf(channel);
+        if (handler != null) {
+            handler.releaseAnySlot(channel);
+            return;
+        }
         InboundRequestStall.cancel(channel);
         channel.attr(CHANNEL_BUSY).set(null);
     }
 
     /** 这根管子上还有单在跑。空闲回收看到 true 就别关。 */
     static boolean isOccupied(Channel channel) {
+        if (channel == null) {
+            return false;
+        }
+        GatewayHttpServerHandler handler = handlerOf(channel);
+        if (handler != null) {
+            return handler.isSlotOccupied();
+        }
         return Boolean.TRUE.equals(channel.attr(CHANNEL_BUSY).get());
+    }
+
+    boolean isSlotOccupied() {
+        return slotOwner != null;
+    }
+
+    private boolean tryOccupyProvisional() {
+        return SLOT_OWNER_UPDATER.compareAndSet(this, null, PROVISIONAL_SLOT);
+    }
+
+    private void bindExchangeSlot(InboundExchange exchange) {
+        INBOUND_UPDATER.set(this, exchange);
+        SLOT_OWNER_UPDATER.compareAndSet(this, PROVISIONAL_SLOT, exchange);
+    }
+
+    private void releaseProvisionalSlot(Channel channel) {
+        if (SLOT_OWNER_UPDATER.compareAndSet(this, PROVISIONAL_SLOT, null)) {
+            cancelRequestStall(channel);
+        }
+    }
+
+    private void releaseAnySlot(Channel channel) {
+        INBOUND_UPDATER.set(this, null);
+        SLOT_OWNER_UPDATER.set(this, null);
+        cancelRequestStall(channel);
+    }
+
+    /** 仅当槽位仍归属于 expectedExchange 时释放，杜绝异步延迟收尾误清下一笔 Keep-Alive 请求。 */
+    void releaseExchangeSlot(Channel channel, InboundExchange expectedExchange) {
+        if (expectedExchange == null) {
+            return;
+        }
+        INBOUND_UPDATER.compareAndSet(this, expectedExchange, null);
+        if (SLOT_OWNER_UPDATER.compareAndSet(this, expectedExchange, null)) {
+            cancelRequestStall(channel);
+        }
+    }
+
+    private static GatewayHttpServerHandler handlerOf(Channel channel) {
+        return channel == null ? null : channel.pipeline().get(GatewayHttpServerHandler.class);
+    }
+
+    private static String resolveClientIp(ChannelHandlerContext ctx) {
+        if (ctx == null || ctx.channel() == null) {
+            return null;
+        }
+        SocketAddress remote = ctx.channel().remoteAddress();
+        if (remote == null && ctx.channel().parent() != null) {
+            remote = ctx.channel().parent().remoteAddress();
+        }
+        if (remote instanceof InetSocketAddress inet) {
+            return inet.getAddress() == null ? inet.getHostString() : inet.getAddress().getHostAddress();
+        }
+        return null;
     }
 
     private void onHeaders(ChannelHandlerContext ctx, HttpRequest request) {
         String requestPath = rawPath(request.uri());
-        if (Boolean.TRUE.equals(ctx.channel().attr(DRAIN).get())) {
+        if (drain) {
             ReferenceCountUtil.release(request);
             return;
         }
 
         // 抢锁失败说明当前连接上已有未完成的 HTTP 请求
-        if (!tryOccupy(ctx.channel())) {
+        if (!tryOccupyProvisional()) {
             rejectPipelined(ctx, request, requestPath);
             return;
         }
@@ -196,7 +353,7 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         // 管理口请求：等完整 body 到达后再同步交给 GatewayManageApi
         if (requestPath.startsWith(GatewayManageApi.PREFIX)) {
             InboundExchange exchange = new InboundExchange(requestPath, request, true, maxBodyBytes);
-            ctx.channel().attr(INBOUND).set(exchange);
+            bindExchangeSlot(exchange);
             return;
         }
 
@@ -239,16 +396,17 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         response.headers().set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_JSON_UTF8);
         response.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
         response.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-store");
+        drain = true;
+        releaseProvisionalSlot(ctx.channel());
         ctx.writeAndFlush(response);
-        releaseOccupy(ctx.channel());
-        ctx.channel().attr(DRAIN).set(Boolean.TRUE);
     }
 
     private void rejectPipelined(ChannelHandlerContext ctx, HttpRequest request, String requestPath) {
         log.warn("Gateway reject pipelined request path={}, reason={}",
                 requestPath, HttpConstants.REJECT_CONNECTION_BUSY);
-        ctx.channel().attr(DRAIN).set(Boolean.TRUE);
-        runtime.getMetricsRegistry().recordEarlyRejection(429, HttpConstants.REJECT_CONNECTION_BUSY);
+        drain = true;
+        runtime.getMetricsRegistry().recordEarlyRejection(
+                HttpResponseStatus.TOO_MANY_REQUESTS.code(), HttpConstants.REJECT_CONNECTION_BUSY);
         InboundResponseWriter.writeText(
                 ctx,
                 HttpResponseStatus.TOO_MANY_REQUESTS,
@@ -262,17 +420,18 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         int used = runtime.inflightUsed();
         int max = runtime.maxInflight();
         runtime.getMetricsRegistry().recordReject(HttpConstants.REJECT_INFLIGHT_LIMIT);
-        runtime.getMetricsRegistry().recordEarlyRejection(503, HttpConstants.REJECT_INFLIGHT_LIMIT);
+        runtime.getMetricsRegistry().recordEarlyRejection(
+                HttpResponseStatus.SERVICE_UNAVAILABLE.code(), HttpConstants.REJECT_INFLIGHT_LIMIT);
         log.warn("Gateway overloaded, reject request path={}, reason={}, inflight={}/{}",
                 requestPath, HttpConstants.REJECT_INFLIGHT_LIMIT, used, max);
+        drain = true;
+        releaseProvisionalSlot(ctx.channel());
         InboundResponseWriter.writeText(
                 ctx,
                 HttpResponseStatus.SERVICE_UNAVAILABLE,
                 "Gateway is overloaded, please retry later",
                 false,
                 HttpConstants.REJECT_INFLIGHT_LIMIT);
-        releaseOccupy(ctx.channel());
-        ctx.channel().attr(DRAIN).set(Boolean.TRUE);
     }
 
     private void dispatchBusinessRequest(ChannelHandlerContext ctx, HttpRequest request, String requestPath) {
@@ -299,7 +458,8 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
         }
 
         InboundExchange exchange = new InboundExchange(requestPath, request, false, context);
-        ctx.channel().attr(INBOUND).set(exchange);
+        bindExchangeSlot(exchange);
+        context.setOnBeforeFinalWrite(() -> releaseExchangeSlot(ctx.channel(), exchange));
 
         boolean handedOff = false;
         try {
@@ -310,29 +470,28 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
                 chainFuture = CompletableFuture.failedFuture(err);
             }
             chainFuture.whenComplete((ignored, err) ->
-                    finishBusiness(ctx, context, requestPath, err, permitRelease));
+                    finishBusiness(ctx, context, exchange, requestPath, err, permitRelease));
             handedOff = true;
         } finally {
             if (!handedOff) {
                 context.getBodyPipe().abort();
-                clearInbound(ctx);
-                releaseOccupy(ctx.channel());
+                releaseExchangeSlot(ctx.channel(), exchange);
                 permitRelease.run();
             }
         }
     }
 
     private void onContent(ChannelHandlerContext ctx, HttpContent content) {
-        if (Boolean.TRUE.equals(ctx.channel().attr(DRAIN).get())) {
+        if (drain) {
             boolean last = content instanceof LastHttpContent;
             content.release();
             if (last) {
-                ctx.channel().attr(DRAIN).set(null);
+                drain = false;
             }
             return;
         }
 
-        InboundExchange exchange = ctx.channel().attr(INBOUND).get();
+        InboundExchange exchange = activeInbound;
         if (exchange == null) {
             content.release();
             return;
@@ -345,9 +504,10 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             return;
         }
         if (last) {
+            sawNonLastBodyChunk = false;
             cancelRequestStall(ctx.channel());
         } else {
-            armRequestStall(ctx.channel());
+            sawNonLastBodyChunk = true;
         }
         if (last && exchange.manage) {
             finishManage(ctx, exchange);
@@ -358,6 +518,7 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
     private void finishBusiness(
             ChannelHandlerContext ctx,
             GatewayRequestContext context,
+            InboundExchange exchange,
             String requestPath,
             Throwable err,
             Runnable permitRelease) {
@@ -370,8 +531,7 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             }
         } finally {
             context.getBodyPipe().abort();
-            clearInbound(ctx);
-            releaseOccupy(ctx.channel());
+            releaseExchangeSlot(ctx.channel(), exchange);
             runtime.getMetricsRegistry().requestFinished();
             try {
                 runtime.getMetricsRegistry().recordCompleted(context);
@@ -408,15 +568,16 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             InboundResponseWriter.writeText(
                     ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, "manage api error");
         } finally {
-            clearInbound(ctx);
-            releaseOccupy(ctx.channel());
+            exchange.body().abort();
+            releaseExchangeSlot(ctx.channel(), exchange);
         }
     }
 
     /** body 超限：413 写完关连接。pipe.abort 会拆已经转出去的上游，别让后端干等。 */
     private void rejectTooLarge(ChannelHandlerContext ctx, InboundExchange exchange) {
+        sawNonLastBodyChunk = false;
         cancelRequestStall(ctx.channel());
-        ctx.channel().attr(DRAIN).set(Boolean.TRUE);
+        drain = true;
         if (exchange.context != null && !exchange.context.isCompleted()) {
             exchange.context.writeText(
                     HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -452,13 +613,6 @@ public class GatewayHttpServerHandler extends ChannelInboundHandlerAdapter {
             return;
         }
         InboundRequestStall.cancel(channel);
-    }
-
-    private void clearInbound(ChannelHandlerContext ctx) {
-        InboundExchange exchange = ctx.channel().attr(INBOUND).getAndSet(null);
-        if (exchange != null) {
-            exchange.body().abort();
-        }
     }
 
     private static final class InboundExchange {

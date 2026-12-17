@@ -20,6 +20,8 @@ public class AccessLogFilter implements Filter {
     /** 尽量靠前执行，保证大部分请求都能打到访问日志。 */
     public static final int ORDER = Integer.MIN_VALUE + 100;
 
+    private static final long NANOS_PER_MILLI = 1_000_000L;
+
     /** @return 过滤器名称 */
     @Override
     public String getName() {
@@ -34,16 +36,19 @@ public class AccessLogFilter implements Filter {
 
     /**
      * 请求结束后打一条完成日志（debug）。
-     * 排障时把 logger 调到 DEBUG，或保持默认 INFO 则热路径静默。
+     * 排障时把 logger 调到 DEBUG，或保持默认 INFO 则热路径静默并跳过多余 Future 阶段。
      */
     @Override
     public CompletableFuture<Void> doFilter(RequestContext context, FilterChain chain) {
+        if (!log.isDebugEnabled()) {
+            return chain.doFilter(context);
+        }
         GatewayRequestContext gatewayContext = (GatewayRequestContext) context;
         return chain.doFilter(context).whenComplete((ignored, err) -> {
             if (!log.isDebugEnabled()) {
                 return;
             }
-            long costMillis = (System.nanoTime() - gatewayContext.getStartNanos()) / 1_000_000;
+            long costMillis = (System.nanoTime() - gatewayContext.getStartNanos()) / NANOS_PER_MILLI;
             log.debug("{}", formatAccessLog(gatewayContext, costMillis));
         });
     }

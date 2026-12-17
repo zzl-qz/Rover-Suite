@@ -15,6 +15,7 @@ import com.rover.gateway.core.discovery.DiscoverySettings;
 import com.rover.gateway.core.discovery.ServiceDiscoveryLoader;
 import com.rover.gateway.core.filter.FilterSettings;
 import com.rover.gateway.core.health.HealthCheckSettings;
+import com.rover.gateway.core.manage.GatewayManageApi;
 import com.rover.gateway.core.proxy.HttpProxyClient;
 import com.rover.gateway.core.route.RouteConfig;
 import com.rover.gateway.core.route.RouteOverlayStore;
@@ -25,13 +26,17 @@ import com.rover.gateway.core.tls.SniCertRegistry;
 import com.rover.gateway.core.tls.TlsSettings;
 import com.rover.gateway.core.trace.OtlpSettings;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.AdaptiveRecvByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpServerKeepAliveHandler;
+import io.netty.handler.ssl.SslContext;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
@@ -61,6 +66,17 @@ public class GatewayHttpServer {
     /** 自动推断 Worker EventLoop 线程数的上下限：避免高核数机器按 Netty 默认 2*CPU 过度抢占。 */
     static final int MIN_AUTO_WORKER_THREADS = 2;
     static final int MAX_AUTO_WORKER_THREADS = 16;
+
+    /** TCP / HTTP 入站高性能网络参数常量（避免魔法数字）。 */
+    static final int SERVER_SO_BACKLOG = 4096;
+    static final int HTTP_MAX_INITIAL_LINE_LENGTH = 4096;
+    static final int HTTP_MAX_HEADER_SIZE = 8192;
+    static final int HTTP_MAX_CHUNK_SIZE = 65_536;
+    static final int RECV_BUF_MIN_BYTES = 2048;
+    static final int RECV_BUF_INITIAL_BYTES = 16_384;
+    static final int RECV_BUF_MAX_BYTES = 65_536;
+    static final int WRITE_WATER_MARK_LOW_BYTES = 64 * 1024;
+    static final int WRITE_WATER_MARK_HIGH_BYTES = 256 * 1024;
 
     /** 监听端口。 */
     @Getter
@@ -93,6 +109,9 @@ public class GatewayHttpServer {
     /** 网关运行时可变状态，含路由、过滤器链、配置管理。 */
     @Getter
     private final GatewayRuntime runtime;
+
+    /** 服务端级共享管理口 API 实例，避免每条 TCP 连接 / HTTP/2 流重复创建。 */
+    private final GatewayManageApi manageApi;
 
     /** 入站多域名 SNI 证书注册表；未启用入站 TLS 时为 null（零开销明文管道）。 */
     private final SniCertRegistry sniCertRegistry;
@@ -329,6 +348,7 @@ public class GatewayHttpServer {
         configManager.getApplier().bind(runtime);
         // 把 overlay/当前值真正打进运行时（超时、过滤器、LB 与已装配插件）。
         configManager.reapplyAll();
+        this.manageApi = this.adminEnabled ? new GatewayManageApi(this.runtime) : null;
     }
 
     /**
@@ -401,6 +421,14 @@ public class GatewayHttpServer {
             ServerBootstrap bootstrap = new ServerBootstrap();
             bootstrap.group(bossGroup, workerGroup)
                     .channel(io.serverChannelClass())
+                    .option(ChannelOption.SO_BACKLOG, SERVER_SO_BACKLOG)
+                    .option(ChannelOption.SO_REUSEADDR, true)
+                    .childOption(ChannelOption.TCP_NODELAY, true)
+                    .childOption(ChannelOption.SO_KEEPALIVE, true)
+                    .childOption(ChannelOption.RCVBUF_ALLOCATOR, new AdaptiveRecvByteBufAllocator(
+                            RECV_BUF_MIN_BYTES, RECV_BUF_INITIAL_BYTES, RECV_BUF_MAX_BYTES))
+                    .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(
+                            WRITE_WATER_MARK_LOW_BYTES, WRITE_WATER_MARK_HIGH_BYTES))
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel ch) {
@@ -463,31 +491,40 @@ public class GatewayHttpServer {
                     this::configureHttp2StreamPipeline));
             return;
         }
-        ch.pipeline()
-                .addLast("sni", sniCertRegistry.newSniHandler())
-                .addLast("alpn", new GatewayAlpnHandler(
-                        pipeline -> configureHttp1Pipeline(pipeline, inboundIdleSeconds),
-                        this::configureHttp2StreamPipeline));
+        if (sniCertRegistry.currentSettings().sniCerts().isEmpty()) {
+            SslContext defaultSslContext = sniCertRegistry.mapping().map(null);
+            ch.pipeline().addLast("ssl", defaultSslContext.newHandler(ch.alloc()));
+        } else {
+            ch.pipeline().addLast("sni", sniCertRegistry.newSniHandler());
+        }
+        ch.pipeline().addLast("alpn", new GatewayAlpnHandler(
+                pipeline -> configureHttp1Pipeline(pipeline, inboundIdleSeconds),
+                this::configureHttp2StreamPipeline));
     }
 
     private void configureHttp1Pipeline(ChannelPipeline pipeline, int inboundIdleSeconds) {
-        pipeline.addLast(new HttpServerCodec())
+        pipeline.addLast(new HttpServerCodec(
+                        HTTP_MAX_INITIAL_LINE_LENGTH, HTTP_MAX_HEADER_SIZE, HTTP_MAX_CHUNK_SIZE))
                 .addLast(new IdleStateHandler(inboundIdleSeconds, 0, 0, TimeUnit.SECONDS))
                 .addLast("inboundIdleCloser", new InboundIdleCloser())
-                .addLast(new HttpServerKeepAliveHandler())
-                .addLast(new CorsHandler(corsSettings));
+                .addLast(new HttpServerKeepAliveHandler());
+        if (corsSettings.isEnabled()) {
+            pipeline.addLast(new CorsHandler(corsSettings));
+        }
         addBusinessHandler(pipeline);
     }
 
     private void configureHttp2StreamPipeline(Channel streamChannel) {
         ChannelPipeline pipeline = streamChannel.pipeline();
-        pipeline.addLast(new CorsHandler(corsSettings));
+        if (corsSettings.isEnabled()) {
+            pipeline.addLast(new CorsHandler(corsSettings));
+        }
         addBusinessHandler(pipeline);
     }
 
     private void addBusinessHandler(ChannelPipeline pipeline) {
         GatewayHttpServerHandler handler = new GatewayHttpServerHandler(
-                runtime, adminEnabled, maxContentLengthBytes);
+                runtime, manageApi, maxContentLengthBytes);
         if (dispatchOnEventLoop) {
             // 轻路径：别再 hop 到 biz 池。插件禁止阻塞 EventLoop。
             pipeline.addLast(handler);

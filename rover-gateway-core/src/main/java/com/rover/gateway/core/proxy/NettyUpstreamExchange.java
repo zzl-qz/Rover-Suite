@@ -39,9 +39,15 @@ final class NettyUpstreamExchange {
     volatile LongLivedRegistry.Registration registration;
     int received;
     /** 自上次 flush 以来压进上游出站缓冲的请求体字节数。 */
-    int pendingRequestBytes;
+    volatile int pendingRequestBytes;
+    /** 是否已经向上游写出了末块请求（用于避免 startOutbound 在已完整写出后多余 flush）。 */
+    volatile boolean lastRequestWritten;
+    /** 响应侧是否有待在 channelReadComplete 合并 flush 的未刷出帧。 */
+    boolean pendingResponseFlush;
     /** 是否因上游不可写而暂停了客户端读取。 */
     volatile boolean clientReadPaused;
+    /** 是否实际安装了请求体反压 Handler；未安装时 cleanup O(1) 零分配直接返回。 */
+    volatile boolean requestBackpressureInstalled;
 
     NettyUpstreamExchange(
             ChannelHandlerContext clientCtx,
