@@ -9,40 +9,41 @@
     "views": [
       {
         "id": "http-traffic",
-        "label": "请求与发现",
+        "label": "全协议请求与发现",
         "focus": [
           "http_client",
           "gateway",
           "upstream",
           "providers",
           "nameserver",
-          "discovery"
+          "discovery",
+          "nacos_adapter"
         ],
-        "note": "业务请求只读取 Gateway 本地实例缓存；服务提供方注册到 Nameserver，推送与查询对账维护缓存。"
+        "note": "业务请求经 Epoll + BoringSSL/mTLS + Radix 路由与 18 编译态插件直达上游；Nameserver 推送与 K8s Watch 维护本地缓存。"
       },
       {
         "id": "metrics-diagnostics",
-        "label": "完整指标诊断",
+        "label": "完整指标与日志诊断",
         "focus": [
           "operator_console",
           "admin_api",
           "gateway",
           "record_store"
         ],
-        "note": "Admin 展示 live 与 full 快照，包含全局 P99、路由版本、实例与累计拒绝/重试；遥测采集另存历史证据。"
+        "note": "Admin 展示 live 与 full 快照，含全局 P99、路由版本、实例与累计拒绝/重试；遥测与审计统一落入 SQLite/MySQL/PG。"
       },
       {
-        "id": "agent-approval",
-        "label": "调查与人工审批",
+        "id": "cluster-ha-sync",
+        "label": "HA 租约与多节点同步",
         "focus": [
           "operator_console",
           "admin_api",
-          "ops_agent",
-          "model_service",
+          "ha_lease",
+          "cluster_sync_bus",
           "record_store",
           "gateway"
         ],
-        "note": "Agent 查询事实并登记待审批权重变更；人工批准后由确定性执行器预检、提交和回读，可补偿回滚。"
+        "note": "多副本 Admin 通过 DB 租约与 fencingToken 防止脑裂；Gateway 通过 Redis Pub/Sub 或 PG LISTEN/NOTIFY 百毫秒同步路由与 18 插件。"
       }
     ],
     "viewBox": [
@@ -54,8 +55,8 @@
     {
       "id": "nacos_adapter",
       "type": "external",
-      "label": "Nacos（可选）",
-      "sublabel": "服务发现适配器",
+      "label": "Nacos / K8s Watch（可选）",
+      "sublabel": "Nacos 适配器 · Ingress/HTTPRoute",
       "pos": [
         50,
         95
@@ -97,7 +98,7 @@
       "id": "providers",
       "type": "external",
       "label": "服务提供方",
-      "sublabel": "Java Starter / 跨语言 Registrar",
+      "sublabel": "Java Starter / 跨语言 HTTP SDK",
       "pos": [
         1050,
         95
@@ -111,7 +112,7 @@
       "id": "http_client",
       "type": "external",
       "label": "业务客户端",
-      "sublabel": "HTTP 请求",
+      "sublabel": "HTTP/1.1 · TLS · h2/h2c · gRPC · WS",
       "pos": [
         50,
         345
@@ -125,7 +126,7 @@
       "id": "gateway",
       "type": "backend",
       "label": "Rover-Gateway",
-      "sublabel": "保护 / 路由 / 加权版本 / 代理",
+      "sublabel": "Epoll · BoringSSL/mTLS · Radix · 18 插件",
       "pos": [
         380,
         345
@@ -139,7 +140,7 @@
       "id": "upstream",
       "type": "backend",
       "label": "业务服务实例",
-      "sublabel": "按 targets / group 选择版本",
+      "sublabel": "targets 灰度 · 主动探活 · H2/gRPC",
       "pos": [
         1050,
         345
@@ -152,8 +153,8 @@
     {
       "id": "operator_console",
       "type": "frontend",
-      "label": "Admin 控制台",
-      "sublabel": "指标诊断 / Agent / 人工审批",
+      "label": "Admin 控制台 / roverctl",
+      "sublabel": "指标诊断 · 路由与 18 插件编排",
       "pos": [
         50,
         640
@@ -166,8 +167,8 @@
     {
       "id": "admin_api",
       "type": "backend",
-      "label": "Admin API / 审批执行",
-      "sublabel": "聚合 / 遥测 / 预检与回读",
+      "label": "Admin API / 控制面",
+      "sublabel": "聚合 · RBAC · 遥测 · 乐观锁变更",
       "pos": [
         380,
         640
@@ -178,10 +179,10 @@
       ]
     },
     {
-      "id": "ops_agent",
+      "id": "ha_lease",
       "type": "backend",
-      "label": "Ops Agent",
-      "sublabel": "只读调查 / 登记待审批变更",
+      "label": "HA 租约 & 18 插件控制面",
+      "sublabel": "DB Lease 主备选主 · 模板热更新",
       "pos": [
         710,
         640
@@ -192,10 +193,10 @@
       ]
     },
     {
-      "id": "model_service",
+      "id": "cluster_sync_bus",
       "type": "external",
-      "label": "模型服务（可选配置）",
-      "sublabel": "DeepSeek / GLM / 自定义",
+      "label": "集群同步 & 外部扩展（可选）",
+      "sublabel": "Redis Pub/Sub · PG NOTIFY · ext-runners",
       "pos": [
         1050,
         640
@@ -208,8 +209,8 @@
     {
       "id": "record_store",
       "type": "database",
-      "label": "本地记录库（H2）",
-      "sublabel": "会话 / 证据 / 变更 / 遥测",
+      "label": "统一多库存储（SQLite/MySQL/PG）",
+      "sublabel": "路由事务 · 审计 · 遥测 · HA 租约",
       "pos": [
         710,
         860
@@ -218,7 +219,7 @@
         220,
         68
       ],
-      "tag": "配置路径后持久化"
+      "tag": "默认嵌入式 SQLite，零改码切外置库"
     }
   ],
   "boundaries": [
@@ -236,7 +237,7 @@
       "label": "Admin 进程（可选）",
       "wraps": [
         "admin_api",
-        "ops_agent"
+        "ha_lease"
       ],
       "pad": 24
     }
@@ -246,14 +247,14 @@
       "id": "traffic-entry",
       "from": "http_client",
       "to": "gateway",
-      "label": "HTTP",
+      "label": "HTTPS / h2 / gRPC",
       "variant": "emphasis"
     },
     {
       "id": "traffic-proxy",
       "from": "gateway",
       "to": "upstream",
-      "label": "HTTP 反向代理",
+      "label": "Epoll / BoringSSL / H2 代理",
       "variant": "emphasis"
     },
     {
@@ -280,10 +281,10 @@
       ]
     },
     {
-      "id": "nacos-snapshot",
+      "id": "k8s-nacos-sync",
       "from": "nacos_adapter",
       "to": "discovery",
-      "label": "事件快照",
+      "label": "事件快照 / K8s Watch",
       "variant": "dashed"
     },
     {
@@ -300,13 +301,13 @@
       "id": "operator-actions",
       "from": "operator_console",
       "to": "admin_api",
-      "label": "诊断 / 审批"
+      "label": "诊断 / 编排 / 变更"
     },
     {
       "id": "gateway-management",
       "from": "admin_api",
       "to": "gateway",
-      "label": "快照 / 批准后调权重",
+      "label": "快照 / 乐观锁热更新",
       "variant": "security",
       "labelAt": [
         490,
@@ -314,16 +315,16 @@
       ]
     },
     {
-      "id": "agent-session",
+      "id": "ha-plugin-control",
       "from": "admin_api",
-      "to": "ops_agent",
-      "label": "会话 / 调查"
+      "to": "ha_lease",
+      "label": "选主 / 插件编排"
     },
     {
-      "id": "agent-registry-read",
-      "from": "ops_agent",
+      "id": "control-registry-read",
+      "from": "ha_lease",
       "to": "nameserver",
-      "label": "只读注册信息",
+      "label": "只读注册快照",
       "variant": "dashed",
       "via": [
         [
@@ -345,16 +346,16 @@
       ]
     },
     {
-      "id": "model-call",
-      "from": "ops_agent",
-      "to": "model_service",
-      "label": "模型调用"
+      "id": "cluster-sync-dispatch",
+      "from": "ha_lease",
+      "to": "cluster_sync_bus",
+      "label": "Redis/PG 同步"
     },
     {
-      "id": "agent-records",
-      "from": "ops_agent",
+      "id": "lease-persistence",
+      "from": "ha_lease",
       "to": "record_store",
-      "label": "会话 / 证据 / 提议",
+      "label": "HA 租约 / fencingToken",
       "labelAt": [
         820,
         782
@@ -364,32 +365,32 @@
       "id": "admin-records",
       "from": "admin_api",
       "to": "record_store",
-      "label": "遥测 / 变更记录"
+      "label": "遥测 / 审计 / 账号"
     }
   ],
   "cards": [
     {
       "dot": "emerald",
-      "title": "完整指标",
+      "title": "全协议数据面",
       "items": [
-        "全局 P95/P99；版本与实例展示 P95",
-        "窗口请求与累计拒绝 / 重试分开读取"
+        "Netty Epoll + 原生 BoringSSL/mTLS + 端到端 HTTP/2 & gRPC",
+        "Radix O(L) 路由 + 18 编译态插件 + 零分配热路径"
       ]
     },
     {
       "dot": "amber",
-      "title": "受控变更",
+      "title": "受控热更新与 HA",
       "items": [
-        "Agent 只提议版本权重，人工批准后预检 → 提交 → 回读",
-        "结果未知按原 operationId 确认；成功后可补偿回滚"
+        "路由与插件乐观锁（revision）原子生效，幂等回执可回滚",
+        "Admin DB 主备租约（fencingToken）+ Redis/PG 多节点实时同步"
       ]
     },
     {
       "dot": "violet",
-      "title": "运行与存储",
+      "title": "运行隔离与多库存储",
       "items": [
-        "Admin / Agent 不进入请求转发热路径",
-        "Nameserver 注册表在内存；Admin 记录库可持久化"
+        "Admin 控制面与 roverctl 严格旁路，不进入请求转发热路径",
+        "Nameserver 纯内存软状态；Gateway/Admin 默认 SQLite，可切 MySQL/PG"
       ]
     }
   ]

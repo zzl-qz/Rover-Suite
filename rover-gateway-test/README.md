@@ -34,13 +34,13 @@ cp rover-nameserver-bootstrap/src/main/resources/rover-nameserver.yml config/rov
 终端 1 —— Nameserver：
 
 ```bash
-java -jar rover-nameserver-bootstrap/target/rover-nameserver-bootstrap-1.0.0-SNAPSHOT.jar
+java -jar rover-nameserver-bootstrap/target/app.jar
 ```
 
 终端 2 —— Gateway：
 
 ```bash
-java -jar rover-gateway-bootstrap/target/rover-gateway-bootstrap-1.0.0-SNAPSHOT.jar
+java -jar rover-gateway-bootstrap/target/app.jar
 ```
 
 ## 3. 启动一个或多个 backend
@@ -48,15 +48,15 @@ java -jar rover-gateway-bootstrap/target/rover-gateway-bootstrap-1.0.0-SNAPSHOT.
 单实例：
 
 ```bash
-java -jar rover-gateway-test/backend/target/rover-demo-1.0.0-SNAPSHOT.jar
+java -jar rover-gateway-test/backend/target/app.jar
 ```
 
 多实例负载均衡验证（每条命令使用独立终端）：
 
 ```bash
-java -jar rover-gateway-test/backend/target/rover-demo-1.0.0-SNAPSHOT.jar --server.port=8081
-java -jar rover-gateway-test/backend/target/rover-demo-1.0.0-SNAPSHOT.jar --server.port=8082
-java -jar rover-gateway-test/backend/target/rover-demo-1.0.0-SNAPSHOT.jar --server.port=8083
+java -jar rover-gateway-test/backend/target/app.jar --server.port=8081
+java -jar rover-gateway-test/backend/target/app.jar --server.port=8082
+java -jar rover-gateway-test/backend/target/app.jar --server.port=8083
 ```
 
 Starter 在每个 Web Server ready 后将实际端口注册到 `127.0.0.1:8888`。这组地址只适合所有进程都在本机的测试环境。

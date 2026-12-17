@@ -4,7 +4,7 @@
 
 Rover Gateway 提供 **3 类进程内可插拔 Java 扩展点** 与 **1 套跨语言外部插件 Runner**：
 
-1. **路由级插件（首选：`RoutePluginFactory` SPI）**：按路由声明式挂载，内置 **12 个预编译插件**（`mock-response`、`ip-restriction`、`waf`、`cors`、`fault-injection`、`key-auth`、`jwt-auth`、`ext-plugin-pre-req`、`rate-limit`、`header-rewrite`、`response-rewrite`、`traffic-mirror`），支持 `pluginConfigs` 模板复用、Admin 可视化编排以及 `/_manage/routes/plugins` 原子热更新与回滚；业务自定义插件同样可以通过 `plugins/` 外挂 JAR SPI 或 Java 编程注册接入。详见 [路由级插件使用指南](./ROUTE_PLUGINS.zh-CN.md)。
+1. **路由级插件（首选：`RoutePluginFactory` SPI）**：按路由声明式挂载，内置 **18 个预编译插件**（`access-log`、`mock-response`、`proxy-cache`、`ip-restriction`、`request-validation`、`waf`、`cors`、`circuit-breaker`、`fault-injection`、`key-auth`、`jwt-auth`、`ext-plugin-pre-req`、`rate-limit`、`grpc-transcode`、`header-rewrite`、`response-rewrite`、`response-compress`、`traffic-mirror`），支持 `pluginConfigs` 模板复用、Admin 可视化编排以及 `/_manage/routes/plugins` 原子热更新与回滚；业务自定义插件同样可以通过 `plugins/` 外挂 JAR SPI 或 Java 编程注册接入。详见 [路由级插件使用指南](./ROUTE_PLUGINS.zh-CN.md)。
 2. **全局 `Filter` 插件（`Filter` SPI）**：作用于全局四段式过滤器链，适合跨路由的底层统一拦截或与 `ConfigurablePlugin` 配合动态调参。
 3. **负载均衡策略插件（`LoadBalancer` SPI）**：作为 `UpstreamSelectFilter` / `ProxyForwardFilter` 共享 `UpstreamSelector` 的策略插槽，从候选健康实例中选择上游。
 4. **跨语言外部插件 Runner（`ext-plugin-pre-req`，RVRP v1）**：无需编写 Java 代码，通过二进制帧协议（支持 Rust 与 Python 的 UDS / TCP）将路由请求上下文交由独立外部进程处理，源码与快速上手见 [`ext-runners/README.md`](../ext-runners/README.md)。
@@ -27,7 +27,7 @@ Rover Gateway 提供 **3 类进程内可插拔 Java 扩展点** 与 **1 套跨�
 ```text
 AccessLogFilter (MIN+100) → MetricsFilter (MIN+200)
   → 1.   RouteMatchFilter (MIN+250)       路由匹配前置，挂上 RouteConfig
-  → 1.5  RoutePluginFilter (MIN+275)      按路由执行预编译 RoutePlugin 链（含内置 12 插件与自定义 SPI / ext-plugin-pre-req）
+  → 1.5  RoutePluginFilter (MIN+275)      按路由执行预编译 RoutePlugin 链（含内置 18 插件与自定义 SPI / ext-plugin-pre-req）
   → 2.   RateLimitFilter / 外部 Filter (MIN+300~)  全局治理与用户 Filter 插件（命中路由级 rate-limit 时跳过全局限流）
   → 3.   UpstreamSelectFilter (MAX-100)   灰度版本 + 服务发现 + 隔离/熔断 + LoadBalancer 选点
   → 4.   ProxyForwardFilter (MAX)         流式转发 + 失败换台重试 + 响应头改写
@@ -37,7 +37,7 @@ AccessLogFilter (MIN+100) → MetricsFilter (MIN+200)
 
 ### 路由级插件 vs 全局 Filter 如何选择
 
-- **日常业务治理（鉴权、WAF、限流、IP 限制、CORS、请求/响应改写、Mock、故障注入、流量镜像）**：优先直接使用内置 12 个路由级插件，或编写 `RoutePluginFactory` SPI 插件。它只在配置了该插件的路由上执行，支持 `pluginConfigs` 模板复用、`_priority` 调整、`_disabled` 一键止血以及 `/_manage/routes/plugins` 原子热更新。
+- **日常业务治理（鉴权、WAF、本地/Redis 限流、代理缓存、流式压缩、入参校验、路由熔断、gRPC 转码、异步访问日志、IP 限制、CORS、请求/响应改写、Mock、故障注入、流量镜像）**：优先直接使用内置 **18 个路由级插件**，或编写 `RoutePluginFactory` SPI 插件。它只在配置了该插件的路由上执行，支持 `pluginConfigs` 模板复用、`_priority` 调整、`_disabled` 一键止血以及 `/_manage/routes/plugins` 原子热更新。
 - **跨语言团队（Rust / Python / Go / C++）**：直接使用 `ext-plugin-pre-req` + [`ext-runners/`](../ext-runners/README.md)（RVRP v1 二进制协议），零 Java 代码即可编写路由前置插件，且支持 `allowDegradation: true` 故障降级。
 - **全局横切能力（对全网关生效的统一上下文、自定义审计或配合 `ConfigurablePlugin` 热调参）**：实现全局 `Filter` SPI。
 
@@ -80,7 +80,7 @@ SPI 更省事，但登记的 Filter 都会被加载。显式类名更灵活，�
 
 ### 路由级插件 `RoutePluginFactory` 示例（首选）
 
-`RoutePluginFactory` 在启动或路由热更新时把路由配置预编译为不可变的 `RoutePlugin` 实例，避免热路径重复解析配置。完整 12 个内置插件、YAML `pluginConfigs` 模板与管理口热更新示例见 [路由级插件使用指南](./ROUTE_PLUGINS.zh-CN.md)。
+`RoutePluginFactory` 在启动或路由热更新时把路由配置预编译为不可变的 `RoutePlugin` 实例，避免热路径重复解析配置。完整 18 个内置插件、YAML `pluginConfigs` 模板与管理口热更新示例见 [路由级插件使用指南](./ROUTE_PLUGINS.zh-CN.md)。
 
 ```java
 package com.example.rover;

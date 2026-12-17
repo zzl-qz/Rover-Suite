@@ -183,7 +183,7 @@ routes:
 | `requestTimeoutMillis` | 可选单路由上游请求 / WebSocket 握手超时（`1..3600000` ms），未配置时沿用全局 `proxy.requestTimeoutMillis` |
 | `streamIdleTimeoutSeconds` | 可选单路由 SSE/WS 无数据空闲超时（`0` 表示不限，上限 `86400` s），未配置时沿用全局 `proxy.streamIdleTimeoutSeconds` |
 | `pluginConfigId` | 可选引用的命名插件模板 ID（定义在 `rover.gateway.pluginConfigs` 中） |
-| `plugins` | 可选路由级插件映射（12 个内置插件或自定义 `RoutePluginFactory` SPI / `ext-plugin-pre-req`，同插件名覆写模板配置）；详见[路由级插件指南](./ROUTE_PLUGINS.zh-CN.md) |
+| `plugins` | 可选路由级插件映射（**18 个内置插件**或自定义 `RoutePluginFactory` SPI / `ext-plugin-pre-req`，同插件名覆写模板配置）；详见[路由级插件指南](./ROUTE_PLUGINS.zh-CN.md) |
 
 一条路由二选一：写 `targets` 走注册中心，或写 `targetUrl`/`targetUrls` 走静态地址，不能写在同一条上。旧的扁平
 `serviceName` / `group` 字段已删除。动态模式下可以混这两种路由，但不能混在同一条上。同一条路由的所有 target

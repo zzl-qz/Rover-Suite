@@ -41,3 +41,5 @@ rule_files:
 1. 打开 Grafana -> **Dashboards** -> **New** -> **Import**；
 2. 上传 `deploy/observability/grafana-dashboard-rover-gateway.json`；
 3. 选择目标 Prometheus 数据源后点击 **Import**，即可按 `Instance` 与 `Route` 维度筛选观测。
+
+> Kubernetes 一键部署请参考 [`../helm/README.md`](../helm/README.md)，单机/内网生产配置模板见 [`../production/README.md`](../production/README.md)。

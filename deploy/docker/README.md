@@ -36,7 +36,7 @@ docker compose down
 | 线程与日志 | 默认 `workerThreads=0`、`INFO` 日志 | Linux 容器自动激活 Netty Epoll，`workerThreads=0` 按容器 CPU 配额自动收敛 `[2, 16]`；默认 `logback.xml` 根级别 `INFO`（`-Drover.log.level=INFO`） |
 | CORS / HTTP API | 便于本机调试全部开启 | 按需开启，无需求则关；管理口与 Admin 勿暴露公网 |
 
-**勿把本演示配置直接用于公网。** 生产部署请参考 [`../production/README.md`](../production/README.md) 与 [`docs-public/production-deployment.zh-CN.md`](../../docs-public/production-deployment.zh-CN.md)。
+**勿把本演示配置直接用于公网。** 生产部署请参考 [`../production/README.md`](../production/README.md)、Kubernetes [`../helm/README.md`](../helm/README.md)、监控大盘 [`../observability/README.md`](../observability/README.md) 与 [`docs-public/production-deployment.zh-CN.md`](../../docs-public/production-deployment.zh-CN.md)。
 
 ## 本机验收脚本
 
@@ -72,12 +72,12 @@ docker compose down
 
 ## 容器限额压测与实测容量参考
 
-### 1. Docker 4C/4G & 2C/2G 独占压测参考（Phase 2 实测）
+### 1. Docker 4C/4G & 2C/2G 独占压测参考（Wave 2 & Phase 3 实测）
 
-在 Linux 容器（Netty Epoll、`workerThreads` 自动收敛、默认 `INFO` 日志）下，Gateway 实测容量参考（3 轮中位数，完整数据与调优参数见 [`docs-public/PERFORMANCE_BENCHMARK.zh-CN.md`](../../docs-public/PERFORMANCE_BENCHMARK.zh-CN.md)）：
+在 Linux 容器（Netty Epoll + 原生 BoringSSL、`workerThreads` 自动收敛、默认 `INFO` 日志）下，Gateway 实测容量参考（3 轮中位数，完整数据与调优参数见 [`docs-public/PERFORMANCE_BENCHMARK.zh-CN.md`](../../docs-public/PERFORMANCE_BENCHMARK.zh-CN.md)）：
 
-- **2C/2G（`-Xms512m -Xmx512m`）**：0 插件 HTTP 透传（`hey c=50`）达 **37.9k ~ 41.9k QPS**（P50 `0.80 ms`），稳态容器 RSS **~624 MiB**；
-- **4C/4G（`-Xms1g -Xmx1g`）**：0~7 插件 HTTP 链 **46.8k ~ 56.7k QPS**、原生入站 TLS **38.3k QPS**、端到端 `h2c://` **37.4k QPS**、端到端 `grpc://` **33.9k QPS**、1 MB 流式 GET **6.87 GB/s**（直连保留率 `88.1%`），稳态容器 RSS **~1.17 ~ 1.25 GiB**。
+- **2C/2G（`-Xms512m -Xmx512m`）**：0 插件 HTTP 透传（`c=50`）最高 **49.5k QPS**（`hey` 15s 稳态 `35.6k @ 105% CPU`，P50 `0.61–0.80 ms`），稳态容器 RSS **~624 MiB**；
+- **4C/4G（`-Xms1g -Xmx1g`）**：0 插件直通 **59.6k QPS**、7+1 插件 WAF+JWT+W3C 链 **50.9k ~ 54.4k QPS**、原生 BoringSSL TLS 1.3 Keep-Alive **43.1k ~ 46.0k QPS**（全握手 **4,247.5 hs/s**，`+87.1%`）、端到端 `h2c://` **55.4k QPS**、端到端 `grpc://` **49.8k QPS**、1 MB 流式 GET **6.50 GiB/s**（同机对比 Nginx 带宽 `+90.3%`），稳态容器 RSS **~1.17 ~ 1.25 GiB**。
 
 ### 2. 小团队限额 Compose 脚本（无 Admin）
 

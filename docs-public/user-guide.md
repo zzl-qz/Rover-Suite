@@ -198,7 +198,7 @@ routes:
 | `requestTimeoutMillis` | Optional per-route upstream request / WebSocket handshake timeout (`1..3600000` ms); defaults to global `proxy.requestTimeoutMillis` |
 | `streamIdleTimeoutSeconds` | Optional per-route SSE/WS idle timeout (`0` = unlimited, max `86400` s); defaults to global `proxy.streamIdleTimeoutSeconds` |
 | `pluginConfigId` | Optional ID of a reusable named plugin template defined under `rover.gateway.pluginConfigs` |
-| `plugins` | Optional per-route plugin map (12 built-in plugins, custom `RoutePluginFactory` SPI, or `ext-plugin-pre-req`; overrides template entries of the same name); see [Route Plugins Guide](./ROUTE_PLUGINS.zh-CN.md) |
+| `plugins` | Optional per-route plugin map (**18 built-in plugins**, custom `RoutePluginFactory` SPI, or `ext-plugin-pre-req`; overrides template entries of the same name); see [Route Plugins Guide](./ROUTE_PLUGINS.zh-CN.md) |
 
 A route uses either `targets` (registry) or `targetUrl`/`targetUrls` (static) —
 never both on the same route. The old flat `serviceName` / `group` fields were

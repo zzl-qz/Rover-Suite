@@ -18,7 +18,7 @@ sudo chmod 750 /etc/rover/certs
 
 - `rover-nameserver-bootstrap/target/app.jar`
 - `rover-gateway-bootstrap/target/app.jar`
-- `rover-admin/target/app.jar`（可选）
+- `rover-admin/target/app.jar`（可选，瘦身后约 **53 MB**，`-61.3%`）
 
 将产物复制到 `/opt/rover/` 并与 `.service.example` 中的 `ExecStart` 对齐（或直接修改 unit 中的 jar 路径），同时将 [`../production/`](../production/README.md) 样例改好后放入 `/opt/rover/config/`：
 
@@ -85,4 +85,4 @@ curl -fsS -H "X-Rover-Admin-Token: YOUR_TOKEN" http://127.0.0.1:8889/_manage/hea
 curl -fsS -H "X-Rover-Admin-Token: YOUR_TOKEN" http://127.0.0.1:80/_manage/health
 ```
 
-期望：`{"status":"UP","component":"..."}`；完整巡检可直接执行 `roverctl doctor --gateway http://127.0.0.1:80 --nameserver http://127.0.0.1:8889 --token YOUR_TOKEN`（见 [`../../docs-public/ROVERCTL.zh-CN.md`](../../docs-public/ROVERCTL.zh-CN.md)）。
+期望：`{"status":"UP","component":"..."}`；完整巡检可直接执行 `roverctl doctor --gateway http://127.0.0.1:80 --nameserver http://127.0.0.1:8889 --token YOUR_TOKEN`（见 [`../../docs-public/ROVERCTL.zh-CN.md`](../../docs-public/ROVERCTL.zh-CN.md)）。Prometheus/Grafana 监控大盘见 [`../observability/README.md`](../observability/README.md)，Kubernetes Helm 部署见 [`../helm/README.md`](../helm/README.md)。

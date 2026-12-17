@@ -91,6 +91,9 @@ The system is easiest to understand as three cooperating surfaces: the Gateway f
 
 | Topic | Link |
 | :--- | :--- |
+| Static Project Landing Site / 静态官网与交互展示页 | [`site/index.html`](../site/index.html) |
+| Kubernetes Helm v2 Chart / K8s Helm 部署包 | [`deploy/helm/README.md`](../deploy/helm/README.md) |
+| Grafana & Prometheus Observability Pack / 可观测性监控大盘与告警 | [`deploy/observability/README.md`](../deploy/observability/README.md) |
 | Zero-dependency Python / Node.js / Go SDKs / 零依赖多语言 SDK | [`clients/README.md`](../clients/README.md) |
 | Cross-language Registrar examples / 多语言注册示例 | [Node.js / Python / Go / PHP / C++](../examples/http-registration/README.md) |
 | External plugin runners (Rust / Python) / 外部路由插件 Runner | [`ext-runners/README.md`](../ext-runners/README.md) |

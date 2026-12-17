@@ -389,9 +389,14 @@ flowchart LR
 
 ### 8.3 Lock-free metrics & hot-path efficiency
 
-- [`FinalResponseWindow`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/FinalResponseWindow.java) replaces per-request `synchronized (slot)` locks with immutable per-second `SecondBucket` swaps, sharded `LongAdder` counters, and $O(1)$ bit-shift histogram indexing.
-- [`MetricsRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/MetricsRegistry.java) tracks inflight concurrency via `LongAdder`, eliminating cross-core CAS contention on high-core-count machines.
-- Default `INFO` `logback.xml` is packaged inside shaded bootstrap JARs (`io.netty` and `com.zaxxer.hikari` at `WARN`). Verified Docker 4C/4G Linux Epoll results (55.8k QPS 0-plugin, 56.7k 5-plugin, 50.4k 7-plugin WAF+JWT+W3C, 53.9k 1,000 Radix routes, 38.3k TLS, 37.4k h2c, 33.9k gRPC, 6.87 GB/s 1 MiB GET) are documented in [`PERFORMANCE_BENCHMARK.zh-CN.md`](./PERFORMANCE_BENCHMARK.zh-CN.md).
+- **Lock-free metrics & hot-path efficiency:** [`FinalResponseWindow`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/FinalResponseWindow.java) replaces per-request `synchronized (slot)` locks with immutable per-second `SecondBucket` swaps, sharded `LongAdder` counters, and $O(1)$ bit-shift histogram indexing; [`MetricsRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/MetricsRegistry.java) tracks inflight concurrency via `LongAdder`.
+- **Enterprise subsystems & cloud-native packaging:**
+  - `com.rover.gateway.core.redis` (`SharedRedisClientRegistry`, `AsyncRedisClient`): pooled Lettuce `6.3.2.RELEASE` shared by distributed `rate-limit`, `proxy-cache`, and config sync (standalone / TLS `rediss://` / Sentinel / Cluster).
+  - `com.rover.gateway.core.logging` (`AsyncAccessLogWriter`, `FileAccessLogSink`, `HttpAccessLogSink`): lock-free async structured JSONL/HTTP access logging (`access-log` plugin).
+  - `com.rover.gateway.core.sync` (`RedisConfigSyncBus`, `PostgresConfigSyncBus`, `PollingConfigSyncBus`): `<100 ms` multi-node route & plugin hot-sync across Gateway replicas.
+  - `com.rover.gateway.core.k8s` (`K8sGatewaySyncAdapter`, `K8sRouteTranslator`): zero-SDK Kubernetes `Ingress` & Gateway API `HTTPRoute` watch adapter.
+  - `com.rover.gateway.core.plugin.jwt` (`JwksKeyProvider`, `JwtSignatureVerifier`, `JwtTokenCodec`): RS256/ES256 asymmetric verification with JWKS/OIDC automatic key rotation.
+- Default `INFO` `logback.xml` is packaged inside shaded bootstrap JARs (`io.netty` and `com.zaxxer.hikari` at `WARN`). Verified Docker 4C/4G Linux Epoll results (Wave 2 & Phase 3: **59.6k QPS** 0-plugin, **54.4k** 7+1-plugin WAF+JWT+W3C, **45.9k** BoringSSL TLS 1.3, **55.4k** `h2c://`, **49.8k** `grpc://`, **6.50 GiB/s** 1 MiB GET vs Nginx) are documented in [`PERFORMANCE_BENCHMARK.zh-CN.md`](./PERFORMANCE_BENCHMARK.zh-CN.md).
 
 ---
 
@@ -428,11 +433,11 @@ flowchart TB
 Conventions:
 
 - `rover-common` holds shared contracts, SPI interfaces (`RoutePluginFactory`, `Filter`, `LoadBalancer`), protocol primitives, unified multi-DB layer (`com.rover.common.db`), record store, and `Checks`.
-- `*-core` modules hold core business logic; `*-bootstrap` modules and `rover-admin` package executable `target/app.jar` artifacts.
-- `rover-admin` calls Gateway and Nameserver management APIs over HTTP; it does not compile against Nameserver or Gateway core modules, and owns its DB-backed HA leader lease (`com.rover.admin.cluster.JdbcDistributedLeaseManager`, `/api/cluster/lease`).
+- `*-core` modules hold core business logic; `*-bootstrap` modules and `rover-admin` package executable `target/app.jar` artifacts (`rover-admin/target/app.jar` slimmed to **53 MB**, `-61.3%`).
+- `rover-admin` calls Gateway and Nameserver management APIs over HTTP; it does not compile against Nameserver or Gateway core modules, and owns its DB-backed HA leader lease (`com.rover.admin.cluster.JdbcDistributedLeaseManager`, `ClusterLeaseProperties`, `/api/cluster/lease`).
 - Admin security: `AdminSecurityConfiguration` wires security headers and `SecurityFilterChain`, `LoginRateLimiter` protects against login brute-force before `UsernamePasswordAuthenticationFilter`, `AdminAuthController` handles auth state and self-service password rotation with session ID rotation, and `AdminSecurityFilters` / `AdminSecurityService` enforce live RBAC (`READ` / `MANAGE_SYSTEM`) and graceful-shutdown write gating.
 - `rover-gateway-adapter-nacos` is an optional Nacos discovery adapter enabled via the `nacos` Maven profile.
-- Companion non-Maven toolchains: [`roverctl/`](./ROVERCTL.zh-CN.md) (Rust CLI), [`ext-runners/`](../ext-runners/README.md) (Rust & Python external route-plugin runners), [`clients/`](../clients/README.md) (Python, Node.js & Go zero-dependency SDKs), and [`examples/http-registration/`](../examples/http-registration/README.md).
+- Companion non-Maven toolchains & ops packs: [`roverctl/`](./ROVERCTL.zh-CN.md) (Rust CLI), [`ext-runners/`](../ext-runners/README.md) (Rust & Python external route-plugin runners), [`clients/`](../clients/README.md) (Python, Node.js & Go zero-dependency SDKs), [`examples/http-registration/`](../examples/http-registration/README.md), [`deploy/helm/README.md`](../deploy/helm/README.md) (Kubernetes Helm v2 Chart), [`deploy/observability/README.md`](../deploy/observability/README.md) (Grafana + Prometheus pack), and [`site/index.html`](../site/index.html) (static landing page).
 
 ---
 

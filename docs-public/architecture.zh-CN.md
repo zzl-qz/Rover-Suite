@@ -361,9 +361,14 @@ flowchart LR
 
 ### 8.3 无锁指标体系与热路径工程优化
 
-- [`FinalResponseWindow`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/FinalResponseWindow.java) 用秒级不可变 `SecondBucket` 切换 + 分片 `LongAdder` + $O(1)$ 位运算分桶取代了原先每请求 `synchronized (slot)` 锁。
-- [`MetricsRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/MetricsRegistry.java) 的在途计数由 `AtomicInteger` 升级为 `LongAdder`，消除多核高并发下的 cache-line 乒乓。
-- 可执行 fat jar 内置默认 `INFO` 级别 `logback.xml`（`io.netty` 与 `com.zaxxer.hikari` 设为 `WARN`）。完整 Docker 4C/4G Linux Epoll 实测数据（0 插件 55.8k QPS / 5 插件 56.7k / 7 插件 WAF+JWT+W3C 50.4k / 1,000 路由 53.9k / TLS 38.3k / h2c 37.4k / gRPC 33.9k / 1 MiB 流式 GET 6.87 GB/s）见 [`PERFORMANCE_BENCHMARK.zh-CN.md`](./PERFORMANCE_BENCHMARK.zh-CN.md)。
+- **无锁指标与热路径工程优化：** [`FinalResponseWindow`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/FinalResponseWindow.java) 用秒级不可变 `SecondBucket` 切换 + 分片 `LongAdder` + $O(1)$ 位运算分桶取代了原先每请求 `synchronized (slot)` 锁；[`MetricsRegistry`](../rover-gateway-core/src/main/java/com/rover/gateway/core/metrics/MetricsRegistry.java) 的在途计数采用 `LongAdder`，消除多核高并发下的 cache-line 乒乓。
+- **企业级子系统与云原生套件：**
+  - `com.rover.gateway.core.redis`（`SharedRedisClientRegistry`、`AsyncRedisClient`）：共享 Lettuce `6.3.2.RELEASE` 连接池，统一支撑分布式 `rate-limit`、`proxy-cache` 与集群同步（单机 / TLS `rediss://` / Sentinel / Cluster）。
+  - `com.rover.gateway.core.logging`（`AsyncAccessLogWriter`、`FileAccessLogSink`、`HttpAccessLogSink`）：无锁异步结构化 JSONL/HTTP 访问日志引擎（`access-log` 插件）。
+  - `com.rover.gateway.core.sync`（`RedisConfigSyncBus`、`PostgresConfigSyncBus`、`PollingConfigSyncBus`）：多节点 Gateway 路由与插件百毫秒级实时同步总线。
+  - `com.rover.gateway.core.k8s`（`K8sGatewaySyncAdapter`、`K8sRouteTranslator`）：零三方 SDK 的 Kubernetes `Ingress` 与 Gateway API `HTTPRoute` Watch 适配器。
+  - `com.rover.gateway.core.plugin.jwt`（`JwksKeyProvider`、`JwtSignatureVerifier`、`JwtTokenCodec`）：RS256/ES256 非对称验签与 JWKS/OIDC 自动密钥轮转。
+- 可执行 fat jar 内置默认 `INFO` 级别 `logback.xml`（`io.netty` 与 `com.zaxxer.hikari` 设为 `WARN`）。完整 Docker 4C/4G Linux Epoll 实测数据（Wave 2 & Phase 3：0 插件 **59.6k QPS** / 7+1 插件 WAF+JWT+W3C **54.4k** / BoringSSL TLS 1.3 **45.9k** / `h2c://` **55.4k** / `grpc://` **49.8k** / 1 MiB 流式 GET **6.50 GiB/s** 对比 Nginx）见 [`PERFORMANCE_BENCHMARK.zh-CN.md`](./PERFORMANCE_BENCHMARK.zh-CN.md)。
 
 ---
 
@@ -400,11 +405,11 @@ flowchart TB
 约定：
 
 - `rover-common` 保存共享契约、SPI 接口（`RoutePluginFactory`、`Filter`、`LoadBalancer`）、协议原语、统一多库层（`com.rover.common.db`）、落盘记录库与 `Checks`。
-- `*-core` 模块保存核心业务逻辑；`*-bootstrap` 模块与 `rover-admin` 均产出可执行 `target/app.jar`。
-- `rover-admin` 通过 HTTP 调用管理 API，编译时不依赖 Nameserver 或 Gateway core 模块，并直接承载数据库主备 HA 分布式租约（`com.rover.admin.cluster.JdbcDistributedLeaseManager`、`/api/cluster/lease`）。
+- `*-core` 模块保存核心业务逻辑；`*-bootstrap` 模块与 `rover-admin` 均产出可执行 `target/app.jar`（`rover-admin/target/app.jar` 瘦身后 **53 MB**，`-61.3%`）。
+- `rover-admin` 通过 HTTP 调用管理 API，编译时不依赖 Nameserver 或 Gateway core 模块，并直接承载数据库主备 HA 分布式租约（`com.rover.admin.cluster.JdbcDistributedLeaseManager`、`ClusterLeaseProperties`、`/api/cluster/lease`）。
 - Admin 安全链：`AdminSecurityConfiguration` 配置安全响应头与 `SecurityFilterChain`，`LoginRateLimiter` 在 `UsernamePasswordAuthenticationFilter` 之前拦截暴力登录，`AdminAuthController` 提供登录态查询与自助改密（含 Session ID 轮换），`AdminSecurityFilters` / `AdminSecurityService` 负责实时 RBAC 鉴权（`READ` / `MANAGE_SYSTEM`）与优雅停机停写守卫。
 - `rover-gateway-adapter-nacos` 为可选 Nacos 服务发现适配器，通过 Maven `nacos` profile 启用。
-- 非 Maven 配套工具链：[`roverctl/`](./ROVERCTL.zh-CN.md)（Rust CLI）、[`ext-runners/`](../ext-runners/README.md)（Rust & Python 外部路由插件 Runner）、[`clients/`](../clients/README.md)（Python / Node.js / Go 零依赖 SDK）与 [`examples/http-registration/`](../examples/http-registration/README.md)。
+- 非 Maven 配套工具链与部署套件：[`roverctl/`](./ROVERCTL.zh-CN.md)（Rust CLI）、[`ext-runners/`](../ext-runners/README.md)（Rust & Python 外部路由插件 Runner）、[`clients/`](../clients/README.md)（Python / Node.js / Go 零依赖 SDK）、[`examples/http-registration/`](../examples/http-registration/README.md)、[`deploy/helm/README.md`](../deploy/helm/README.md)（Kubernetes Helm v2 Chart）、[`deploy/observability/README.md`](../deploy/observability/README.md)（Grafana + Prometheus 可观测套件）与 [`site/index.html`](../site/index.html)（静态产品官网）。
 
 ---
 

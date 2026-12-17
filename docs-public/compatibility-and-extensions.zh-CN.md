@@ -21,7 +21,7 @@
 
 Gateway 提供 **3 类进程内 Java SPI 扩展**（共用 `rover.gateway.filters.pluginDir` 目录）与 **1 套跨语言外部插件 Runner**：
 
-1. **路由级插件（首选：`RoutePluginFactory` SPI）**：内置 12 个预编译插件（`mock-response`、`ip-restriction`、`waf`、`cors`、`fault-injection`、`key-auth`、`jwt-auth`、`ext-plugin-pre-req`、`rate-limit`、`header-rewrite`、`response-rewrite`、`traffic-mirror`），支持 `pluginConfigs` 模板复用与 `/_manage/routes/plugins` 原子热更新/回滚；自定义 Java 插件可通过 SPI JAR 或 Lambda 注册接入。详见 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md)。
+1. **路由级插件（首选：`RoutePluginFactory` SPI）**：内置 **18 个预编译插件**（`access-log`、`mock-response`、`proxy-cache`、`ip-restriction`、`request-validation`、`waf`、`cors`、`circuit-breaker`、`fault-injection`、`key-auth`、`jwt-auth`、`ext-plugin-pre-req`、`rate-limit`、`grpc-transcode`、`header-rewrite`、`response-rewrite`、`response-compress`、`traffic-mirror`），支持 `pluginConfigs` 模板复用与 `/_manage/routes/plugins` 原子热更新/回滚；自定义 Java 插件可通过 SPI JAR 或 Lambda 注册接入。详见 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md)。
 2. **跨语言外部插件 Runner（`ext-plugin-pre-req`）**：基于 RVRP v1 二进制帧协议（支持 UDS / TCP），零 Java 代码即可在独立进程中使用 Rust / Python 编写路由前置插件，支持连接池复用与 `allowDegradation` 降级保护。详见 [`ext-runners/README.md`](../ext-runners/README.md)。
 3. **全局 `Filter` 与 `LoadBalancer` SPI**：面向全网关统一拦截与自定义上游选点策略，完整项目结构、SPI 声明、打包、验证与排错步骤见 [插件开发与接入](./plugin-development.zh-CN.md)。
 

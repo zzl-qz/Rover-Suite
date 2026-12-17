@@ -14,7 +14,7 @@
 
 | 扩展点 | 方式 1：SPI 自动发现 | 方式 2：显式配置 / 其他入口 |
 | --- | --- | --- |
-| **路由级插件 `RoutePluginFactory`（首选）** | JAR + `META-INF/services/com.rover.common.spi.plugin.RoutePluginFactory`，在路由 `plugins` 或 `pluginConfigs` 中按 `name()` 挂载 | 嵌入式网关可编程调用 `registerPlugin(...)`；内置 12 个插件开箱即用，详见 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) |
+| **路由级插件 `RoutePluginFactory`（首选）** | JAR + `META-INF/services/com.rover.common.spi.plugin.RoutePluginFactory`，在路由 `plugins` 或 `pluginConfigs` 中按 `name()` 挂载 | 嵌入式网关可编程调用 `registerPlugin(...)`；内置 **18 个插件**开箱即用，详见 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) |
 | **全局 Filter 插件** | JAR + `META-INF/services/com.rover.common.spi.filter.Filter` | `rover.gateway.filters.classes` 填全限定类名 |
 | **负载均衡策略插件** | JAR + `META-INF/services/com.rover.common.spi.loadbalance.LoadBalancer`，配置 `name()` | `rover.gateway.loadbalance.strategy` 填全限定类名 |
 | **外部插件 Runner（`ext-plugin-pre-req`）** | 无需 Java JAR；运行 Rust / Python Runner（UDS 或 TCP） | 在路由 `plugins.ext-plugin-pre-req` 中配置 `socket` 与 `conf`，详见 [`ext-runners/README.md`](../ext-runners/README.md) |
@@ -27,7 +27,7 @@
 请求
   → AccessLogFilter (MIN+100) → MetricsFilter (MIN+200)
   → 1.   RouteMatchFilter (MIN+250)       路由匹配前置，挂上 RouteConfig
-  → 1.5  RoutePluginFilter (MIN+275)      执行本路由预编译的 RoutePlugin[]（含内置 12 插件、自定义 SPI 与 ext-plugin-pre-req）
+  → 1.5  RoutePluginFilter (MIN+275)      执行本路由预编译的 RoutePlugin[]（含内置 18 插件、自定义 SPI 与 ext-plugin-pre-req）
   → 2.   RateLimitFilter (MIN+300) / 全局外部 Filter 插件（命中路由级 rate-limit 时跳过全局限流）
   → 3.   UpstreamSelectFilter (MAX-100)   灰度版本 + 服务发现 + 隔离/熔断 + LoadBalancer 选点
   → 4.   ProxyForwardFilter (MAX)         流式转发 + 失败换台重试 + 响应头改写
@@ -45,7 +45,7 @@ Gateway 提供两层本地限流能力：路由级 `rate-limit` 插件（首选�
 
 ## 2. 用户操作流程
 
-如果已经有插件 JAR，直接从第 2 步开始；如果还没有插件，先按[插件开发与接入](./plugin-development.zh-CN.md)编译一个实现 `RoutePluginFactory`、`Filter` 或 `LoadBalancer` 的 JAR。若只需要开箱即用的 WAF / 鉴权 / 限流 / CORS / 改写 / 故障注入 / 镜像等能力，可直接按 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) 在 YAML 或 Admin 中挂载内置 12 插件；若使用 Rust / Python 编写插件，请先按 [`ext-runners/README.md`](../ext-runners/README.md) 启动外部 Runner，再在路由中配置 `ext-plugin-pre-req`。
+如果已经有插件 JAR，直接从第 2 步开始；如果还没有插件，先按[插件开发与接入](./plugin-development.zh-CN.md)编译一个实现 `RoutePluginFactory`、`Filter` 或 `LoadBalancer` 的 JAR。若只需要开箱即用的 WAF / 鉴权 / 本地与 Redis 限流 / 缓存 / 流式压缩 / 入参校验 / 路由熔断 / gRPC 转码 / 异步访问日志 / CORS / 改写 / 故障注入 / 镜像等能力，可直接按 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) 在 YAML 或 Admin 中挂载内置 **18 插件**；若使用 Rust / Python 编写插件，请先按 [`ext-runners/README.md`](../ext-runners/README.md) 启动外部 Runner，再在路由中配置 `ext-plugin-pre-req`。
 
 ### 2.1 准备插件目录
 
@@ -94,13 +94,13 @@ rover:
 在 Gateway 工作目录启动：
 
 ```powershell
-java -jar ..\rover-gateway-bootstrap\target\rover-gateway-bootstrap-1.0.0-SNAPSHOT.jar
+java -jar ..\rover-gateway-bootstrap\target\app.jar
 ```
 
 Linux/macOS：
 
 ```bash
-java -jar ../rover-gateway-bootstrap/target/rover-gateway-bootstrap-1.0.0-SNAPSHOT.jar
+java -jar ../rover-gateway-bootstrap/target/app.jar
 ```
 
 ## 3. 验证 Filter

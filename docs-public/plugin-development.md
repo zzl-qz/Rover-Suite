@@ -4,7 +4,7 @@
 
 Rover Gateway provides **3 in-process pluggable Java extension points** plus **1 cross-language external plugin runner**:
 
-1. **Route-level plugins (preferred: `RoutePluginFactory` SPI)**: declarative, per-route plugins with **12 built-in pre-compiled plugins** (`mock-response`, `ip-restriction`, `waf`, `cors`, `fault-injection`, `key-auth`, `jwt-auth`, `ext-plugin-pre-req`, `rate-limit`, `header-rewrite`, `response-rewrite`, `traffic-mirror`), reusable `pluginConfigs` templates, Admin UI orchestration, and atomic hot updates/rollbacks via `/_manage/routes/plugins`. Custom route plugins can also be mounted as `plugins/` SPI JARs or registered programmatically in Java. See [Route-Level Plugins Guide](./ROUTE_PLUGINS.zh-CN.md).
+1. **Route-level plugins (preferred: `RoutePluginFactory` SPI)**: declarative, per-route plugins with **18 built-in pre-compiled plugins** (`access-log`, `mock-response`, `proxy-cache`, `ip-restriction`, `request-validation`, `waf`, `cors`, `circuit-breaker`, `fault-injection`, `key-auth`, `jwt-auth`, `ext-plugin-pre-req`, `rate-limit`, `grpc-transcode`, `header-rewrite`, `response-rewrite`, `response-compress`, `traffic-mirror`), reusable `pluginConfigs` templates, Admin UI orchestration, and atomic hot updates/rollbacks via `/_manage/routes/plugins`. Custom route plugins can also be mounted as `plugins/` SPI JARs or registered programmatically in Java. See [Route-Level Plugins Guide](./ROUTE_PLUGINS.zh-CN.md).
 2. **Global `Filter` plugins (`Filter` SPI)**: run in the global 4-stage filter chain for cross-route interception or dynamic settings via `ConfigurablePlugin`.
 3. **Load-balancing strategy plugins (`LoadBalancer` SPI)**: act as the upstream selection slot inside `UpstreamSelector` shared by `UpstreamSelectFilter` and `ProxyForwardFilter`.
 4. **Cross-language external plugin runners (`ext-plugin-pre-req`, RVRP v1)**: write pre-request route plugins in **Rust** or **Python** (over UDS or TCP) with zero Java code. See [`ext-runners/README.md`](../ext-runners/README.md).
@@ -27,7 +27,7 @@ All three Java extension points share the same `pluginDir` scanning mechanism (`
 ```text
 AccessLogFilter (MIN+100) → MetricsFilter (MIN+200)
   → 1.   RouteMatchFilter (MIN+250)       Match RouteConfig up front
-  → 1.5  RoutePluginFilter (MIN+275)      Run pre-compiled per-route RoutePlugin[] (12 built-ins, custom SPI, ext-plugin-pre-req)
+  → 1.5  RoutePluginFilter (MIN+275)      Run pre-compiled per-route RoutePlugin[] (18 built-ins, custom SPI, ext-plugin-pre-req)
   → 2.   RateLimitFilter / External Filters (MIN+300~)  Global governance & user Filter plugins (skipped when route rate-limit is active)
   → 3.   UpstreamSelectFilter (MAX-100)   Canary version + discovery + isolation/circuit breaker + LoadBalancer selection
   → 4.   ProxyForwardFilter (MAX)         Streaming proxy + connect-fail retry + response header rewrite
@@ -37,7 +37,7 @@ A `LoadBalancer` is not inserted as a separate `Filter` node; it is the strategy
 
 ### Choosing between Route-Level Plugins, External Runners, and Global Filters
 
-- **Per-route business governance (auth, WAF, rate limiting, IP restriction, CORS, header/URI/response rewrite, mock, fault injection, traffic mirror)**: prefer the 12 built-in route plugins or write a custom `RoutePluginFactory` SPI. It executes only on routes that attach it, supports `pluginConfigs` templates, `_priority` overrides, `_disabled` kill switches, and atomic hot reload via `/_manage/routes/plugins`.
+- **Per-route business governance (auth, WAF, local/Redis rate limiting, proxy cache, response compression, request validation, circuit breaking, gRPC transcoding, async access log, IP restriction, CORS, header/URI/response rewrite, mock, fault injection, traffic mirror)**: prefer the **18 built-in route plugins** or write a custom `RoutePluginFactory` SPI. It executes only on routes that attach it, supports `pluginConfigs` templates, `_priority` overrides, `_disabled` kill switches, and atomic hot reload via `/_manage/routes/plugins`.
 - **Polyglot teams (Rust / Python / Go / C++)**: use `ext-plugin-pre-req` with [`ext-runners/`](../ext-runners/README.md) (RVRP v1 binary protocol) to author pre-request route plugins without Java, including optional `allowDegradation: true` fail-open protection.
 - **Gateway-wide cross-cutting behavior (global request context, custom audit, or dynamic settings via `ConfigurablePlugin`)**: implement the global `Filter` SPI.
 
@@ -81,7 +81,7 @@ If this snapshot is not available from a Maven repository, run `mvn -DskipTests 
 
 ### Route-level `RoutePluginFactory` example (preferred)
 
-`RoutePluginFactory` pre-compiles per-route configuration into an immutable `RoutePlugin` instance at startup or route hot reload so the hot path performs zero config parsing. For the 12 built-in plugins, reusable `pluginConfigs` templates, and hot-reload API examples, see [Route-Level Plugins Guide](./ROUTE_PLUGINS.zh-CN.md).
+`RoutePluginFactory` pre-compiles per-route configuration into an immutable `RoutePlugin` instance at startup or route hot reload so the hot path performs zero config parsing. For the 18 built-in plugins, reusable `pluginConfigs` templates, and hot-reload API examples, see [Route-Level Plugins Guide](./ROUTE_PLUGINS.zh-CN.md).
 
 ```java
 package com.example.rover;

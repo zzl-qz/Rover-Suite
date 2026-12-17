@@ -17,10 +17,13 @@
 | | `rover-gateway-bootstrap` | Gateway 启动器（产物 `target/app.jar`），将 `YAML > -D > 默认值` 收敛为不可变 `GatewayOptions` 及 `TlsSettings` / `HealthCheckSettings` / `OtlpSettings` |
 | | `rover-gateway-adapter-nacos` | 可选 Nacos 服务发现适配器（Maven `nacos` profile） |
 | | `rover-gateway-test/backend` | 网关端到端演示服务与回归测试（`rover-demo`），旁配测试前端与 `stream-lab` |
-| **控制台** | `rover-admin` | Spring Boot 轻量控制台（产物 `target/app.jar`）：framed-sheet UI、可视化 Radix 路由与 18 插件中心（`js/pages/plugins.js`）、安全响应头/防爆破/自助改密/实时 RBAC、遥测采集与历史日志查询（`/api/logs`），以及数据库主备 HA 租约（`JdbcDistributedLeaseManager`、`/api/cluster/lease`） |
+| **控制台** | `rover-admin` | Spring Boot 轻量控制台（产物 `target/app.jar`，瘦身后 **53 MB**、`-61.3%`）：framed-sheet UI、可视化 Radix 路由与 18 插件中心（`js/pages/plugins.js`）、安全响应头/防爆破/自助改密/实时 RBAC、遥测采集与历史日志查询（`/api/logs`），以及数据库主备 HA 租约（`com.rover.admin.cluster.JdbcDistributedLeaseManager`、`/api/cluster/lease`） |
 | **多语言工具链与 SDK** | `roverctl/` | 零三方依赖 Rust 运维与压测 CLI（`diff` / `apply` / `doctor` / `bench`，详见 [`ROVERCTL.zh-CN.md`](./ROVERCTL.zh-CN.md)） |
 | | `ext-runners/` | 零三方依赖 Rust & Python 外部路由插件 Runner（对接 `ext-plugin-pre-req`，详见 [`ext-runners/README.md`](../ext-runners/README.md)） |
 | | `clients/` | 零三方依赖 Python / Node.js / Go Nameserver HTTP 注册与 ETag 304 发现 SDK（详见 [`clients/README.md`](../clients/README.md)） |
+| **部署、可观测与官网** | `deploy/helm/` | 生产级 Kubernetes Helm v2 Chart（HPA/PDB/TLS-mTLS/ZGC 与 K8s Watch RBAC，详见 [`deploy/helm/README.md`](../deploy/helm/README.md)） |
+| | `deploy/observability/` | Grafana v10+ 监控大盘与 Prometheus 告警规则（对齐 `/_manage/prometheus`，详见 [`deploy/observability/README.md`](../deploy/observability/README.md)） |
+| | `site/` | 静态产品官网与交互式架构展示页（[`site/index.html`](../site/index.html)） |
 
 ---
 
@@ -219,7 +222,11 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 | 我想改什么 | 直接打开这些文件 |
 | :--- | :--- |
 | **加一个全局网关过滤器** | `rover-common/.../spi/filter/Filter.java`、`GatewayFilterAssembler.java` |
-| **配置或扩展路由级插件（推荐，18 内置）** | `rover-common/.../spi/plugin/RoutePluginFactory.java`、`RoutePluginFilter.java`、`RoutePluginCompiler.java`、`plugin/builtin/*`、`plugin/waf/*`、`plugin/ext/*`、[`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
+| **配置或扩展路由级插件（推荐，18 内置）** | `rover-common/.../spi/plugin/RoutePluginFactory.java`、`RoutePluginFilter.java`、`RoutePluginCompiler.java`、`plugin/builtin/*`、`plugin/waf/*`、`plugin/jwt/*`（RS256/ES256 + JWKS/OIDC）、`plugin/ext/*`、[`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
+| **改共享 Lettuce Redis 连接池（分布式限流/缓存/同步）** | `core/redis/SharedRedisClientRegistry.java`、`AsyncRedisClient.java`、`RedisClientOptions.java` |
+| **改异步结构化访问日志（JSONL / HTTP / OTLP）** | `core/logging/AsyncAccessLogWriter.java`、`FileAccessLogSink.java`、`HttpAccessLogSink.java`、`AccessLogSettings.java` |
+| **改多节点实时配置同步总线（Redis / PG / 轮询）** | `core/sync/ConfigSyncBus.java`、`RedisConfigSyncBus.java`、`PostgresConfigSyncBus.java`、`PollingConfigSyncBus.java` |
+| **改 Kubernetes `Ingress` / `HTTPRoute` Watch 同步** | `core/k8s/K8sGatewaySyncAdapter.java`、`K8sApiClient.java`、`K8sRouteTranslator.java`、`K8sSyncSettings.java` |
 | **改路由匹配规则（Radix/前缀/参数/域名/方法/Header）** | `RouteConfig.java`、`RadixRouteTree.java`、`RoutePathPattern.java`、`RouteCondition.java`、`RouteMatcher.java`、`RouteMatchFilter.java` |
 | **改原生 TLS/SNI 热重载、BoringSSL/mTLS、ALPN 与 `h2c` 检测** | `core/tls/TlsSettings.java`、`SniCertRegistry.java`、`TlsContextFactory.java`、`GatewayAlpnHandler.java`、`OutboundTlsSupport.java`、`core/server/Http2CleartextDetector.java` |
 | **改端到端 HTTP/2（`h2`/`h2c`）与 gRPC 多路复用代理** | `core/proxy/NettyHttp2UpstreamClient.java`、`NettyHttp2StreamHandler.java`、`HttpProxyClient.java` |
@@ -244,7 +251,8 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 | **改 Admin 安全加固、登录防爆破、改密与实时 RBAC** | `rover-admin/.../security/AdminSecurityConfiguration.java`、`LoginRateLimiter.java`、`AdminAuthController.java`、`AdminSecurityFilters.java`、`AdminSecurityService.java`、`AdminUserStore.java` |
 | **改 Admin 仪表盘聚合或管理口代理** | `rover-admin/.../web/AdminConfigController.java`、`AdminPluginController.java`、`service/AdminConfigService.java`、`service/AdminObservabilityReader.java`、`service/AdminAuditLogger.java` |
 | **改 Admin 遥测采样与历史日志落盘** | `rover-admin/.../log/TelemetryCollector.java`、`config/LogStoreConfiguration.java` |
-| **改 Admin HA 分布式主备租约** | `rover-admin/.../cluster/JdbcDistributedLeaseManager.java`、`ClusterLeaseProperties.java`、`web/ClusterLeaseController.java` |
+| **改 Admin HA 分布式主备租约（`com.rover.admin.cluster`）** | `rover-admin/.../cluster/JdbcDistributedLeaseManager.java`、`DistributedLeaseManager.java`、`ClusterLeaseProperties.java`、`LeaseRecord.java`、`web/ClusterLeaseController.java` |
+| **查 K8s Helm Chart、Grafana/Prometheus 与静态官网** | [`deploy/helm/README.md`](../deploy/helm/README.md)、[`deploy/observability/README.md`](../deploy/observability/README.md)、[`site/index.html`](../site/index.html) |
 
 ---
 

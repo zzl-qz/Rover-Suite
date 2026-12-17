@@ -56,7 +56,7 @@ The root [`pom.xml`](../pom.xml) declares **10 Maven submodules** (11 `pom.xml` 
 | [`rover-gateway-core`](../rover-gateway-core/) | Netty server (native BoringSSL TLS/SNI/mTLS/h2/h2c), Radix multi-dimensional router, 18 pre-compiled route plugins, shared Lettuce Redis, multi-node Redis/PG config sync, K8s watch adapter, 4-stage filter chain, HTTP/HTTPS/WSS/HTTP2/gRPC proxy, active health check, W3C/OTLP, discovery, load balancing, and persistent route state store |
 | [`rover-gateway-bootstrap`](../rover-gateway-bootstrap/) | Gateway YAML mapping and executable assembly |
 | [`rover-gateway-adapter-nacos`](../rover-gateway-adapter-nacos/) | Optional Nacos service-discovery adapter |
-| [`rover-admin`](../rover-admin/) | Optional lightweight UI/server (SQLite WAL by default; switchable to MySQL/PG/H2) calling management APIs over HTTP, plus DB-backed HA leader lease (`JdbcDistributedLeaseManager`, `/api/cluster/lease`); does not depend on either core module |
+| [`rover-admin`](../rover-admin/) | Optional lightweight UI/server (`target/app.jar`, **53 MB**, `-61.3%` slimmed; SQLite WAL by default, switchable to MySQL/PG/H2) calling management APIs over HTTP, plus DB-backed HA leader lease (`com.rover.admin.cluster.JdbcDistributedLeaseManager`, `/api/cluster/lease`); does not depend on either core module |
 | [`rover-gateway-test/backend`](../rover-gateway-test/backend/) | Spring Boot Starter integration example and Gateway test backend |
 
 ### Polyglot & ops companion directories
@@ -66,6 +66,9 @@ The root [`pom.xml`](../pom.xml) declares **10 Maven submodules** (11 `pom.xml` 
 | [`roverctl/`](../roverctl/) | Zero-dependency Rust single-binary ops & benchmark CLI (`diff` / `apply` / `doctor` / `bench`); see [ROVERCTL.zh-CN.md](./ROVERCTL.zh-CN.md) |
 | [`ext-runners/`](../ext-runners/README.md) | Zero-dependency external plugin runners (RVRP v1 binary protocol: `rust-runner` and `python-runner`, UDS / TCP) |
 | [`clients/`](../clients/README.md) | Zero-dependency polyglot Nameserver HTTP SDKs (Python / Node.js / Go) with register, heartbeat, unregister, and ETag 304 discovery |
+| [`deploy/helm/`](../deploy/helm/README.md) | Production Kubernetes Helm v2 Chart with HPA, PDB, TLS/mTLS, ZGC, and K8s Watch RBAC |
+| [`deploy/observability/`](../deploy/observability/README.md) | Grafana v10+ dashboard and Prometheus alert rules aligned with `/_manage/prometheus` |
+| [`site/`](../site/index.html) | Static project landing page and interactive architecture showcase |
 
 See [Architecture](./architecture.md) and [Codebase Tour](./CODEBASE_TOUR.zh-CN.md) for runtime flows, dependency direction, and key data-plane classes.
 

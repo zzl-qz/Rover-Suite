@@ -86,13 +86,13 @@ Run each command from the repository root.
 Terminal 1 — Nameserver:
 
 ```bash
-java -jar rover-nameserver-bootstrap/target/rover-nameserver-bootstrap-1.0.0-SNAPSHOT.jar
+java -jar rover-nameserver-bootstrap/target/app.jar
 ```
 
 Terminal 2 — demo business service:
 
 ```bash
-java -jar rover-gateway-test/backend/target/rover-demo-1.0.0-SNAPSHOT.jar
+java -jar rover-gateway-test/backend/target/app.jar
 ```
 
 Wait until the Spring Boot application reports that it has started. The Starter registers `demo-service` at
@@ -101,7 +101,7 @@ Wait until the Spring Boot application reports that it has started. The Starter 
 Terminal 3 — Gateway:
 
 ```bash
-java -jar rover-gateway-bootstrap/target/rover-gateway-bootstrap-1.0.0-SNAPSHOT.jar
+java -jar rover-gateway-bootstrap/target/app.jar
 ```
 
 ## 5. Verify the request path

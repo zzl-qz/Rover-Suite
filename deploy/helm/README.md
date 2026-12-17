@@ -89,6 +89,9 @@ helm upgrade --install rover deploy/helm/rover-suite \
 | Netty & GC 调优 | `gateway.server.{workerThreads,reusePort}`, `gateway.jvm.gcMode` | 支持 Epoll、`SO_REUSEPORT`、G1GC（默认）与 Generational ZGC（需 JDK 21+ 运行时镜像） |
 | 安全上下文 | `podSecurityContext`, `securityContext` | 默认 `runAsNonRoot: true`、`readOnlyRootFilesystem: true`、`drop: [ALL]`，`/tmp` 挂载 `emptyDir` 供原生库解压 |
 | K8s 路由同步 RBAC | `gateway.k8sSync.enabled` | 启用后自动创建 `ClusterRole`/`ClusterRoleBinding` 授予 `Ingress` 与 `HTTPRoute` 只读 Watch 权限 |
+| Admin HA 主备租约 | `admin.*`（`rover.cluster.lease.*`） | 多副本 Admin 共享 MySQL/PostgreSQL 时通过 `rover_cluster_leases` 与防脑裂 `fencingToken` 选主（`GET /api/cluster/lease`） |
+
+> 配套 Grafana v10+ 监控大盘与 Prometheus 告警规则见 [`../observability/README.md`](../observability/README.md)，非 K8s 生产配置模板见 [`../production/README.md`](../production/README.md)。
 
 ## 本地校验 Chart
 

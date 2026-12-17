@@ -56,7 +56,7 @@ mvn clean install -DskipTests
 | [`rover-gateway-core`](../rover-gateway-core/) | Netty Server（原生 BoringSSL TLS/SNI/mTLS/h2/h2c）、Radix 多维路由、18 个路由级预编译插件、共享 Lettuce Redis、多节点 Redis/PG 配置同步、K8s Watch 适配器、四段式过滤器链、HTTP/HTTPS/WSS/HTTP2/gRPC 代理、主动健康检查、W3C/OTLP、发现、负载均衡与持久化路由事务库 |
 | [`rover-gateway-bootstrap`](../rover-gateway-bootstrap/) | Gateway YAML 映射与可执行进程装配 |
 | [`rover-gateway-adapter-nacos`](../rover-gateway-adapter-nacos/) | 可选 Nacos 服务发现适配器 |
-| [`rover-admin`](../rover-admin/) | 可选轻量 UI/Server（默认 SQLite WAL，可切 MySQL/PG/H2），通过 HTTP 调用管理 API，并内建数据库主备 HA 租约（`JdbcDistributedLeaseManager`、`/api/cluster/lease`）；不依赖两个 core 模块 |
+| [`rover-admin`](../rover-admin/) | 可选轻量 UI/Server（`target/app.jar`，瘦身后 **53 MB**、`-61.3%`；默认 SQLite WAL，可切 MySQL/PG/H2），通过 HTTP 调用管理 API，并内建数据库主备 HA 租约（`com.rover.admin.cluster.JdbcDistributedLeaseManager`、`/api/cluster/lease`）；不依赖两个 core 模块 |
 | [`rover-gateway-test/backend`](../rover-gateway-test/backend/) | Spring Boot Starter 接入示例与网关功能验证后端 |
 
 ### 多语言与运维配套目录
@@ -66,6 +66,9 @@ mvn clean install -DskipTests
 | [`roverctl/`](../roverctl/) | 零第三方依赖 Rust 单二进制运维与压测 CLI（`diff` / `apply` / `doctor` / `bench`），详见 [ROVERCTL.zh-CN.md](./ROVERCTL.zh-CN.md) |
 | [`ext-runners/`](../ext-runners/README.md) | 零依赖跨语言外部插件 Runner（RVRP v1 二进制协议，含 `rust-runner` 与 `python-runner`，支持 UDS / TCP） |
 | [`clients/`](../clients/README.md) | 零依赖多语言 Nameserver HTTP SDK（Python / Node.js / Go），支持注册、心跳、注销与 ETag 304 服务发现 |
+| [`deploy/helm/`](../deploy/helm/README.md) | 生产级 Kubernetes Helm v2 Chart（内置 HPA、PDB、TLS/mTLS、ZGC 与 K8s Watch RBAC） |
+| [`deploy/observability/`](../deploy/observability/README.md) | Grafana v10+ 监控大盘与 Prometheus 告警规则（对齐 `/_manage/prometheus`） |
+| [`site/`](../site/index.html) | 静态产品官网与交互式架构展示页 |
 
 运行时链路、依赖方向与核心数据面类索引见[架构说明](./architecture.zh-CN.md)与[源码导览](./CODEBASE_TOUR.zh-CN.md)。
 

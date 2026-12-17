@@ -161,7 +161,7 @@ Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的�
 | `rover-common` | 协议帧、SPI 扩展接口（`RoutePluginFactory` / `Filter` / `LoadBalancer`）、统一多库层（`com.rover.common.db`）、落盘记录库与轻量断言 `Checks` |
 | `rover-nameserver-*`（4 个模块） | `core`、`bootstrap`（`target/app.jar`）、`client`、`starter` —— 纯内存注册表、TCP + HTTP 注册发现、租约扫描与快照推送 |
 | `rover-gateway-*`（3 个模块） | `core`、`bootstrap`（`target/app.jar`）与可选 `adapter-nacos` —— Netty BoringSSL/mTLS/HTTP2/gRPC/SSE/WS 数据面、Radix 路由、18 内置插件、Lettuce Redis、K8s `Ingress`/`HTTPRoute` Watch 适配器、Redis/PG 同步总线与 W3C/OTLP 追踪 |
-| `rover-admin` | 可选轻量运行时管理控制台（`target/app.jar`）：framed-sheet UI、Radix 路由与 18 插件编排中心、实时 RBAC 与安全加固、遥测与日志落盘，以及数据库主备 HA 租约（`JdbcDistributedLeaseManager`、`/api/cluster/lease`） |
+| `rover-admin` | 可选轻量运行时管理控制台（`target/app.jar`，瘦身后 **53 MB**、`-61.3%`）：framed-sheet UI、Radix 路由与 18 插件编排中心、实时 RBAC 与安全加固、遥测与日志落盘，以及数据库主备 HA 租约（`com.rover.admin.cluster.JdbcDistributedLeaseManager`、`/api/cluster/lease`） |
 | `rover-gateway-test/backend` | Demo 后端（`rover-demo`）与验证前端 / `stream-lab` |
 | `roverctl/` | 零三方依赖 Rust 运维与压测 CLI（`diff` / `apply` / `doctor` / `bench`） |
 | `ext-runners/` | 零三方依赖 Rust & Python 外部路由插件 Runner（对接 `ext-plugin-pre-req`） |
@@ -169,6 +169,7 @@ Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的�
 | `deploy/helm/` | 生产级 Kubernetes Helm v2 Chart（[`deploy/helm/rover-suite/`](deploy/helm/README.md)），内置 HPA/PDB/TLS-mTLS/ZGC 与 K8s Watch RBAC |
 | `deploy/observability/` | Grafana v10+ 监控大盘与 Prometheus 告警规则（[`deploy/observability/`](deploy/observability/README.md)），100% 对齐 `/_manage/prometheus` |
 | `deploy/` | Docker Compose、systemd、运维脚本与生产配置模板 |
+| `site/` | 静态产品官网与交互架构展示页（[`site/index.html`](site/index.html)） |
 | `docs-public/` | 随源码发布的中英文公开文档 |
 
 ## 路线图

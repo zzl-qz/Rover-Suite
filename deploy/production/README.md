@@ -18,7 +18,7 @@
 
 - `rover-nameserver-bootstrap/target/app.jar`
 - `rover-gateway-bootstrap/target/app.jar`
-- `rover-admin/target/app.jar`
+- `rover-admin/target/app.jar`（瘦身后约 **53 MB**，`-61.3%`）
 
 ## 用法
 
@@ -59,4 +59,4 @@ export ROVER_ADMIN_BOOTSTRAP_PASSWORD="REPLACE_WITH_STRONG_ADMIN_PASSWORD"
 - **管理面探活（需 `X-Rover-Admin-Token`）**：`GET /_manage/health` 与 `GET /_manage/status`；
 - **上线巡检**：使用 [`roverctl doctor`](../../docs-public/ROVERCTL.zh-CN.md) 一次性核验 Gateway/Nameserver 健康、已注册插件、实例隔离与自检；
 - **备份**：`../scripts/backup-overlays.sh` 覆盖 YAML 与 `*-runtime.overlay.json`；单机 SQLite 库（Gateway `.state.db` 与 Admin `rover.db`）需停进程或使用 SQLite 在线备份，MySQL / PostgreSQL 使用标准数据库快照；
-- **其他相关**：systemd 示例见 [`../systemd/README.md`](../systemd/README.md)，本地冒烟见 `../scripts/smoke-compose.sh`。
+- **其他相关**：Kubernetes 部署见 [`../helm/README.md`](../helm/README.md)，Grafana/Prometheus 套件见 [`../observability/README.md`](../observability/README.md)，systemd 示例见 [`../systemd/README.md`](../systemd/README.md)，本地冒烟见 `../scripts/smoke-compose.sh`。

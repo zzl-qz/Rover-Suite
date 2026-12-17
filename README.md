@@ -161,7 +161,7 @@ The repository contains **10 Maven sub-modules** (11 `pom.xml` files including t
 | `rover-common` | Protocol frames, SPI interfaces (`RoutePluginFactory` / `Filter` / `LoadBalancer`), unified multi-DB layer (`com.rover.common.db`), record store, and `Checks` |
 | `rover-nameserver-*` (4 modules) | `core`, `bootstrap` (`target/app.jar`), `client`, and `starter` — in-memory registry, TCP + HTTP registration & discovery, lease expiry, snapshot push |
 | `rover-gateway-*` (3 modules) | `core`, `bootstrap` (`target/app.jar`), and optional `adapter-nacos` — Netty BoringSSL/mTLS/HTTP2/gRPC/SSE/WS data plane, Radix routing, 18 built-in plugins, Lettuce Redis, K8s `Ingress`/`HTTPRoute` watch adapter, Redis/PG sync bus, W3C/OTLP tracing |
-| `rover-admin` | Optional lightweight runtime management console (`target/app.jar`): framed-sheet UI, Radix route & 18-plugin center, live RBAC & security hardening, telemetry/log store, and DB-backed HA leader lease (`JdbcDistributedLeaseManager`, `/api/cluster/lease`) |
+| `rover-admin` | Optional lightweight runtime management console (`target/app.jar`, **53 MB**, `-61.3%` slimmed): framed-sheet UI, Radix route & 18-plugin center, live RBAC & security hardening, telemetry/log store, and DB-backed HA leader lease (`com.rover.admin.cluster.JdbcDistributedLeaseManager`, `/api/cluster/lease`) |
 | `rover-gateway-test/backend` | Demo backend (`rover-demo`) and verification frontend/stream-lab |
 | `roverctl/` | Zero-dependency Rust ops & benchmark CLI (`diff` / `apply` / `doctor` / `bench`) |
 | `ext-runners/` | Zero-dependency Rust & Python external route-plugin runners (`ext-plugin-pre-req`) |
@@ -169,6 +169,7 @@ The repository contains **10 Maven sub-modules** (11 `pom.xml` files including t
 | `deploy/helm/` | Production Kubernetes Helm v2 Chart ([`deploy/helm/rover-suite/`](deploy/helm/README.md)) with HPA, PDB, TLS/mTLS, ZGC & K8s Watch RBAC |
 | `deploy/observability/` | Grafana v10+ dashboard & Prometheus alert rules ([`deploy/observability/`](deploy/observability/README.md)) aligned with `/_manage/prometheus` |
 | `deploy/` | Docker Compose, systemd, scripts, and production configuration templates |
+| `site/` | Static project landing page and architecture showcase ([`site/index.html`](site/index.html)) |
 | `docs-public/` | Public English/Chinese documentation shipped with the source |
 
 ## Roadmap
