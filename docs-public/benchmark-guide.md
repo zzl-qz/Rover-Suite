@@ -1,267 +1,219 @@
 # Benchmark Guide
 
-This guide explains how to benchmark Rover-Suite in a reproducible way. It is useful for local evaluation, pre-deployment capacity checks, and finding the main bottleneck in the Gateway path.
+This guide explains how to benchmark Rover-Suite reproducibly using all four supported paths: **the in-process Netty data-plane suite (`GatewayDataPlaneBenchmarkTest`)**, **the zero-dependency Rust CLI (`roverctl bench`)**, **sustained `hey` runs**, and **isolated Docker 4C/4G Linux native Epoll benchmarking**.
 
-If you only want to try the project, start with the [Quick Start](./quick-start.md). Run benchmarks after Nameserver, Gateway, and the demo service work correctly.
+> **Related docs**: [Full Benchmark & Code Diffs (ZH)](./PERFORMANCE_BENCHMARK.zh-CN.md) · [Performance Report](./performance-report.md) · [Performance Tuning & Troubleshooting](./troubleshooting-performance.md) · [roverctl Guide (ZH)](./ROVERCTL.zh-CN.md) · [Quick Start](./quick-start.md)
 
-## 1. Goal
+---
 
-A useful benchmark should explain where time is spent, not only report QPS.
+## 1. Goals & Recommended Test Order
 
-Try to answer:
-
-- How fast the upstream service is when called directly.
-- How much overhead the minimal Gateway proxy path adds.
-- How much overhead Nameserver-based discovery adds compared with static upstreams.
-- How much metrics, trace, access log, rate limit, custom Filter, and custom LoadBalancer add.
-- Whether route count, payload size, or upstream latency increases P95/P99.
-- Where the stable throughput knee is.
-- How the result compares with an Nginx reverse-proxy baseline.
-
-## 2. Recommended order
-
-Change one variable at a time.
+A useful benchmark explains where time is spent, not only peak QPS. Change one variable at a time:
 
 ```text
-Direct demo
+Direct Upstream (bare baseline)
   ↓
-Gateway static minimal proxy
+Gateway 0-Plugin Pass-Through (EL=false vs EL=true)
   ↓
-Gateway + Nameserver discovery
+Gateway + Nameserver Discovery (vs static snapshot)
   ↓
-Gateway + metrics / trace / access log / rate limit
+Gateway + 5-Plugin Prod Chain / 7-Plugin Security & Observability Chain (WAF + JWT + W3C)
   ↓
-Gateway + custom Filter / custom LoadBalancer
+1,000 Radix Routes / Inbound HTTPS (TLS) / End-to-End h2c & gRPC / ReDoS WAF / mock-response
   ↓
-Payload size, route count, upstream latency, saturation
+Large-Body Streaming GET & POST (256KB / 1MB / 4MB) & External Runner (ext-plugin-pre-req)
   ↓
-Nginx baseline
+Optional: Same-host Nginx reverse-proxy baseline
 ```
 
-If the static minimal Gateway path is already slow, investigate proxying, thread hops, request/response aggregation, and object allocation before enabling more features.
+---
 
-## 3. Record the environment
+## 2. Environment Recording Checklist
 
-Benchmark results are only meaningful with their environment.
+Results from different hosts, JDKs, container runtimes, or configs are not directly interchangeable. Always record:
 
 | Field | What to record |
 | --- | --- |
-| Git commit | Source version |
-| OS | Windows / Linux / macOS |
-| CPU | Model and core count |
-| Memory | Total memory |
-| JDK | Version and distribution |
-| Startup mode | Docker / local Java / IDE |
-| Docker limits | CPU, memory, network mode |
-| Load tool | `hey` / `wrk` version |
-| Gateway JVM args | Heap, GC, thread-related flags |
-| Admin state | Whether Admin is running and whether `gateway.adminEnabled` is enabled |
+| Git commit & artifact | Source SHA and built jar (current shaded jar: `rover-gateway-bootstrap/target/app.jar`) |
+| Hardware & OS | CPU model/cores, RAM, OS (e.g. Ubuntu 24.04 `linux/arm64` / macOS) |
+| JDK & base image | Distribution and version (e.g. Eclipse Temurin 17 / 25, `maven:3.9-eclipse-temurin-25`) |
+| Container caps & network | `--cpus`, `--memory`, isolated Docker bridge network |
+| Startup verification | Startup log lines for `ioTransport` (`epoll` on Linux), `workerThreads`, `dispatchOnEventLoop`, `outbound` |
+| JVM & logging flags | `-Xms`/`-Xmx`, GC, `-XX:+AlwaysPreTouch`, `-XX:MaxDirectMemorySize`, `logback.xml` level (`INFO`) |
+| Load tool & rounds | `roverctl bench` / `hey` version, warmup requests, measured rounds (>= 3 rounds; report median + raw spread) |
+| Control-plane state | Whether Admin is running, plus `accessLog` / `metrics` / `trace` settings |
 
-If you use Docker Desktop, state that clearly. Docker Desktop can affect CPU scheduling and local networking, so those numbers should not be treated as Linux production numbers.
+---
 
-## 4. Basic command
+## 3. Four Standard Benchmark Methods
 
-`hey` is enough for a first pass.
+### 3.1 In-Process Netty Data-Plane Suite (`GatewayDataPlaneBenchmarkTest`)
+
+Fast 8–12s regression suite inside `rover-gateway-core` covering 0-plugin pass-through, 5-plugin chain, `mock-response` short-circuit, and nanosecond `RoutePluginFilter` microbenchmarks:
 
 ```bash
-hey -z 30s -c 50 http://127.0.0.1:80/api/hello
+# Install local common modules once if needed
+mvn -o install -DskipTests -pl rover-common,rover-nameserver-client -am
+
+# Run Checkstyle gate + real Netty data-plane benchmark suite
+mvn -o checkstyle:check test -pl rover-gateway-core \
+  -Dtest=GatewayDataPlaneBenchmarkTest \
+  -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
-Run each case at least five times and keep the raw output.
+### 3.2 Cross-Process Load with `roverctl bench`
 
-### 4.1 Repository scripts (Phase A)
+`roverctl` is the repository's zero-dependency Rust CLI with a built-in multi-threaded HTTP/1.1 Keep-Alive engine:
+
+```bash
+# 1. Build release binary
+(cd roverctl && cargo build --release)
+
+# 2. Warm up C2 JIT and connection pools (recommended: 25,000 requests)
+./roverctl/target/release/roverctl bench \
+  --url http://127.0.0.1:8080/api/hello -c 32 -n 25000
+
+# 3. Measured run (e.g. 32 concurrency, 40,000 requests, custom headers/method/body)
+./roverctl/target/release/roverctl bench \
+  --url http://127.0.0.1:8080/api/hello \
+  -c 32 -n 40000 \
+  -H "X-Api-Key: bench-key"
+```
+
+Key flags: `-u/--url`, `-c/--concurrency` (default `16`), `-n/--requests` (default `2000`), `-m/--method` (default `GET`), `-H/--header` (repeatable), `-b/--body`, `--timeout-ms` (default `5000`), `--close` (disable Keep-Alive).
+
+### 3.3 Sustained & Large-Body Streaming with `hey`
+
+Use `hey` for sustained 12s–30s runs (ensuring accurate `docker stats` CPU saturation sampling) and large-body streaming GET/POST:
+
+```bash
+# Sustained small-JSON run (2C/2G fair comparison harness)
+hey -z 15s -c 50 http://127.0.0.1:8080/api/hello
+
+# Streaming GET (1 MB payload, c=20, 12s)
+hey -z 12s -c 20 "http://127.0.0.1:8080/api/payload?size=1048576"
+
+# Streaming POST (1 MB payload, c=20, 12s)
+dd if=/dev/zero bs=1048576 count=1 of=/tmp/payload-1m.bin
+hey -z 12s -c 20 -m POST -D /tmp/payload-1m.bin http://127.0.0.1:8080/api/ingest
+```
+
+Repository Phase A helper scripts (`deploy/scripts/`):
 
 | Script | Purpose |
 | --- | --- |
 | `deploy/scripts/bench-phase-a.sh` | Direct / Gateway static / Gateway+NS on `GET /api/hello` |
-| `deploy/scripts/bench-phase-a-payload.sh` | Historical stage-1 A/B (switches source state; run it from a clean working tree) |
-| `deploy/scripts/bench-phase-a-payload-remasure.sh` | Current-code remasure: large GET + POST `/api/ingest`, Netty vs JDK outbound |
-| `deploy/scripts/bench-phase-a-static-ab.sh` | Same-session A/B for static upstream snapshot; redo if Direct drifts >10% |
-| `deploy/scripts/bench-phase-a-outbound-ab.sh` | Same-session A/B: `proxy.outbound` only (`jdk` / `netty`) |
-| `deploy/scripts/bench-phase-a-io-ab.sh` | Same-session A/B: `server.ioTransport` only (`nio` / `auto`). In a Docker Linux container, `auto` is usually epoll |
+| `deploy/scripts/bench-phase-a-payload-remasure.sh` | Current-code large GET + POST `/api/ingest` benchmark |
+| `deploy/scripts/bench-phase-a-static-ab.sh` | Same-session A/B for static upstream snapshot |
+| `deploy/scripts/bench-phase-a-outbound-ab.sh` | Same-session A/B for `proxy.outbound` (`jdk` vs `netty`) |
+| `deploy/scripts/bench-phase-a-io-ab.sh` | Same-session A/B for `server.ioTransport` (`nio` vs `auto`/Epoll) |
 
-Example:
+### 3.4 Isolated Docker 4C/4G Linux Native Epoll Benchmark (Recommended Capacity Harness)
 
-```bash
-chmod +x deploy/scripts/bench-phase-a-payload-remasure.sh
-SIZES="262144 1048576 4194304" CONCURRENCY=20 DURATION=20s ROUNDS=3 \
-  ./deploy/scripts/bench-phase-a-payload-remasure.sh
-```
+This mirrors the 54-tier benchmark documented in [PERFORMANCE_BENCHMARK.zh-CN.md §3](./PERFORMANCE_BENCHMARK.zh-CN.md#3-docker-4c4g-linux-原生-epoll-全档位压测tier-09--2c2g-公平对照).
 
-See [Performance Report](./performance-report.md) §7 for how to read the results.
+**Step 1: Package the latest shaded jar (`target/app.jar`)**
 
-## 5. Layered tests
-
-### 5.1 Direct demo
-
-Call the upstream service directly:
+`rover-gateway-bootstrap/pom.xml` pins `<finalName>app</finalName>`, producing the executable shaded jar at `rover-gateway-bootstrap/target/app.jar` (bundled with default `INFO` `logback.xml`):
 
 ```bash
-hey -z 30s -c 50 http://127.0.0.1:8082/api/hello
+mvn -o package -DskipTests -pl rover-gateway-bootstrap -am
+ls -lh rover-gateway-bootstrap/target/app.jar
 ```
 
-This is the upstream baseline. If the demo service is already slow, do not attribute that latency to Gateway.
+**Step 2: Create an isolated bridge network and launch capped containers**
 
-### 5.2 Gateway static minimal path
+```bash
+docker network create rover-bench-net
 
-Use a static upstream and disable metrics, trace, rate limit, and request-level logging.  
-Phase A configs (`rover-gateway-static.yml` / `rover-gateway-ns-min.yml`) already set `metrics.enabled=false`, `trace.enabled=false`, and `dispatchOnEventLoop=false`. When disabled, the hot path no longer calls `markPhase`, records inflight, or mints a trace UUID.
+# Example: 4C/4G Gateway container mounting target/app.jar and config
+docker run -d --name rover-bench-gateway \
+  --network rover-bench-net \
+  --cpus=4 --memory=4g \
+  -p 18080:8080 \
+  -v "$(pwd)/rover-gateway-bootstrap/target/app.jar:/app/app.jar:ro" \
+  -v "$(pwd)/config:/app/config" \
+  maven:3.9-eclipse-temurin-25 \
+  java \
+    -Xms1g -Xmx1g \
+    -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:+AlwaysPreTouch \
+    -XX:MaxDirectMemorySize=1g \
+    -Dio.netty.allocator.type=pooled \
+    -Dio.netty.leakDetection.level=disabled \
+    -Drover.gateway.ioTransport=auto \
+    -Drover.gateway.workerThreads=0 \
+    -Drover.gateway.dispatchOnEventLoop=false \
+    -jar /app/app.jar --config=/app/config/rover-gateway.yml
+```
 
-This measures the base proxy cost:
+> For the **2C/2G fair comparison**, set `--cpus=2 --memory=2g` and `-Xms512m -Xmx512m -XX:MaxDirectMemorySize=512m`.
+
+**Step 3: Verify startup transport and functional smoke probes (zero-cheat gate)**
+
+```bash
+# 1. Confirm Linux native Epoll and container-clamped workerThreads
+docker logs rover-bench-gateway | grep -E "ioTransport=|workerThreads=|dispatchOnEventLoop="
+# Expected: ioTransport=epoll, workerThreads=4, ...
+
+# 2. Verify end-to-end probes (200 OK, WAF 403 blocking, plugin headers, /_manage/metrics)
+curl -sfI http://127.0.0.1:18080/api/hello
+curl -sf http://127.0.0.1:18080/_manage/metrics | head -c 300
+```
+
+**Step 4: Run 3 serial rounds, capture telemetry, and clean up**
+
+- Warm up each tier, then run **3 serial rounds**; report the **median** alongside all 3 raw QPS values.
+- For sustained >1s workloads, sample `docker stats --no-stream rover-bench-gateway` for saturated CPU% and RSS, and scrape `/_manage/metrics` after each tier for JVM Heap, GC count, and `gateway_errors`.
+- Clean up afterward: `docker rm -f rover-bench-gateway && docker network rm rover-bench-net`.
+
+---
+
+## 4. Layered Attribution & Variable Matrix
+
+### 4.1 Attribution Formulas
 
 ```text
-Gateway base overhead = Gateway static latency - Direct demo latency
+Gateway base overhead = Gateway 0-plugin latency - Direct Upstream latency
+Nameserver overhead   = Gateway Nameserver latency - Gateway static latency
+Plugin chain overhead = Gateway with plugins latency - Gateway 0-plugin latency
 ```
 
-### 5.3 Gateway + Nameserver
+### 4.2 Recommended Matrix Dimensions
 
-Switch discovery to Nameserver while keeping other features disabled.
-
-This measures discovery cache lookup, instance selection, and load-balancing overhead:
-
-```text
-Nameserver overhead = Gateway Nameserver latency - Gateway static latency
-```
-
-Gateway should not query Nameserver remotely on every request. The request path should primarily read local cached instances.
-
-### 5.4 Feature overhead
-
-Enable one feature at a time.
-
-| Case | Purpose |
-| --- | --- |
-| metrics off/on | Metric collection cost |
-| trace off/on | Trace collection cost |
-| trace `sampleRate=1` | Full tracing cost |
-| access log off/on | Request logging cost |
-| rate limit off/on | Local rate-limit decision cost |
-| empty Filter plugin | Filter framework cost |
-| lightweight Filter plugin | Typical business plugin cost |
-| custom LoadBalancer | Instance-selection algorithm cost |
-
-Avoid DEBUG logs during throughput tests. Heavy console logging measures log I/O, not Gateway performance.
-
-### 5.5 Payload, route count, upstream latency
-
-| Variable | Suggested values | What it shows |
+| Variable | Suggested Values | What to Inspect |
 | --- | --- | --- |
-| Payload size | 0B, 10KB, 100KB, 1MB | Aggregation, copy, and GC cost |
-| Route count | 1, 10, 100, 1000 | Route matching scalability |
-| Upstream delay | 10ms, 50ms, 100ms, 500ms, 2s | Queuing and connection behavior |
-| Concurrency | 10, 25, 50, 100, 200, 400 | Throughput and tail-latency knees |
+| Concurrency `c` | `16`, `32`, `64`, `128` | Throughput knee and P99 knee |
+| `dispatchOnEventLoop` | `false` vs `true` | Thread-hop savings vs multi-core pipelining across CPU caps, TLS, and large route tables |
+| Plugin pipelines | 0-plugin / 5-plugin / 7-plugin (WAF+JWT+W3C) / `mock-response` | Pre-compiled plugin net cost and short-circuit ceiling |
+| Route count | `1`, `100`, `1,000` (dynamic `:id`) | Verify $O(L)$ Radix Tree scaling without linear degradation |
+| Protocols | HTTP/1.1, HTTPS/TLS, end-to-end `h2c://`, `grpc://` | TLS crypto overhead and HTTP/2 multiplexing |
+| Adversarial WAF | WAF enabled + 1,910B near-backtracking ReDoS payload | Verify linear Aho-Corasick scanning with zero stalls |
+| Streaming bodies | GET & POST: `256KB`, `1MB`, `4MB` | Bandwidth (GB/s), retention vs direct, and container RSS delta |
+| External plugins | Built-in Java vs `ext-plugin-pre-req` (Python/Node/Go Runner) | Cross-process TCP RPC latency and runner RSS |
 
-If larger payloads greatly increase P99, look at body aggregation, byte-array copies, and GC.
+---
 
-If more routes increase latency linearly, route matching likely needs a better index.
+## 5. Result Fields & Plugin Benchmarking
 
-If CPU is low but P99 is high, look at connection pools, thread queues, and upstream waiting.
+### 5.1 Standard Result Fields
 
-## 6. Result fields
+Record consistently for every tier: case ID, URL/method, concurrency and duration/request count, 3-round median QPS + raw per-round QPS, Avg / P50 / P90 / P95 / P99 / Max, MB/s, 2xx / 4xx / 5xx / connection errors, Gateway CPU% / RSS / Heap / GC#, upstream stats, config snapshot, and raw output file. Evaluate stable capacity in order: **error rate first, then P99, then QPS**.
 
-Record the same fields for every case.
+### 5.2 Plugin Benchmark Fields
 
-| Field | Meaning |
-| --- | --- |
-| case id | Benchmark case id |
-| URL | Full request URL |
-| HTTP method | GET / POST |
-| concurrency | Concurrent clients |
-| duration | Test duration |
-| repeat | Run number |
-| QPS | Requests/sec |
-| average latency | Mean latency |
-| P50 | Median latency |
-| P95 | Tail latency |
-| P99 | High-percentile tail latency |
-| Max | Max latency |
-| 2xx / 4xx / 5xx | Status distribution |
-| timeout | Timeout count |
-| error rate | Failed request ratio |
-| Gateway CPU / memory / GC | Gateway resource usage |
-| Nameserver CPU / memory | Required for Nameserver mode |
-| Demo CPU / memory / GC | Upstream resource usage |
-| config snapshot | YAML, Admin state, plugin state |
-| raw output file | Original `hey` or `wrk` output |
+For route-level `RoutePluginFactory` / `RoutePlugin`, global `Filter`, `LoadBalancer`, or external runners (`ext-plugin-pre-req`), record: plugin type & name, loading mode (SPI / explicit config / external runner address), whether config compilation happens once at load time, any remote call or blocking I/O, per-request logging state, and functional verification output.
 
-For stable throughput, check error rate first, then P99, then QPS.
+---
 
-## 7. Plugin tests
+## 6. Common Bottleneck Signals
 
-Filters and LoadBalancers are both on the request path, so plugin benchmarks should record how the plugin is loaded and what it does.
-
-| Field | Meaning |
-| --- | --- |
-| plugin type | Filter / LoadBalancer |
-| plugin name | `getName()` or strategy name |
-| class name | Fully qualified class name |
-| JAR path | Example: `plugins/demo-plugin.jar` |
-| loading mode | SPI / explicit class path config |
-| YAML declaration | Whether explicit config is required |
-| remote call | Whether the plugin calls another service |
-| blocking I/O | Whether the plugin blocks the request path |
-| request-level logging | Whether it logs every request |
-| load verification | Gateway startup log |
-| behavior verification | Request result or business log |
-
-SPI loading is convenient when a plugin should be discovered automatically. Explicit class path config is more flexible when different environments need different plugins.
-
-## 8. Nginx comparison
-
-Nginx is a useful reverse-proxy baseline. It has a different goal from Rover Gateway, but the comparison helps identify whether Rover’s basic proxy path is heavy.
-
-Compare at least:
-
-| Case | Purpose |
-| --- | --- |
-| Direct demo | Upstream baseline |
-| Nginx -> demo | Dedicated reverse-proxy baseline |
-| Rover Gateway static path | Rover base proxy cost |
-| Rover Gateway + Nameserver | Rover discovery path cost |
-
-Nginx is expected to be faster in a pure proxy scenario. It is a mature dedicated proxy with a short hot path. Rover Gateway also includes Java Filter, discovery, routing, load balancing, metrics, and plugin extension.
-
-The useful comparison is:
-
-```text
-Rover static path - Direct demo
-Rover Nameserver path - Rover static path
-Each feature enabled - Rover minimal path
-```
-
-## 9. Common bottleneck signals
-
-| Symptom | Possible cause | Next step |
+| Symptom | Likely Cause | Next Step |
 | --- | --- | --- |
-| Direct demo is slow | Upstream or machine bottleneck | Fix upstream baseline first |
-| Gateway static path is much slower | Proxying, thread hops, aggregation, allocation | Inspect Gateway hot path |
-| Nameserver mode is much slower | Discovery cache, instance selection, LB | Check remote calls, list copies, locks |
-| metrics increases P99 | Metric hot-path cost | Reduce labels and allocations |
-| full trace is slow | Trace recording cost | Use sampling or slow-request tracing |
-| access log is slow | Request-level log I/O | Use async logs or reduce log volume |
-| larger payloads increase P99 | Aggregation, copy, GC | Limit sizes or evaluate streaming proxy |
-| more routes increase latency linearly | Route matching structure | Precompile routes or add an index |
-| low CPU but high latency | Queues, connections, upstream wait | Capture thread dumps and in-flight metrics |
-| high CPU but low QPS | CPU hotspot or allocation pressure | Use a profiler or JFR |
+| Direct upstream is slow | Upstream stub or load generator bottleneck | Use a fast Netty/Nginx upstream or separate load host |
+| Throughput cut in half (~24–27k) | Fallback `DEBUG` logging or `accessLog: true` | Verify bundled `INFO` `logback.xml` and disable `accessLog` during load tests |
+| Lower throughput inside Linux Docker | Netty fell back to NIO instead of Epoll | Confirm `ioTransport=epoll` in startup logs |
+| RSS climbs on large payloads / OOM | Missing `-XX:MaxDirectMemorySize` or custom plugin buffering | Cap direct memory and verify zero full-body buffering |
+| Low CPU but high P99 | `maxInflight` / pool queueing or slow upstream | Inspect `/_manage/metrics` (`inflight_requests`) and pool limits |
+| `docker stats` reads ~0.2% CPU on short bursts | 40k requests finished in <1s before stats sample | Use sustained `hey -z 15s` runs to measure saturated CPU% |
 
-## 10. Report structure
-
-A public benchmark report should include:
-
-```text
-1. Environment
-2. Topology
-3. Method
-4. Direct demo baseline
-5. Gateway static path
-6. Gateway + Nameserver
-7. Feature overhead
-8. Plugin overhead
-9. Payload / route count / upstream latency
-10. Nginx baseline
-11. Bottleneck analysis
-12. Planned optimizations
-13. Raw data location
-```
-
-Keep raw outputs and configuration snapshots when publishing benchmark numbers. That makes the result easier to reproduce and easier for users to compare with their own environment.
+See [Performance Tuning & Troubleshooting](./troubleshooting-performance.md) for detailed tuning levers and diagnosis steps.
