@@ -14,6 +14,8 @@ import com.rover.gateway.core.route.RouteValidator;
 import com.rover.gateway.core.runtime.GatewayRuntime.OperationRecord;
 import com.rover.gateway.core.runtime.GatewayRuntime.OperationStatus;
 import com.rover.gateway.core.runtime.GatewayRuntime.RouteChangeResult;
+import com.rover.gateway.core.sync.ConfigSyncBus;
+import com.rover.gateway.core.sync.ConfigSyncEvent;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -26,6 +28,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
 
@@ -71,6 +77,11 @@ public class RouteTableManager {
     private int revision;
     private String appliedOperationId = "";
     private final Deque<VersionedRoutes> history = new ArrayDeque<>();
+    private volatile ConfigSyncBus configSyncBus;
+    private AutoCloseable syncSubscription;
+    private volatile ExecutorService reloadExecutor;
+    private final AtomicBoolean reloadQueued = new AtomicBoolean(false);
+    private final AtomicLong remoteReloadCount = new AtomicLong();
 
     public RouteTableManager(
             List<RouteConfig> initialRoutes,
@@ -104,6 +115,98 @@ public class RouteTableManager {
 
     public RouteOverlayStore getRouteOverlayStore() {
         return routeOverlayStore;
+    }
+
+    /**
+     * 可选挂载多节点配置同步总线（默认不挂载，不影响任何单机行为）。
+     *
+     * <p>挂载后，本地每次路由或插件落盘成功后自动广播变更事件；收到远端节点事件后，
+     * 在独立单线程执行器中异步触发 {@link #reloadFromStore()} 原子切换最新路由表与插件快照。
+     */
+    public synchronized void attachConfigSyncBus(ConfigSyncBus syncBus) {
+        if (this.syncSubscription != null) {
+            try {
+                this.syncSubscription.close();
+            } catch (Exception ex) {
+                log.debug("取消旧配置同步总线订阅异常: {}", ex.getMessage());
+            }
+            this.syncSubscription = null;
+        }
+        this.configSyncBus = syncBus;
+        if (syncBus == null) {
+            ExecutorService executor = this.reloadExecutor;
+            this.reloadExecutor = null;
+            if (executor != null) {
+                executor.shutdownNow();
+            }
+            reloadQueued.set(false);
+            return;
+        }
+        if (this.reloadExecutor == null || this.reloadExecutor.isShutdown()) {
+            String workerName = "rover-route-sync-reload-" + syncBus.nodeId();
+            this.reloadExecutor = Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, workerName);
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+        this.syncSubscription = syncBus.subscribe(this::onRemoteSyncEvent);
+    }
+
+    /** 卸载多节点配置同步总线并释放异步重载线程。 */
+    public synchronized void detachConfigSyncBus() {
+        attachConfigSyncBus(null);
+    }
+
+    /** 返回当前挂载的配置同步总线；单机模式未挂载时返回 {@code null}。 */
+    public ConfigSyncBus getConfigSyncBus() {
+        return configSyncBus;
+    }
+
+    /** 通过已挂载的配置同步总线广播外部主题变更（如插件组合模板或实例隔离变更）。 */
+    public void publishExternalChange(String topic) {
+        ConfigSyncBus bus = this.configSyncBus;
+        if (bus == null || topic == null || topic.isBlank()) {
+            return;
+        }
+        publishSyncEventQuietly(bus, topic.strip(), getRevision());
+    }
+
+    /** 通过远端事件或手动触发 {@link #reloadFromStore()} 实际完成热重载的累计次数。 */
+    public long getRemoteReloadCount() {
+        return remoteReloadCount.get();
+    }
+
+    /**
+     * 从共享持久存储原子重载最新路由与插件表（严格幂等且防旧版本覆盖）。
+     *
+     * @return 若共享存储存在更高版本并完成原子切换返回 {@code true}，否则返回 {@code false}
+     */
+    public synchronized boolean reloadFromStore() {
+        RouteOverlayStore.AppliedState state = routeOverlayStore.loadOrNull();
+        if (state == null || state.revision() <= revision) {
+            return false;
+        }
+        List<RouteConfig> normalized = routeValidator.normalizeAndValidate(
+                state.routes() == null ? List.of() : state.routes());
+        assignIdentities(normalized, List.of(), true);
+        RouteMatcher nextMatcher = new RouteMatcher(normalized);
+        List<RouteConfig> published = nextMatcher.listRoutes();
+        PreparedPublish publishRuntime = publisher.preparePublish(nextMatcher, published);
+        try {
+            routeMatcherRef.set(nextMatcher);
+            publishRuntime.commit();
+        } catch (RuntimeException | Error ex) {
+            publishRuntime.abort();
+            throw ex;
+        }
+        this.revision = state.revision();
+        this.appliedOperationId = state.appliedOperationId() == null ? "" : state.appliedOperationId();
+        pushHistory(new VersionedRoutes(this.revision, published));
+        remoteReloadCount.incrementAndGet();
+        log.info("已从共享存储原子重载路由表: count={}, revision={}, operationId={}",
+                published.size(), this.revision, this.appliedOperationId);
+        return true;
     }
 
     public synchronized void initializeManagedState() {
@@ -316,12 +419,18 @@ public class RouteTableManager {
             recordRejection(operationId, hash, OperationStatus.REJECTED, message);
             throw new IllegalArgumentException(message);
         }
-        return commitChange(expectedRevision, operationId, hash, current, "路由插件已热更新并落盘");
+        return commitChange(
+                expectedRevision, operationId, hash, current, "路由插件已热更新并落盘", ConfigSyncEvent.TOPIC_PLUGINS);
     }
 
-    /** 统一变更协议：幂等重放 → 乐观锁 → 校验 → 预构建 → 事务落盘 → 原子发布 → 记账。 */
+    /** 统一变更协议：幂等重放 → 乐观锁 → 校验 → 预构建 → 事务落盘 → 原子发布 → 记账 → 多节点广播。 */
     private RouteChangeResult commitChange(int expectedRevision, String operationId, String requestHash,
                                            List<RouteConfig> routes, String message) {
+        return commitChange(expectedRevision, operationId, requestHash, routes, message, ConfigSyncEvent.TOPIC_ROUTES);
+    }
+
+    private RouteChangeResult commitChange(int expectedRevision, String operationId, String requestHash,
+                                           List<RouteConfig> routes, String message, String syncTopic) {
         RouteChangeResult replayed = replayOf(operationId, requestHash);
         if (replayed != null) {
             return replayed;
@@ -372,9 +481,69 @@ public class RouteTableManager {
         revision = nextRevision;
         appliedOperationId = operationId == null ? "" : operationId;
         pushHistory(new VersionedRoutes(nextRevision, published));
+        publishSyncEventQuietly(this.configSyncBus, syncTopic, nextRevision);
         log.info("路由已热更新, count={}, revision={}, operationId={}, overlay={}",
                 published.size(), nextRevision, appliedOperationId, routeOverlayStore.getPath().toAbsolutePath());
         return new RouteChangeResult("APPLIED", nextRevision, appliedOperationId, message, published);
+    }
+
+    private void onRemoteSyncEvent(ConfigSyncEvent event) {
+        if (event == null) {
+            return;
+        }
+        ConfigSyncBus bus = this.configSyncBus;
+        if (bus != null && event.isFrom(bus.nodeId())) {
+            return;
+        }
+        if (!ConfigSyncEvent.TOPIC_ROUTES.equals(event.topic())
+                && !ConfigSyncEvent.TOPIC_PLUGINS.equals(event.topic())) {
+            return;
+        }
+        if (event.revision() <= getRevision()) {
+            return;
+        }
+        scheduleAsyncReload(event);
+    }
+
+    private void scheduleAsyncReload(ConfigSyncEvent event) {
+        ExecutorService executor = this.reloadExecutor;
+        if (executor == null || executor.isShutdown()) {
+            return;
+        }
+        if (!reloadQueued.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                try {
+                    while (true) {
+                        reloadQueued.set(false);
+                        reloadFromStore();
+                        if (!reloadQueued.get()) {
+                            break;
+                        }
+                    }
+                } catch (Throwable ex) {
+                    log.warn("处理远端配置同步事件并重载失败: eventId={}, topic={}, revision={}, reason={}",
+                            event.eventId(), event.topic(), event.revision(), ex.getMessage(), ex);
+                }
+            });
+        } catch (RuntimeException ex) {
+            reloadQueued.set(false);
+            log.debug("提交远端配置重载任务失败: {}", ex.getMessage());
+        }
+    }
+
+    private void publishSyncEventQuietly(ConfigSyncBus bus, String topic, long targetRevision) {
+        if (bus == null) {
+            return;
+        }
+        try {
+            bus.publish(ConfigSyncEvent.create(bus.nodeId(), topic, targetRevision));
+        } catch (RuntimeException ex) {
+            log.warn("广播多节点配置同步事件失败（不影响本地已提交变更）: topic={}, revision={}, reason={}",
+                    topic, targetRevision, ex.getMessage());
+        }
     }
 
     private void rejectInvalidatedIsolations(List<RouteConfig> candidate) {

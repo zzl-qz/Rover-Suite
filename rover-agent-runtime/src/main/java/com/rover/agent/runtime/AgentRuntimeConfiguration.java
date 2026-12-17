@@ -34,6 +34,9 @@ import com.rover.agent.runtime.action.GatewayConfigActionService;
 import com.rover.agent.runtime.action.GatewayConfigActionCommandRunner;
 import com.rover.agent.runtime.action.RouteWeightActionExecutor;
 import com.rover.agent.runtime.action.RiskBasedApprovalPolicy;
+import com.rover.agent.runtime.cluster.ClusterLeaseProperties;
+import com.rover.agent.runtime.cluster.DistributedLeaseManager;
+import com.rover.agent.runtime.cluster.JdbcDistributedLeaseManager;
 import com.rover.agent.runtime.journal.OpsJournal;
 import com.rover.agent.runtime.knowledge.ScopedKnowledgeStore;
 import com.rover.agent.runtime.llm.ChatModelGateway;
@@ -102,6 +105,38 @@ public class AgentRuntimeConfiguration {
         com.rover.common.db.DatabaseConfig dbConfig = com.rover.common.db.DatabaseConfig.resolve(
                 storageType, effectivePath, storageUrl, storageUsername, storagePassword, maxPoolSize);
         return AgentStore.open(dbConfig);
+    }
+
+    /** Admin 控制面 HA 分布式租约配置（支持 rover.cluster.lease.*，默认单机开箱即用）。 */
+    @Bean
+    public ClusterLeaseProperties clusterLeaseProperties(
+            @Value("${rover.cluster.lease.enabled:true}") boolean enabled,
+            @Value("${rover.cluster.lease.node-id:}") String nodeId,
+            @Value("${rover.cluster.lease.name:rover-admin-leader}") String leaseName,
+            @Value("${rover.cluster.lease.ttl-seconds:15}") long leaseTtlSeconds,
+            @Value("${rover.cluster.lease.renew-interval-seconds:5}") long renewIntervalSeconds) {
+        return ClusterLeaseProperties.ofSeconds(
+                enabled, nodeId, leaseName, leaseTtlSeconds, renewIntervalSeconds);
+    }
+
+    /**
+     * Admin 控制面 HA 分布式租约管理器（路线图 S7）：
+     * 持久化存储可用且开启租约时启用基于标准 SQL 的 {@link JdbcDistributedLeaseManager}，
+     * 内存模式或显式关闭时回退单机开箱即用实现，停机时自动释放全部租约。
+     */
+    @Bean(destroyMethod = "close")
+    public DistributedLeaseManager distributedLeaseManager(
+            AgentStore agentStore,
+            ClusterLeaseProperties clusterLeaseProperties) {
+        if (!clusterLeaseProperties.enabled() || !agentStore.persistent()) {
+            DistributedLeaseManager standalone = DistributedLeaseManager.standalone(clusterLeaseProperties);
+            standalone.start();
+            return standalone;
+        }
+        JdbcDistributedLeaseManager manager = new JdbcDistributedLeaseManager(
+                agentStore.durable().databaseConfig(), clusterLeaseProperties);
+        manager.start();
+        return manager;
     }
 
     @Bean
