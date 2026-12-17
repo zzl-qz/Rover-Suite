@@ -1,11 +1,5 @@
 package com.rover.gateway.core.plugin.builtin;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
 import com.rover.common.spi.filter.FilterChain;
 import com.rover.common.spi.filter.RequestContext;
 import com.rover.common.spi.plugin.PluginConfigReader;
@@ -15,36 +9,42 @@ import com.rover.common.spi.plugin.RoutePluginConstants;
 import com.rover.common.spi.plugin.RoutePluginFactory;
 import com.rover.common.util.Checks;
 import com.rover.gateway.core.filter.GatewayRequestContext;
+import com.rover.gateway.core.plugin.jwt.JwkKey;
+import com.rover.gateway.core.plugin.jwt.JwkParser;
+import com.rover.gateway.core.plugin.jwt.JwksKeyProvider;
+import com.rover.gateway.core.plugin.jwt.JwksKeySet;
+import com.rover.gateway.core.plugin.jwt.JwtAlgorithm;
+import com.rover.gateway.core.plugin.jwt.JwtSignatureVerifier;
+import com.rover.gateway.core.plugin.jwt.JwtTokenCodec;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.EventLoop;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.util.AsciiString;
-import java.io.IOException;
-import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
-import java.util.Base64;
-import java.util.Collection;
+import java.net.URI;
 import java.util.Collections;
-import java.util.Locale;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.LongSupplier;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
+import java.util.function.Supplier;
 
 /**
- * 内置 JWT 鉴权插件（{@code jwt-auth}）：基于 JDK 原生 {@link Mac} 零依赖校验 HS256/HS384/HS512 签名、
- * 算法白名单（严格拒绝 {@code alg:none}）、{@code exp}/{@code nbf}/{@code iss}/{@code aud} 声明。
+ * 内置 JWT 鉴权插件（{@code jwt-auth}）：基于纯 JDK 17 零新增依赖校验 HS256/HS384/HS512、
+ * RS256/RS384/RS512、ES256/ES384/ES512 签名，支持静态密钥、内联 JWKS、远程 {@code jwksUri}
+ * 与 OIDC {@code /.well-known/openid-configuration} 自动发现及平滑轮转。
  *
- * <p>热路径性能设计：
+ * <p>安全与性能设计：
  * <ul>
- *   <li>每个插件实例持有有界并发已验签 Token 缓存（最多 4,096 条，仅缓存完整验签通过的合法 Token），
- *       命中时零 Base64/HMAC/JSON 分配且每次严格重验 {@code exp}/{@code nbf}，过期立即剔除并拒绝；</li>
- *   <li>未命中路径采用插件实例绑定的预初始化 {@link Mac} 与线程本地 ASCII 缓冲，避免每请求重复密钥调度与大数组分配，
- *       并用流式 {@link JsonParser} 校验 Header {@code alg} 消除冗余 Map 分配。</li>
+ *   <li>严格算法白名单（禁止 {@code alg:none}，且在结构上彻底隔离对称与非对称验签路径，防算法混淆攻击）；</li>
+ *   <li>单插件实例持有 4,096 槽有界已验签 Token 缓存，覆盖 HS/RS/ES 全部算法，命中时零加密/JSON 分配且重验
+ *       {@code exp}/{@code nbf} 与密钥集版本号；</li>
+ *   <li>未命中路径对 {@code kid} 走 O(1) 不可变快照无锁查找，未知 {@code kid} 走单飞异步刷新与冷却防击穿限频。</li>
  * </ul>
  */
 public final class JwtAuthPluginFactory implements RoutePluginFactory {
@@ -58,30 +58,22 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
     static final int VERIFIED_TOKEN_CACHE_MAX_SIZE = 4096;
     private static final int CACHE_RING_MASK = VERIFIED_TOKEN_CACHE_MAX_SIZE - 1;
     private static final int MAX_CACHED_HEADER_LENGTH = 8192;
-    private static final int SCRATCH_INITIAL_CAPACITY = 1024;
-    private static final int SCRATCH_MAX_RETAINED_CAPACITY = 16384;
 
-    private static final String DEFAULT_ALGORITHM = "HS256";
     private static final String DEFAULT_HEADER = "Authorization";
     private static final String DEFAULT_PREFIX = "Bearer ";
     private static final long DEFAULT_CLOCK_SKEW_SECONDS = 30L;
     private static final int DEFAULT_STATUS = 401;
     private static final String DEFAULT_MESSAGE = "Unauthorized";
+    private static final long DEFAULT_JWKS_REFRESH_SECONDS = 300L;
+    private static final long DEFAULT_JWKS_TIMEOUT_MS = 3000L;
+    private static final long DEFAULT_JWKS_MIN_UNKNOWN_KID_REFRESH_SECONDS = 15L;
 
-    private static final double DOUBLE_LONG_MIN = -9223372036854775808.0d;
-    private static final double DOUBLE_LONG_MAX_EXCLUSIVE = 9223372036854775808.0d;
-
-    private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final JsonFactory JSON_FACTORY = MAPPER.getFactory();
-    private static final ObjectReader CLAIMS_MAP_READER =
-            MAPPER.readerFor(new TypeReference<Map<String, Object>>() {
-            });
     private static final LongSupplier SYSTEM_EPOCH_SECONDS = () -> System.currentTimeMillis() / 1000L;
 
     private static final PluginMetadata METADATA = PluginMetadata.of(
             NAME,
             DEFAULT_PRIORITY,
-            "零依赖校验 HS256/HS384/HS512 JWT 签名与标准声明并透传用户主体",
+            "零依赖校验 HS/RS/ES 系列 JWT 签名、标准声明，支持 PEM/JWKS/OIDC 自动发现与密钥平滑轮转",
             RoutePluginConstants.SOURCE_BUILTIN);
 
     @Override
@@ -101,14 +93,16 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
 
     @Override
     public RoutePlugin create(Map<String, Object> config) {
-        return create(config, SYSTEM_EPOCH_SECONDS);
+        return create(config, SYSTEM_EPOCH_SECONDS, System::nanoTime);
     }
 
     /** 供单元测试注入可控时钟（秒级），以便确定性验证缓存命中与过期剔除行为。 */
     RoutePlugin create(Map<String, Object> config, LongSupplier epochSecondsClock) {
-        String secret = PluginConfigReader.requiredString(config, "secret");
-        JwtAlgorithm algorithm = JwtAlgorithm.parse(
-                PluginConfigReader.string(config, "algorithm", DEFAULT_ALGORITHM));
+        return create(config, epochSecondsClock, System::nanoTime);
+    }
+
+    /** 供单元测试同时注入可控秒级时钟与单调纳秒时钟（用于验证 JWKS 未知 kid 刷新冷却窗口）。 */
+    RoutePlugin create(Map<String, Object> config, LongSupplier epochSecondsClock, LongSupplier nanoClock) {
         String header = BuiltinPluginSupport.validateHeaderName(
                 PluginConfigReader.string(config, "header", DEFAULT_HEADER),
                 "header");
@@ -130,11 +124,10 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
                 "status");
         String message = PluginConfigReader.string(config, "message", DEFAULT_MESSAGE);
 
-        SecretKeySpec secretKey = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), algorithm.jcaName);
+        JwtSignatureVerifier verifier = buildVerifier(config, nanoClock);
         LongSupplier clock = epochSecondsClock == null ? SYSTEM_EPOCH_SECONDS : epochSecondsClock;
         return new JwtAuthPlugin(
-                algorithm,
-                secretKey,
+                verifier,
                 header,
                 prefix,
                 issuer,
@@ -148,46 +141,203 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
                 clock);
     }
 
-    private enum JwtAlgorithm {
-        HS256("HS256", "HmacSHA256"),
-        HS384("HS384", "HmacSHA384"),
-        HS512("HS512", "HmacSHA512");
+    private static JwtSignatureVerifier buildVerifier(Map<String, Object> config, LongSupplier nanoClock) {
+        KeySource source = detectKeySource(config);
+        Set<JwtAlgorithm> configuredAlgorithms = parseConfiguredAlgorithms(config);
 
-        private final String jwtName;
-        private final String jcaName;
+        return switch (source) {
+            case SECRET -> {
+                String secret = PluginConfigReader.requiredString(config, "secret");
+                Set<JwtAlgorithm> allowed = configuredAlgorithms != null
+                        ? configuredAlgorithms
+                        : EnumSet.of(JwtAlgorithm.HS256);
+                yield JwtSignatureVerifier.forHmac(secret, allowed);
+            }
+            case PUBLIC_KEY -> {
+                String pem = PluginConfigReader.requiredString(config, "publicKey");
+                JwkKey key = JwkParser.parsePublicKeyPem(pem);
+                Set<JwtAlgorithm> allowed = configuredAlgorithms != null
+                        ? configuredAlgorithms
+                        : defaultAlgorithmsForPublicKey(key);
+                validatePublicKeyAlgorithms(key, allowed);
+                yield JwtSignatureVerifier.forAsymmetric(JwksKeyProvider.staticKeys(List.of(key)), allowed);
+            }
+            case INLINE_JWKS -> {
+                List<JwkKey> keys = parseInlineJwks(config.get("jwks"));
+                Checks.isTrue(
+                        !keys.isEmpty(),
+                        () -> new IllegalArgumentException("配置项 'jwks' 未包含任何合法的 RSA/EC 验签公钥"));
+                Set<JwtAlgorithm> allowed = configuredAlgorithms != null
+                        ? configuredAlgorithms
+                        : JwtAlgorithm.allAsymmetric();
+                yield JwtSignatureVerifier.forAsymmetric(JwksKeyProvider.staticKeys(keys), allowed);
+            }
+            case JWKS_URI -> {
+                URI jwksUri = JwkParser.validateHttpUri(
+                        PluginConfigReader.requiredString(config, "jwksUri"),
+                        "jwksUri");
+                Set<JwtAlgorithm> allowed = configuredAlgorithms != null
+                        ? configuredAlgorithms
+                        : JwtAlgorithm.allAsymmetric();
+                validateAsymmetricOnly(allowed);
+                RemoteJwksTiming timing = parseRemoteTimings(config);
+                JwksKeyProvider provider = JwksKeyProvider.remoteJwks(
+                        jwksUri, timing.refreshSeconds, timing.timeoutMs, timing.minUnknownKidRefreshSeconds, nanoClock);
+                yield JwtSignatureVerifier.forAsymmetric(provider, allowed);
+            }
+            case OIDC_ISSUER -> {
+                URI discoveryUri = JwkParser.buildOidcDiscoveryUri(
+                        PluginConfigReader.requiredString(config, "oidcIssuer"));
+                Set<JwtAlgorithm> allowed = configuredAlgorithms != null
+                        ? configuredAlgorithms
+                        : JwtAlgorithm.allAsymmetric();
+                validateAsymmetricOnly(allowed);
+                RemoteJwksTiming timing = parseRemoteTimings(config);
+                JwksKeyProvider provider = JwksKeyProvider.oidcDiscovery(
+                        discoveryUri,
+                        timing.refreshSeconds,
+                        timing.timeoutMs,
+                        timing.minUnknownKidRefreshSeconds,
+                        nanoClock);
+                yield JwtSignatureVerifier.forAsymmetric(provider, allowed);
+            }
+        };
+    }
 
-        JwtAlgorithm(String jwtName, String jcaName) {
-            this.jwtName = jwtName;
-            this.jcaName = jcaName;
+    private static KeySource detectKeySource(Map<String, Object> config) {
+        boolean hasSecret = hasNonNull(config, "secret");
+        boolean hasPublicKey = hasNonNull(config, "publicKey");
+        boolean hasJwks = hasNonNull(config, "jwks");
+        boolean hasJwksUri = hasNonNull(config, "jwksUri");
+        boolean hasOidcIssuer = hasNonNull(config, "oidcIssuer");
+
+        int count = (hasSecret ? 1 : 0)
+                + (hasPublicKey ? 1 : 0)
+                + (hasJwks ? 1 : 0)
+                + (hasJwksUri ? 1 : 0)
+                + (hasOidcIssuer ? 1 : 0);
+        if (count == 0) {
+            throw new IllegalArgumentException(
+                    "缺少密钥配置：必须指定 secret/publicKey/jwks/jwksUri/oidcIssuer 之一");
         }
+        if (count > 1) {
+            throw new IllegalArgumentException(
+                    "密钥来源配置冲突：secret/publicKey/jwks/jwksUri/oidcIssuer 仅允许指定一项");
+        }
+        if (hasSecret) {
+            return KeySource.SECRET;
+        }
+        if (hasPublicKey) {
+            return KeySource.PUBLIC_KEY;
+        }
+        if (hasJwks) {
+            return KeySource.INLINE_JWKS;
+        }
+        return hasJwksUri ? KeySource.JWKS_URI : KeySource.OIDC_ISSUER;
+    }
 
-        static JwtAlgorithm parse(String raw) {
-            String normalized = Checks.isNotBlank(raw, () -> new IllegalArgumentException("配置项 'algorithm' 不能为空"))
-                    .toUpperCase(Locale.ROOT);
-            return switch (normalized) {
-                case "HS256" -> HS256;
-                case "HS384" -> HS384;
-                case "HS512" -> HS512;
-                default -> throw new IllegalArgumentException(
-                        "不支持的 JWT 签名算法: " + raw + "，仅允许 HS256/HS384/HS512");
-            };
+    private static Set<JwtAlgorithm> parseConfiguredAlgorithms(Map<String, Object> config) {
+        boolean hasSingle = hasNonNull(config, "algorithm");
+        boolean hasMulti = hasNonNull(config, "algorithms");
+        if (hasSingle && hasMulti) {
+            throw new IllegalArgumentException("配置项 'algorithm' 与 'algorithms' 不能同时指定");
+        }
+        if (hasSingle) {
+            return EnumSet.of(JwtAlgorithm.parseConfig(PluginConfigReader.string(config, "algorithm")));
+        }
+        if (hasMulti) {
+            List<String> rawList = BuiltinPluginSupport.stringOrList(config, "algorithms");
+            Checks.isTrue(!rawList.isEmpty(), () -> new IllegalArgumentException("配置项 'algorithms' 不能为空"));
+            EnumSet<JwtAlgorithm> result = EnumSet.noneOf(JwtAlgorithm.class);
+            for (String item : rawList) {
+                result.add(JwtAlgorithm.parseConfig(item));
+            }
+            return result;
+        }
+        return null;
+    }
+
+    private static Set<JwtAlgorithm> defaultAlgorithmsForPublicKey(JwkKey key) {
+        if (key.family() == JwtAlgorithm.KeyFamily.RSA) {
+            return JwtAlgorithm.allRsa();
+        }
+        return EnumSet.of(key.ecCurve().expectedAlgorithm());
+    }
+
+    private static void validatePublicKeyAlgorithms(JwkKey key, Set<JwtAlgorithm> allowed) {
+        validateAsymmetricOnly(allowed);
+        for (JwtAlgorithm alg : allowed) {
+            if (!key.supports(alg)) {
+                throw new IllegalArgumentException(
+                        "配置项 'publicKey' 的密钥类型/曲线与允许算法不匹配: " + alg.jwtName());
+            }
         }
     }
 
-    /** 完整验签通过后的不可变令牌快照，热路径命中时仅需重验时间边界。 */
+    private static void validateAsymmetricOnly(Set<JwtAlgorithm> allowed) {
+        for (JwtAlgorithm alg : allowed) {
+            if (!alg.isAsymmetric()) {
+                throw new IllegalArgumentException(
+                        "非对称密钥源（publicKey/jwks/jwksUri/oidcIssuer）禁止启用对称算法: " + alg.jwtName());
+            }
+        }
+    }
+
+    private static List<JwkKey> parseInlineJwks(Object raw) {
+        if (raw instanceof String json) {
+            return JwkParser.parseJwksJson(json);
+        }
+        if (raw instanceof Map<?, ?> map) {
+            return JwkParser.parseJwksMap(map);
+        }
+        throw new IllegalArgumentException("配置项 'jwks' 必须为 JWKS JSON 字符串或对象 Map");
+    }
+
+    private static RemoteJwksTiming parseRemoteTimings(Map<String, Object> config) {
+        long refreshSeconds = PluginConfigReader.longValue(
+                config, "jwksRefreshSeconds", DEFAULT_JWKS_REFRESH_SECONDS);
+        long timeoutMs = PluginConfigReader.longValue(
+                config, "jwksTimeoutMs", DEFAULT_JWKS_TIMEOUT_MS);
+        long minUnknownKidRefreshSeconds = PluginConfigReader.longValue(
+                config, "jwksMinUnknownKidRefreshSeconds", DEFAULT_JWKS_MIN_UNKNOWN_KID_REFRESH_SECONDS);
+        Checks.isTrue(refreshSeconds > 0L, () -> new IllegalArgumentException("配置项 'jwksRefreshSeconds' 必须大于 0"));
+        Checks.isTrue(timeoutMs > 0L, () -> new IllegalArgumentException("配置项 'jwksTimeoutMs' 必须大于 0"));
+        Checks.isTrue(
+                minUnknownKidRefreshSeconds >= 0L,
+                () -> new IllegalArgumentException("配置项 'jwksMinUnknownKidRefreshSeconds' 不能为负数"));
+        return new RemoteJwksTiming(refreshSeconds, timeoutMs, minUnknownKidRefreshSeconds);
+    }
+
+    private static boolean hasNonNull(Map<String, Object> config, String key) {
+        return config != null && config.get(key) != null;
+    }
+
+    private enum KeySource {
+        SECRET,
+        PUBLIC_KEY,
+        INLINE_JWKS,
+        JWKS_URI,
+        OIDC_ISSUER
+    }
+
+    private record RemoteJwksTiming(long refreshSeconds, long timeoutMs, long minUnknownKidRefreshSeconds) {
+    }
+
+    /** 完整验签通过后的不可变令牌快照，热路径命中时仅需重验时间边界与密钥集版本号。 */
     private record VerifiedToken(
             Map<String, Object> claims,
             String subject,
             boolean hasExp,
             long expEpochSec,
             boolean hasNbf,
-            long nbfEpochSec) {
+            long nbfEpochSec,
+            long keySetVersion) {
 
         boolean isTimeValid(long nowSeconds, long clockSkewSeconds) {
-            if (hasExp && nowSeconds >= saturatedAdd(expEpochSec, clockSkewSeconds)) {
+            if (hasExp && nowSeconds >= JwtTokenCodec.saturatedAdd(expEpochSec, clockSkewSeconds)) {
                 return false;
             }
-            if (hasNbf && saturatedAdd(nowSeconds, clockSkewSeconds) < nbfEpochSec) {
+            if (hasNbf && JwtTokenCodec.saturatedAdd(nowSeconds, clockSkewSeconds) < nbfEpochSec) {
                 return false;
             }
             return true;
@@ -196,12 +346,7 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
 
     static final class JwtAuthPlugin implements RoutePlugin {
 
-        private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
-        private static final ThreadLocal<byte[]> SCRATCH_BUFFER =
-                ThreadLocal.withInitial(() -> new byte[SCRATCH_INITIAL_CAPACITY]);
-
-        private final JwtAlgorithm algorithm;
-        private final ThreadLocal<Mac> macHolder;
+        private final JwtSignatureVerifier verifier;
         private final String header;
         private final AsciiString headerAscii;
         private final String prefix;
@@ -221,8 +366,7 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
         private final AtomicInteger evictionCursor = new AtomicInteger();
 
         private JwtAuthPlugin(
-                JwtAlgorithm algorithm,
-                SecretKeySpec secretKey,
+                JwtSignatureVerifier verifier,
                 String header,
                 String prefix,
                 String issuer,
@@ -234,8 +378,7 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
                 int status,
                 String message,
                 LongSupplier epochSecondsClock) {
-            this.algorithm = algorithm;
-            this.macHolder = ThreadLocal.withInitial(() -> initMac(algorithm.jcaName, secretKey));
+            this.verifier = verifier;
             this.header = header;
             this.headerAscii = AsciiString.cached(header);
             this.prefix = prefix;
@@ -254,6 +397,12 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
         /** 暴露当前缓存条目数供单测验证有界淘汰与过期即时剔除。 */
         int cachedTokenCount() {
             return verifiedCache.size();
+        }
+
+        @Override
+        public void close() {
+            verifier.close();
+            verifiedCache.clear();
         }
 
         @Override
@@ -276,20 +425,100 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
                     verifiedCache.remove(rawHeader, verified);
                     return reject(context);
                 }
-            } else {
-                String token = extractToken(rawHeader);
-                if (token == null) {
-                    return reject(context);
+                if (verified.keySetVersion() == verifier.keySetVersion()) {
+                    return completeVerified(context, nettyHeaders, chain, verified);
                 }
-                verified = verifyAndParse(token, nowSeconds);
-                if (verified == null) {
-                    return reject(context);
-                }
-                if (rawHeader.length() <= MAX_CACHED_HEADER_LENGTH) {
-                    cacheVerifiedToken(rawHeader, verified);
-                }
+                // 远程 JWKS 发生轮转变更时剔除旧版本缓存并重新验签，确保已撤销密钥即时失效。
+                verifiedCache.remove(rawHeader, verified);
             }
 
+            String token = extractToken(rawHeader);
+            if (token == null) {
+                return reject(context);
+            }
+            return verifyUncachedToken(context, nettyHeaders, chain, rawHeader, token, nowSeconds);
+        }
+
+        private CompletableFuture<Void> verifyUncachedToken(
+                RequestContext context,
+                HttpHeaders nettyHeaders,
+                FilterChain chain,
+                String rawHeader,
+                String token,
+                long nowSeconds) {
+            JwtTokenCodec.ParsedJwt parsed = JwtTokenCodec.parseStructureAndHeader(token, verifier);
+            if (parsed == null) {
+                return reject(context);
+            }
+
+            JwtSignatureVerifier.VerifyResult result = verifier.verifyCurrent(
+                    parsed.algorithm(), parsed.kid(), token, parsed.dot2(), parsed.providedSignature());
+            if (result.status() == JwtSignatureVerifier.VerifyStatus.VALID) {
+                return finishAfterSignatureVerified(
+                        context, nettyHeaders, chain, rawHeader, token, parsed, nowSeconds, result.keySetVersion());
+            }
+            if (result.status() == JwtSignatureVerifier.VerifyStatus.NEEDS_REFRESH) {
+                CompletableFuture<JwksKeySet> refreshFuture = verifier.refreshOnUnknownKid();
+                if (refreshFuture == null) {
+                    return reject(context);
+                }
+                return refreshFuture.thenCompose(refreshedKeys ->
+                        dispatchOnEventLoopIfNeeded(context, () -> {
+                            if (context.isCompleted()) {
+                                return CompletableFuture.completedFuture(null);
+                            }
+                            JwtSignatureVerifier.VerifyResult retry = verifier.verifyWithKeySet(
+                                    refreshedKeys,
+                                    parsed.algorithm(),
+                                    parsed.kid(),
+                                    token,
+                                    parsed.dot2(),
+                                    parsed.providedSignature());
+                            if (retry.status() != JwtSignatureVerifier.VerifyStatus.VALID) {
+                                return reject(context);
+                            }
+                            return finishAfterSignatureVerified(
+                                    context,
+                                    nettyHeaders,
+                                    chain,
+                                    rawHeader,
+                                    token,
+                                    parsed,
+                                    epochSecondsClock.getAsLong(),
+                                    retry.keySetVersion());
+                        }));
+            }
+            return reject(context);
+        }
+
+        private CompletableFuture<Void> finishAfterSignatureVerified(
+                RequestContext context,
+                HttpHeaders nettyHeaders,
+                FilterChain chain,
+                String rawHeader,
+                String token,
+                JwtTokenCodec.ParsedJwt parsed,
+                long nowSeconds,
+                long keySetVersion) {
+            Map<String, Object> claims = JwtTokenCodec.decodeClaims(token, parsed.dot1(), parsed.dot2());
+            if (claims == null) {
+                return reject(context);
+            }
+            VerifiedToken verified = validateAndBuildVerifiedToken(claims, nowSeconds, keySetVersion);
+            if (verified == null) {
+                return reject(context);
+            }
+            if (rawHeader.length() <= MAX_CACHED_HEADER_LENGTH) {
+                cacheVerifiedToken(rawHeader, verified);
+            }
+            return completeVerified(context, nettyHeaders, chain, verified);
+        }
+
+        private CompletableFuture<Void> completeVerified(
+                RequestContext context,
+                HttpHeaders nettyHeaders,
+                FilterChain chain,
+                VerifiedToken verified) {
             if (hideCredentials) {
                 if (nettyHeaders != null) {
                     nettyHeaders.remove(headerAscii);
@@ -310,6 +539,49 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
                 }
             }
             return chain.doFilter(context);
+        }
+
+        private CompletableFuture<Void> dispatchOnEventLoopIfNeeded(
+                RequestContext context,
+                Supplier<CompletableFuture<Void>> action) {
+            EventLoop eventLoop = resolveEventLoop(context);
+            if (eventLoop == null || eventLoop.inEventLoop()) {
+                return action.get();
+            }
+            CompletableFuture<Void> result = new CompletableFuture<>();
+            try {
+                eventLoop.execute(() -> {
+                    try {
+                        CompletableFuture<Void> next = action.get();
+                        if (next == null || (next.isDone() && !next.isCompletedExceptionally())) {
+                            result.complete(null);
+                            return;
+                        }
+                        next.whenComplete((ignored, err) -> {
+                            if (err != null) {
+                                result.completeExceptionally(err);
+                            } else {
+                                result.complete(null);
+                            }
+                        });
+                    } catch (Throwable ex) {
+                        result.completeExceptionally(ex);
+                    }
+                });
+            } catch (RejectedExecutionException ex) {
+                result.completeExceptionally(ex);
+            }
+            return result;
+        }
+
+        private static EventLoop resolveEventLoop(RequestContext context) {
+            if (context instanceof GatewayRequestContext gatewayContext) {
+                ChannelHandlerContext chc = gatewayContext.getChannelContext();
+                if (chc != null && chc.channel() != null) {
+                    return chc.channel().eventLoop();
+                }
+            }
+            return null;
         }
 
         private void cacheVerifiedToken(String cacheKey, VerifiedToken verified) {
@@ -339,97 +611,16 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
             return token.isEmpty() ? null : token;
         }
 
-        private VerifiedToken verifyAndParse(String token, long nowSeconds) {
-            int dot1 = token.indexOf('.');
-            if (dot1 <= 0) {
-                return null;
-            }
-            int dot2 = token.indexOf('.', dot1 + 1);
-            if (dot2 <= dot1 + 1 || dot2 >= token.length() - 1) {
-                return null;
-            }
-            if (token.indexOf('.', dot2 + 1) >= 0) {
-                return null;
-            }
-            byte[] providedSig = decodeBase64Url(token.substring(dot2 + 1));
-            if (providedSig == null || providedSig.length == 0) {
-                return null;
-            }
-            byte[] expectedSig = computeSignature(token, dot2);
-            if (expectedSig == null || !MessageDigest.isEqual(expectedSig, providedSig)) {
-                return null;
-            }
-            byte[] headerBytes = decodeBase64Url(token.substring(0, dot1));
-            if (headerBytes == null || !verifyHeaderAlgorithm(headerBytes)) {
-                return null;
-            }
-            byte[] payloadBytes = decodeBase64Url(token.substring(dot1 + 1, dot2));
-            Map<String, Object> claims = decodeClaimsObject(payloadBytes);
-            if (claims == null) {
-                return null;
-            }
-            return validateAndBuildVerifiedToken(claims, nowSeconds);
-        }
-
-        private byte[] computeSignature(String token, int signingInputLength) {
-            byte[] scratch = acquireScratch(signingInputLength);
-            for (int i = 0; i < signingInputLength; i++) {
-                char ch = token.charAt(i);
-                if (ch >= 0x80) {
-                    // 合法 Base64URL Header/Payload 仅含 ASCII 字符；含非 ASCII 字符直接拒绝。
-                    return null;
-                }
-                scratch[i] = (byte) ch;
-            }
-            Mac mac = macHolder.get();
-            try {
-                mac.update(scratch, 0, signingInputLength);
-                return mac.doFinal();
-            } catch (RuntimeException ex) {
-                mac.reset();
-                throw ex;
-            }
-        }
-
-        private boolean verifyHeaderAlgorithm(byte[] decoded) {
-            int start = skipAsciiWhitespace(decoded);
-            if (start < 0 || decoded[start] != '{') {
-                return false;
-            }
-            try (JsonParser parser = JSON_FACTORY.createParser(decoded, start, decoded.length - start)) {
-                if (parser.nextToken() != JsonToken.START_OBJECT) {
-                    return false;
-                }
-                boolean algMatched = false;
-                while (parser.nextToken() == JsonToken.FIELD_NAME) {
-                    String fieldName = parser.currentName();
-                    JsonToken valueToken = parser.nextToken();
-                    if ("alg".equals(fieldName)) {
-                        if (valueToken == JsonToken.VALUE_STRING) {
-                            algMatched = algorithm.jwtName.equals(parser.getText());
-                        } else {
-                            algMatched = false;
-                            parser.skipChildren();
-                        }
-                    } else {
-                        parser.skipChildren();
-                    }
-                }
-                return parser.currentToken() == JsonToken.END_OBJECT
-                        && parser.nextToken() == null
-                        && algMatched;
-            } catch (IOException ex) {
-                return false;
-            }
-        }
-
-        private VerifiedToken validateAndBuildVerifiedToken(Map<String, Object> claims, long nowSeconds) {
+        private VerifiedToken validateAndBuildVerifiedToken(
+                Map<String, Object> claims,
+                long nowSeconds,
+                long keySetVersion) {
             boolean hasExp = false;
             long expEpochSec = 0L;
             Object expRaw = claims.get("exp");
             if (expRaw != null) {
-                Long exp = toEpochSeconds(expRaw);
-                if (exp == null || nowSeconds >= saturatedAdd(exp, clockSkewSeconds)) {
+                Long exp = JwtTokenCodec.toEpochSeconds(expRaw);
+                if (exp == null || nowSeconds >= JwtTokenCodec.saturatedAdd(exp, clockSkewSeconds)) {
                     return null;
                 }
                 hasExp = true;
@@ -442,8 +633,8 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
             long nbfEpochSec = 0L;
             Object nbfRaw = claims.get("nbf");
             if (nbfRaw != null) {
-                Long nbf = toEpochSeconds(nbfRaw);
-                if (nbf == null || saturatedAdd(nowSeconds, clockSkewSeconds) < nbf) {
+                Long nbf = JwtTokenCodec.toEpochSeconds(nbfRaw);
+                if (nbf == null || JwtTokenCodec.saturatedAdd(nowSeconds, clockSkewSeconds) < nbf) {
                     return null;
                 }
                 hasNbf = true;
@@ -456,11 +647,11 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
                     return null;
                 }
             }
-            if (audience != null && !matchesAudience(claims.get("aud"), audience)) {
+            if (audience != null && !JwtTokenCodec.matchesAudience(claims.get("aud"), audience)) {
                 return null;
             }
 
-            String subject = extractSubject(claims);
+            String subject = JwtTokenCodec.extractSubject(claims);
             if (subjectHeader != null && subject != null && BuiltinPluginSupport.containsLineBreakOrNull(subject)) {
                 return null;
             }
@@ -470,114 +661,8 @@ public final class JwtAuthPluginFactory implements RoutePluginFactory {
                     hasExp,
                     expEpochSec,
                     hasNbf,
-                    nbfEpochSec);
+                    nbfEpochSec,
+                    keySetVersion);
         }
-
-        private static Mac initMac(String jcaName, SecretKeySpec secretKey) {
-            try {
-                Mac mac = Mac.getInstance(jcaName);
-                mac.init(secretKey);
-                return mac;
-            } catch (GeneralSecurityException ex) {
-                throw new IllegalStateException("JWT HMAC 验签初始化失败: " + jcaName, ex);
-            }
-        }
-
-        private static byte[] acquireScratch(int minLength) {
-            byte[] buf = SCRATCH_BUFFER.get();
-            if (buf.length >= minLength) {
-                return buf;
-            }
-            byte[] grown = new byte[Math.max(minLength, buf.length << 1)];
-            if (grown.length <= SCRATCH_MAX_RETAINED_CAPACITY) {
-                SCRATCH_BUFFER.set(grown);
-            }
-            return grown;
-        }
-
-        private static boolean matchesAudience(Object audRaw, String expected) {
-            if (audRaw instanceof String single) {
-                return expected.equals(single);
-            }
-            if (audRaw instanceof Collection<?> list) {
-                for (Object item : list) {
-                    if (item instanceof String candidate && expected.equals(candidate)) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
-        private static String extractSubject(Map<String, Object> claims) {
-            Object subRaw = claims.get("sub");
-            if (subRaw instanceof String sub && !sub.isBlank()) {
-                return sub;
-            }
-            return null;
-        }
-
-        private static byte[] decodeBase64Url(String part) {
-            try {
-                return URL_DECODER.decode(part);
-            } catch (IllegalArgumentException ex) {
-                return null;
-            }
-        }
-
-        private static Map<String, Object> decodeClaimsObject(byte[] decoded) {
-            if (decoded == null || decoded.length == 0) {
-                return null;
-            }
-            int start = skipAsciiWhitespace(decoded);
-            if (start < 0 || decoded[start] != '{') {
-                return null;
-            }
-            try {
-                Map<String, Object> parsed = CLAIMS_MAP_READER.readValue(decoded, start, decoded.length - start);
-                return parsed == null ? Map.of() : parsed;
-            } catch (IOException ex) {
-                return null;
-            }
-        }
-
-        private static int skipAsciiWhitespace(byte[] bytes) {
-            for (int i = 0; i < bytes.length; i++) {
-                byte b = bytes[i];
-                if (b != ' ' && b != '\t' && b != '\r' && b != '\n') {
-                    return i;
-                }
-            }
-            return -1;
-        }
-
-        private static Long toEpochSeconds(Object raw) {
-            if (raw instanceof Long || raw instanceof Integer || raw instanceof Short || raw instanceof Byte) {
-                return ((Number) raw).longValue();
-            }
-            if (raw instanceof BigInteger value) {
-                try {
-                    return value.longValueExact();
-                } catch (ArithmeticException ex) {
-                    return null;
-                }
-            }
-            if (raw instanceof Number number) {
-                double value = number.doubleValue();
-                if (!Double.isFinite(value) || value < DOUBLE_LONG_MIN || value >= DOUBLE_LONG_MAX_EXCLUSIVE) {
-                    return null;
-                }
-                return (long) Math.floor(value);
-            }
-            return null;
-        }
-    }
-
-    private static long saturatedAdd(long a, long b) {
-        long sum = a + b;
-        if (((a ^ sum) & (b ^ sum)) < 0L) {
-            return a >= 0L ? Long.MAX_VALUE : Long.MIN_VALUE;
-        }
-        return sum;
     }
 }
