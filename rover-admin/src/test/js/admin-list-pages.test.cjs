@@ -99,33 +99,6 @@ test('config refresh keeps dirty values and ignores an older concurrent snapshot
     assert.equal(state.configs[0]._saved, '600');
 });
 
-test('model status refresh preserves dirty form values and ignores older responses', async () => {
-    const old = deferred();
-    const current = deferred();
-    let calls = 0;
-    const state = page('model', () => (++calls === 1 ? old.promise : current.promise));
-    state.modelConfig = {
-        enabled: false, vendor: 'custom', timeoutSeconds: 30, baseUrl: 'http://old.test/v1',
-        model: 'old-model', fastModel: '', configured: true,
-    };
-    state.modelVendor = 'custom';
-    state.modelForm = {
-        enabled: false, apiKey: '', timeoutSeconds: 30, customBaseUrl: 'http://edited.test/v1',
-        customModel: 'edited-model', customFastModel: '',
-    };
-
-    const oldRequest = state.fetchModelConfig();
-    const currentRequest = state.fetchModelConfig();
-    current.resolve({ ...state.modelConfig, baseUrl: 'http://server.test/v1', model: 'server-model' });
-    await currentRequest;
-    old.resolve({ ...state.modelConfig, baseUrl: 'http://stale.test/v1', model: 'stale-model' });
-    await oldRequest;
-
-    assert.equal(state.modelForm.customBaseUrl, 'http://edited.test/v1');
-    assert.equal(state.modelForm.customModel, 'edited-model');
-    assert.equal(state.modelConfig.baseUrl, 'http://server.test/v1');
-});
-
 test('instances page generates exact multi-language SDK snippets and filters instances', () => {
     const state = page('instances', () => Promise.resolve([]));
     state.nameserverData = { managePort: 9889, clientApiEnabled: true, tokenConfigured: true };
@@ -214,8 +187,11 @@ test('shared page groups navigation, computes security warnings, and toggles liv
         Object.defineProperty(state, key, { get: get.bind(state) });
     }
 
-    assert.deepEqual(Array.from(state.navGroups, g => g.name), ['观测与诊断', '流量与治理', '智能与系统']);
+    assert.equal(state.page, 'dashboard');
+    assert.deepEqual(Array.from(state.navGroups, g => g.name), ['观测与诊断', '流量与治理', '系统管理']);
     assert.equal(state.navGroups.reduce((n, g) => n + g.items.length, 0), state.nav.length);
+    const navIds = Array.from(state.nav, item => item.id);
+    assert.deepEqual(navIds, ['dashboard', 'metrics', 'traces', 'events', 'routes', 'plugins', 'instances', 'configs']);
     state.toggleMobileNav();
     assert.equal(state.mobileNavOpen, true);
     state.switchPage('routes');
@@ -267,4 +243,44 @@ test('events sorts newest-first defensively and configs filters by keyword', asy
     cfgState.configSearch = 'samplerate';
     assert.equal(cfgState.configGroups[0].items.length, 1);
     assert.equal(cfgState.configGroups[1].items.length, 0);
+});
+
+test('control-plane index.html scripts and app.js boot cleanly with dashboard landing page', () => {
+    const staticDir = join(__dirname, '../../main/resources/static');
+    const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+    const scriptSrcs = [...html.matchAll(/<script\s+src="([^"]+)"><\/script>/g)].map(m => m[1]);
+    const appScripts = scriptSrcs.filter(src => src.startsWith('/js/'));
+    assert.ok(appScripts.length >= 10, 'expected control-plane scripts in index.html');
+
+    let mountedSelector = null;
+    let capturedOptions = null;
+    const context = {
+        window: {},
+        document: { cookie: '', hidden: false, addEventListener() {}, removeEventListener() {} },
+        URLSearchParams,
+        Vue: {
+            createApp(options) {
+                capturedOptions = options;
+                return { mount(selector) { mountedSelector = selector; } };
+            },
+        },
+        echarts: { init() { return { setOption() {}, resize() {}, dispose() {} }; } },
+    };
+    context.window = context;
+
+    for (const src of appScripts) {
+        const scriptPath = join(staticDir, src.replace(/^\//, ''));
+        vm.runInNewContext(readFileSync(scriptPath, 'utf8'), context, { filename: src });
+    }
+
+    assert.equal(mountedSelector, '#app');
+    assert.ok(capturedOptions && typeof capturedOptions.data === 'function');
+    const data = capturedOptions.data();
+    assert.equal(data.page, 'dashboard');
+    for (const item of data.nav) {
+        assert.ok(
+            html.includes(`v-if="page === '${item.id}'"`),
+            `index.html should render section for nav page ${item.id}`,
+        );
+    }
 });

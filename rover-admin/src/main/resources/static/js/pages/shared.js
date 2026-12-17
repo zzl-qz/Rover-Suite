@@ -19,9 +19,7 @@ window.RoverAdminPages.shared = {
                 { id: 'routes', label: '路由管理', group: '流量与治理', icon: ICONS.routes },
                 { id: 'plugins', label: '插件中心', group: '流量与治理', icon: ICONS.plugins },
                 { id: 'instances', label: '实例管理', group: '流量与治理', icon: ICONS.instances },
-                { id: 'workbench', label: 'Agent 工作台', group: '智能与系统', icon: ICONS.workbench },
-                { id: 'configs', label: '配置管理', group: '智能与系统', icon: ICONS.configs },
-                { id: 'model', label: '模型配置', group: '智能与系统', icon: ICONS.model },
+                { id: 'configs', label: '配置管理', group: '系统管理', icon: ICONS.configs },
             ],
             loading: false,
             updatedAt: 0,
@@ -62,14 +60,12 @@ window.RoverAdminPages.shared = {
             return {
                 dashboard: 'Gateway 数据面与 Nameserver 控制面实时总览',
                 metrics: '全局延迟、拒绝重试、版本分组与上游实例诊断',
-                workbench: '多轮追问的故障调查工作台，保留会话与证据链',
                 traces: '点击任意请求展开全链路阶段耗时',
                 routes: 'Radix Tree 路由匹配、灰度权重与插件热更新',
                 plugins: '按优先级编排的网关插件链与可复用模板',
                 instances: 'Nameserver 实时实例快照与多语言 HTTP 接入',
                 events: '按类型与服务筛选系统事件（最多缓存 200 条）',
                 configs: '按组件编辑运行时参数并即时下发',
-                model: '配置 Ops Agent 模型服务，密钥加密落盘',
             }[this.page] || '';
         },
         liveState() {
@@ -277,14 +273,12 @@ window.RoverAdminPages.shared = {
                     await this.fetchOverview();
                 }
                 if (this.page === 'traces') await this.fetchTraces();
-                if (this.page === 'workbench') await this.wbRefresh();
                 if (this.page === 'routes') await this.loadRoutesPage();
                 if (this.page === 'plugins') await this.loadPluginsPage();
                 if (this.page === 'metrics') await Promise.all([this.fetchRoutes(), this.refreshMetrics()]);
                 if (this.page === 'instances') await this.fetchInstances();
                 if (this.page === 'events') await this.fetchEvents();
                 if (this.page === 'configs') await this.fetchConfigs();
-                if (this.page === 'model') await this.fetchModelConfig();
             } finally {
                 this.loading = false;
             }
@@ -292,7 +286,6 @@ window.RoverAdminPages.shared = {
         pollCurrentPage() {
             if (document.hidden) return;
             if (this.page === 'traces') this.fetchTraces();
-            if (this.page === 'workbench') this.wbPollSession();
             if (this.page === 'routes') { this.fetchRoutes(); this.fetchInstanceIsolations(); }
             if (this.page === 'instances') this.fetchInstances();
             if (this.page === 'events') this.fetchEvents();

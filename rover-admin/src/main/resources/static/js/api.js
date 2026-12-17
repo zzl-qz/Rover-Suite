@@ -60,8 +60,8 @@
         var json = null;
         try { json = await res.json(); } catch (e) { /* 非 JSON */ }
         if (!res.ok) {
-            // 403（CSRF 失败）/409（会话已有任务）/429（限流或繁忙）同样透出服务端文案，不吞成裸 HTTP 码；
-            // 同时把状态码与错误体挂到异常上，调用方才能按 code / taskId 做分支处理。
+            // 403（CSRF 失败）/409（版本冲突）/429（限流或繁忙）同样透出服务端文案，不吞成裸 HTTP 码；
+            // 同时把状态码与错误体挂到异常上，调用方才能按状态码或响应体做分支处理。
             var error = new Error((json && json.message) ? json.message : ('HTTP ' + res.status));
             error.status = res.status;
             error.body = json;

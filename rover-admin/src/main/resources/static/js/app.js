@@ -15,14 +15,12 @@ createApp({
             P.shared.data(),
             P.dashboard.data(),
             P.metrics.data(),
-            P.workbench.data(),
             P.traces.data(),
             P.routes.data(),
             P.plugins.data(),
             P.instances.data(),
             P.events.data(),
             P.configs.data(),
-            P.model.data(),
         );
     },
 
@@ -31,18 +29,13 @@ createApp({
         P.shared.computed,
         P.dashboard.computed,
         P.metrics.computed,
-        P.workbench.computed,
         P.traces.computed,
         P.routes.computed,
         P.plugins.computed,
         P.instances.computed,
         P.events.computed,
         P.configs.computed,
-        P.model.computed,
     ),
-
-    // 目前只有工作台需要 watch（对话窗口的自动滚动）；其余页面按需再往这里加。
-    watch: Object.assign({}, P.workbench.watch),
 
     mounted() {
         this.$nextTick(() => this.initCharts());
@@ -61,7 +54,6 @@ createApp({
         this._visibilityHandler = () => {
             if (!document.hidden && this.page === 'dashboard' && !this.livePaused) this.fetchLive();
             if (!document.hidden && this.page === 'metrics') this.refreshMetrics();
-            if (!document.hidden && this.page === 'workbench') this.wbPollSession();
         };
         window.addEventListener('resize', this._resizeHandler);
         window.addEventListener('keydown', this._keydownHandler);
@@ -83,13 +75,11 @@ createApp({
         P.shared.methods,
         P.dashboard.methods,
         P.metrics.methods,
-        P.workbench.methods,
         P.traces.methods,
         P.routes.methods,
         P.plugins.methods,
         P.instances.methods,
         P.events.methods,
         P.configs.methods,
-        P.model.methods,
     ),
 }).mount('#app');
