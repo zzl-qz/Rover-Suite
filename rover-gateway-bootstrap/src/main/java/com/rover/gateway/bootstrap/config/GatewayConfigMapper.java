@@ -62,6 +62,10 @@ public final class GatewayConfigMapper {
                 .proxyOutbound(config.getProxyOutboundOrDefault());
 
         overrideIfPositive(server.getWorkerThreads(), builder::workerThreads);
+        if (server.getReusePort() != null) {
+            builder.reusePort(server.getReusePort());
+        }
+        overrideIfPositive(server.getTcpFastOpen(), builder::tcpFastOpen);
         overrideIfPositive(server.getMaxInflight(), builder::maxInflight);
         overrideIfPositive(server.getIdleTimeoutSeconds(), builder::inboundIdleTimeoutSeconds);
         overrideIfPositive(server.getRequestIdleTimeoutSeconds(), builder::requestIdleTimeoutSeconds);

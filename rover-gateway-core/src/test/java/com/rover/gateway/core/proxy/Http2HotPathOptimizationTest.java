@@ -42,6 +42,7 @@ import io.netty.handler.codec.http2.Http2FrameCodec;
 import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.handler.codec.http2.Http2HeadersFrame;
 import io.netty.handler.codec.http2.Http2Settings;
+import io.netty.util.AsciiString;
 import io.netty.util.ReferenceCountUtil;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
@@ -178,6 +179,38 @@ class Http2HotPathOptimizationTest {
             Http2Headers grpcOut = NettyHttp2StreamHandler.buildHttp2OutboundHeaders(
                     clientChannel.pipeline().firstContext(), getReq, target, null, true);
             assertEquals("trailers", grpcOut.get("te").toString());
+            assertSame(GatewayAlpnHandler.TE_TRAILERS, grpcOut.get(HttpHeaderNames.TE));
+
+            // 入站 HTTP/2 全小写 AsciiString 头 O(1) 透传 + 预编译 gRPC 常量复用
+            GatewayAlpnHandler.LowercaseTrackingHttpHeaders tracked =
+                    GatewayAlpnHandler.newLowercaseTrackingHeaders(4);
+            AsciiString passthroughKey = AsciiString.cached("x-h2-fast-key");
+            tracked.addTrustedLowercase(HttpHeaderNames.CONTENT_TYPE, new String("application/grpc"));
+            tracked.addTrustedLowercase(passthroughKey, AsciiString.cached("val-1"));
+            tracked.finishTrustedWrite();
+            DefaultHttpRequest h2Inbound = new DefaultHttpRequest(
+                    HttpVersion.HTTP_1_1, HttpMethod.POST, "/svc/Call", tracked);
+            assertTrue(NettyHttp2UpstreamClient.isGrpcRequestFast(h2Inbound));
+            Http2Headers fastOut = NettyHttp2StreamHandler.buildHttp2OutboundHeaders(
+                    clientChannel.pipeline().firstContext(), h2Inbound, target, null, true);
+            assertSame(GatewayAlpnHandler.CONTENT_TYPE_GRPC, fastOut.get(HttpHeaderNames.CONTENT_TYPE));
+            assertSame(GatewayAlpnHandler.TE_TRAILERS, fastOut.get(HttpHeaderNames.TE));
+            CharSequence outboundFastKey = null;
+            for (java.util.Map.Entry<CharSequence, CharSequence> e : fastOut) {
+                if (passthroughKey.contentEquals(e.getKey())) {
+                    outboundFastKey = e.getKey();
+                    break;
+                }
+            }
+            assertSame(passthroughKey, outboundFastKey, "已校验全小写 AsciiString 头名应直接 O(1) 原样透传");
+
+            // 若过滤器/插件中途注入混合大小写头，自动退回小写规范化，保证 RFC 7540 合规
+            h2Inbound.headers().set("X-Plugin-Mixed", "ok");
+            assertFalse(GatewayAlpnHandler.isAllLowercaseAsciiHeaders(h2Inbound.headers()));
+            Http2Headers safeOut = NettyHttp2StreamHandler.buildHttp2OutboundHeaders(
+                    clientChannel.pipeline().firstContext(), h2Inbound, target, null, true);
+            assertEquals("ok", safeOut.get("x-plugin-mixed").toString());
+            assertNull(safeOut.get("X-Plugin-Mixed"));
         } finally {
             clientChannel.finishAndReleaseAll();
         }
@@ -317,14 +350,14 @@ class Http2HotPathOptimizationTest {
 
             Http2Headers init = new DefaultHttp2Headers()
                     .status("200")
-                    .set("content-type", HttpConstants.MEDIA_TYPE_GRPC);
+                    .set(HttpHeaderNames.CONTENT_TYPE, HttpConstants.MEDIA_TYPE_GRPC);
             DefaultHttp2DataFrame data = new DefaultHttp2DataFrame(
                     Unpooled.copiedBuffer("grpc-payload", StandardCharsets.UTF_8), false);
             Http2Headers trailers = new DefaultHttp2Headers()
-                    .set(HttpConstants.GRPC_STATUS_HEADER, "0")
-                    .set(HttpConstants.GRPC_MESSAGE_HEADER, "ok")
-                    .set("x-trailer-ok", "yes")
-                    .set("connection", "keep-alive");
+                    .set(GatewayAlpnHandler.GRPC_STATUS_HEADER, "0")
+                    .set(GatewayAlpnHandler.GRPC_MESSAGE_HEADER, "ok")
+                    .set(AsciiString.cached("x-trailer-ok"), "yes")
+                    .set(HttpHeaderNames.CONNECTION, "keep-alive");
 
             upstreamStream.writeInbound(
                     new DefaultHttp2HeadersFrame(init, false),
@@ -340,10 +373,16 @@ class Http2HotPathOptimizationTest {
             Object outBody = clientChannel.readOutbound();
             Object outTrailers = clientChannel.readOutbound();
             try {
-                assertInstanceOf(HttpResponse.class, outHead);
+                HttpResponse resp = assertInstanceOf(HttpResponse.class, outHead);
+                assertTrue(GatewayAlpnHandler.isAllLowercaseAsciiHeaders(resp.headers()));
+                assertSame(GatewayAlpnHandler.CONTENT_TYPE_GRPC,
+                        resp.headers().valueCharSequenceIterator(HttpHeaderNames.CONTENT_TYPE).next());
                 HttpContent bodyChunk = assertInstanceOf(HttpContent.class, outBody);
                 assertEquals("grpc-payload", bodyChunk.content().toString(StandardCharsets.UTF_8));
                 LastHttpContent last = assertInstanceOf(LastHttpContent.class, outTrailers);
+                assertTrue(GatewayAlpnHandler.isAllLowercaseAsciiHeaders(last.trailingHeaders()));
+                assertSame(GatewayAlpnHandler.GRPC_STATUS_OK,
+                        last.trailingHeaders().valueCharSequenceIterator(GatewayAlpnHandler.GRPC_STATUS_HEADER).next());
                 assertEquals("0", last.trailingHeaders().get(HttpConstants.GRPC_STATUS_HEADER));
                 assertEquals("ok", last.trailingHeaders().get(HttpConstants.GRPC_MESSAGE_HEADER));
                 assertEquals("yes", last.trailingHeaders().get("x-trailer-ok"));

@@ -43,6 +43,7 @@ final class GatewayConfigValidator {
 
     private static final String NAMESERVER_ADDRESS_CONFIG = "discovery.nameserver.address";
     private static final int MAX_WORKER_THREADS = 256;
+    private static final int MAX_TCP_FAST_OPEN = 65_535;
     private static final BigInteger MIN_INT_VALUE = BigInteger.valueOf(Integer.MIN_VALUE);
     private static final BigInteger MAX_INT_VALUE = BigInteger.valueOf(Integer.MAX_VALUE);
 
@@ -58,6 +59,7 @@ final class GatewayConfigValidator {
         validateNotNegative("proxy.maxConnectionsPerEventLoop", gateway.getProxy().getMaxConnectionsPerEventLoop());
         validateNotNegative("proxy.maxPendingAcquires", gateway.getProxy().getMaxPendingAcquires());
         validateWorkerThreads(gateway.getServer().getWorkerThreads());
+        validateTcpFastOpen(gateway.getServer().getTcpFastOpen());
         validateNotNegative("server.maxInflight", gateway.getServer().getMaxInflight());
         validateNotNegative("server.idleTimeoutSeconds", gateway.getServer().getIdleTimeoutSeconds());
         validateNotNegative("server.maxWebSocketConnections", gateway.getServer().getMaxWebSocketConnections());
@@ -120,6 +122,13 @@ final class GatewayConfigValidator {
                 () -> new IllegalStateException(
                         "Gateway 配置 server.workerThreads 必须在 0~" + MAX_WORKER_THREADS
                                 + " 之间：" + workerThreads));
+    }
+
+    private static void validateTcpFastOpen(int tcpFastOpen) {
+        Checks.isTrue(tcpFastOpen >= 0 && tcpFastOpen <= MAX_TCP_FAST_OPEN,
+                () -> new IllegalStateException(
+                        "Gateway 配置 server.tcpFastOpen 必须在 0~" + MAX_TCP_FAST_OPEN
+                                + " 之间：" + tcpFastOpen));
     }
 
     private static void validateStorage(GatewayConfig config) {

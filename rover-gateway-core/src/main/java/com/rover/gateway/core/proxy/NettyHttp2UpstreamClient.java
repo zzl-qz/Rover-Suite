@@ -19,6 +19,7 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.codec.http.HttpContent;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
@@ -36,11 +37,13 @@ import io.netty.handler.ssl.ApplicationProtocolNames;
 import io.netty.handler.ssl.ApplicationProtocolNegotiationHandler;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
+import io.netty.util.AsciiString;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.Timeout;
 import io.netty.util.concurrent.Future;
 import java.io.IOException;
 import java.net.ConnectException;
+import java.util.Iterator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -125,7 +128,7 @@ final class NettyHttp2UpstreamClient {
             InboundBodyPipe body, boolean writeClientError, ProxyOptions options) {
         long startNanos = System.nanoTime();
         ProxyOptions effectiveOptions = options == null ? ProxyOptions.NONE : options;
-        boolean grpc = ProxyHeaderSupport.isGrpcRequest(request);
+        boolean grpc = isGrpcRequestFast(request);
         String effectiveTargetUrl;
         ParsedTarget target;
         try {
@@ -547,6 +550,44 @@ final class NettyHttp2UpstreamClient {
     /** 基于 {@link ParsedTarget#parse(String)} 轻量解析 HTTP/2 与 gRPC 目标 URL，消灭热路径 {@link URI#create}。 */
     static ParsedTarget parseTarget(String targetUrl) {
         return NettyHttp2StreamHandler.parseTarget(targetUrl);
+    }
+
+    /** 零分配判断入站请求是否为 gRPC（直接比较 CharSequence/AsciiString，避免 get()+toLowerCase() 分配）。 */
+    static boolean isGrpcRequestFast(HttpRequest request) {
+        if (request == null) {
+            return false;
+        }
+        Iterator<? extends CharSequence> values =
+                request.headers().valueCharSequenceIterator(HttpHeaderNames.CONTENT_TYPE);
+        if (!values.hasNext()) {
+            return false;
+        }
+        CharSequence ct = values.next();
+        if (ct == null) {
+            return false;
+        }
+        AsciiString grpcMedia = GatewayAlpnHandler.CONTENT_TYPE_GRPC;
+        if (ct == grpcMedia || grpcMedia.contentEquals(ct)) {
+            return true;
+        }
+        int start = 0;
+        int end = ct.length();
+        while (start < end && ct.charAt(start) <= ' ') {
+            start++;
+        }
+        while (end > start && ct.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        int len = end - start;
+        int grpcLen = grpcMedia.length();
+        if (len < grpcLen || !AsciiString.regionMatchesAscii(ct, true, start, grpcMedia, 0, grpcLen)) {
+            return false;
+        }
+        if (len == grpcLen) {
+            return true;
+        }
+        char sep = ct.charAt(start + grpcLen);
+        return sep == '+' || sep == ';';
     }
 
     private static boolean isConnectTimeout(Throwable cause) {

@@ -131,4 +131,62 @@ class GatewayConfigOptionalDefaultsTest {
             }
         }
     }
+
+    @Test
+    void reusePortAndTcpFastOpenSupportDefaultsSystemPropertyYamlOverrideAndValidation() {
+        String reuseKey = GatewayOptions.REUSE_PORT_PROPERTY;
+        String tfoKey = GatewayOptions.TCP_FAST_OPEN_PROPERTY;
+        String oldReuse = System.getProperty(reuseKey);
+        String oldTfo = System.getProperty(tfoKey);
+        try {
+            System.clearProperty(reuseKey);
+            System.clearProperty(tfoKey);
+
+            GatewayConfig defaults = new GatewayConfig();
+            assertEquals(false, defaults.isReusePortOrDefault());
+            assertEquals(0, defaults.getTcpFastOpenOrDefault());
+            assertEquals(false, defaults.toGatewayOptions().reusePort());
+            assertEquals(0, defaults.toGatewayOptions().tcpFastOpen());
+            assertDoesNotThrow(defaults::validate);
+
+            System.setProperty(reuseKey, "true");
+            System.setProperty(tfoKey, "256");
+            assertTrue(defaults.isReusePortOrDefault());
+            assertEquals(256, defaults.getTcpFastOpenOrDefault());
+            assertTrue(defaults.toGatewayOptions().reusePort());
+            assertEquals(256, defaults.toGatewayOptions().tcpFastOpen());
+
+            GatewayConfig yamlOverride = new GatewayConfig();
+            yamlOverride.gatewayProperties().getServer().setReusePort(false);
+            yamlOverride.gatewayProperties().getServer().setTcpFastOpen(1024);
+            assertDoesNotThrow(yamlOverride::validate);
+            assertEquals(false, yamlOverride.isReusePortOrDefault());
+            assertEquals(false, yamlOverride.toGatewayOptions().reusePort());
+            assertEquals(1024, yamlOverride.getTcpFastOpenOrDefault());
+            assertEquals(1024, yamlOverride.toGatewayOptions().tcpFastOpen());
+            assertEquals("true", System.getProperty(reuseKey), "不应污染全局系统属性");
+            assertEquals("256", System.getProperty(tfoKey), "不应污染全局系统属性");
+
+            GatewayConfig negativeTfo = new GatewayConfig();
+            negativeTfo.gatewayProperties().getServer().setTcpFastOpen(-1);
+            IllegalStateException negErr = assertThrows(IllegalStateException.class, negativeTfo::validate);
+            assertTrue(negErr.getMessage().contains("tcpFastOpen"));
+
+            GatewayConfig tooLargeTfo = new GatewayConfig();
+            tooLargeTfo.gatewayProperties().getServer().setTcpFastOpen(65_536);
+            IllegalStateException maxErr = assertThrows(IllegalStateException.class, tooLargeTfo::validate);
+            assertTrue(maxErr.getMessage().contains("tcpFastOpen"));
+        } finally {
+            if (oldReuse == null) {
+                System.clearProperty(reuseKey);
+            } else {
+                System.setProperty(reuseKey, oldReuse);
+            }
+            if (oldTfo == null) {
+                System.clearProperty(tfoKey);
+            } else {
+                System.setProperty(tfoKey, oldTfo);
+            }
+        }
+    }
 }

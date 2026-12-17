@@ -40,7 +40,10 @@ final class Http2CleartextDetector extends ByteToMessageDecoder {
     static final int MAX_FRAME_SIZE_BYTES = 65_536;
     /** 单连接最大并发流数。 */
     static final long MAX_CONCURRENT_STREAMS = 1024L;
-    /** 全局复用 @Sharable 入站 HTTP/2 <-> HTTP/1.1 零 toLowercaseMap 编解码器，消除每条流重复分配。 */
+    /**
+     * 全局复用 @Sharable 入站 HTTP/2 <-> HTTP/1.1 零分配编解码器：
+     * 保留入站已校验全小写 AsciiString 头名与高频 gRPC 预编译常量表，消除每条流重复分配与扫描。
+     */
     static final Http2StreamFrameToHttpObjectCodec SHARED_SERVER_CODEC =
             GatewayAlpnHandler.SHARED_SERVER_CODEC;
 

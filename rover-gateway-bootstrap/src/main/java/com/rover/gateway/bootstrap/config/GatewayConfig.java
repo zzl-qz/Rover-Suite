@@ -133,6 +133,24 @@ public class GatewayConfig {
         return Math.max(0, Integer.getInteger(GatewaySystemProperties.WORKER_THREADS, 0));
     }
 
+    /** YAML > -D > 默认 false（仅 Epoll/KQueue 生效）。 */
+    public boolean isReusePortOrDefault() {
+        Boolean yaml = gatewayProperties().getServer().getReusePort();
+        if (yaml != null) {
+            return yaml;
+        }
+        return Boolean.parseBoolean(System.getProperty(GatewayOptions.REUSE_PORT_PROPERTY, "false"));
+    }
+
+    /** YAML > -D > 默认 0（关闭；正数在 Epoll/KQueue 上启用 TCP_FASTOPEN）。 */
+    public int getTcpFastOpenOrDefault() {
+        int yaml = gatewayProperties().getServer().getTcpFastOpen();
+        if (yaml > 0) {
+            return yaml;
+        }
+        return Math.max(0, Integer.getInteger(GatewayOptions.TCP_FAST_OPEN_PROPERTY, 0));
+    }
+
     /**
      * 按 {@code YAML > -D > 默认值} 合并生成不可变运行期配置，不再向全局 {@code System.properties} 回写。
      */
@@ -504,6 +522,14 @@ public class GatewayConfig {
         private String ioTransport = "auto";
         /** Netty Worker EventLoop 线程数。0=自动收敛 min(max(2, CPU), 16)，允许 0~256，也可 -Drover.gateway.workerThreads */
         private int workerThreads;
+        /** 是否启用内核 SO_REUSEPORT（Linux Epoll / macOS KQueue 生效），默认 false；也可 -Drover.gateway.server.reusePort */
+        private Boolean reusePort;
+        /** TCP_FASTOPEN 队列长度；0=关闭，正数（如 256）在支持的原生传输下启用，也可 -Drover.gateway.server.tcpFastOpen */
+        private int tcpFastOpen;
+
+        public boolean isReusePort() {
+            return Boolean.TRUE.equals(reusePort);
+        }
         /** 在途闸门。0=默认 max(64, CPU×8)，也可 -Drover.gateway.maxInflight */
         private int maxInflight;
         /** 入站读空闲超时（秒）。0=默认 60 */

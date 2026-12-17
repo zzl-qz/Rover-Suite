@@ -67,6 +67,8 @@ pub fn run_with_writer<W: Write>(
                     if up { "UP" } else { "DOWN" }
                 ),
             });
+            rows.push(build_ssl_provider_row(&json));
+            rows.push(build_io_transport_row(&json));
         }
         Err(err) => {
             degraded = true;
@@ -138,6 +140,7 @@ pub fn run_with_writer<W: Write>(
                 level: CheckLevel::Ok,
                 detail: format!("{count} registered, {templates} template(s){list_preview}"),
             });
+            rows.push(build_builtin_plugins_row(plugins, count));
         }
         Err(err) => {
             degraded = true;
@@ -336,6 +339,115 @@ pub fn run_with_writer<W: Write>(
     Ok(())
 }
 
+fn build_ssl_provider_row(status_json: &JsonValue) -> CheckRow {
+    match status_json.get_str("sslProvider") {
+        Some(provider) => {
+            let openssl_avail = status_json.get_bool("openSslAvailable");
+            if provider.eq_ignore_ascii_case("OPENSSL") {
+                CheckRow {
+                    component: "SSL Provider".to_string(),
+                    level: CheckLevel::Ok,
+                    detail: format!(
+                        "OPENSSL (BoringSSL, native={})",
+                        openssl_avail.unwrap_or(true)
+                    ),
+                }
+            } else if provider.eq_ignore_ascii_case("JDK") {
+                CheckRow {
+                    component: "SSL Provider".to_string(),
+                    level: CheckLevel::Warn,
+                    detail: format!(
+                        "JDK (native BoringSSL unavailable, openSslAvailable={})",
+                        openssl_avail.unwrap_or(false)
+                    ),
+                }
+            } else {
+                CheckRow {
+                    component: "SSL Provider".to_string(),
+                    level: CheckLevel::Ok,
+                    detail: provider.to_string(),
+                }
+            }
+        }
+        None => CheckRow {
+            component: "SSL Provider".to_string(),
+            level: CheckLevel::Skip,
+            detail: "not reported by gateway".to_string(),
+        },
+    }
+}
+
+fn build_io_transport_row(status_json: &JsonValue) -> CheckRow {
+    match status_json.get_str("ioTransport") {
+        Some(transport) => {
+            let upper = transport.to_ascii_uppercase();
+            let is_native = upper == "EPOLL" || upper == "KQUEUE";
+            let level = if is_native {
+                CheckLevel::Ok
+            } else {
+                CheckLevel::Warn
+            };
+            let mode = if is_native { "native" } else { "fallback" };
+            let reuse_port = status_json.get_bool("reusePort").unwrap_or(false);
+            let tcp_fast_open = status_json.get_i64("tcpFastOpen").unwrap_or(0);
+            let gc_list: Vec<&str> = status_json
+                .get_array("gcCollectors")
+                .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
+                .unwrap_or_default();
+            let gc_suffix = if gc_list.is_empty() {
+                String::new()
+            } else {
+                format!(", gc=[{}]", gc_list.join(", "))
+            };
+            CheckRow {
+                component: "IO Transport".to_string(),
+                level,
+                detail: format!(
+                    "{upper} ({mode}, reusePort={reuse_port}, tcpFastOpen={tcp_fast_open}{gc_suffix})"
+                ),
+            }
+        }
+        None => CheckRow {
+            component: "IO Transport".to_string(),
+            level: CheckLevel::Skip,
+            detail: "not reported by gateway".to_string(),
+        },
+    }
+}
+
+fn build_builtin_plugins_row(plugins: &[JsonValue], total_count: usize) -> CheckRow {
+    let has_source = plugins.iter().any(|p| p.get_str("source").is_some());
+    if !has_source {
+        return CheckRow {
+            component: "Built-in Plugins".to_string(),
+            level: CheckLevel::Ok,
+            detail: format!("{total_count} registered (source metadata not reported)"),
+        };
+    }
+    let builtin_names: Vec<&str> = plugins
+        .iter()
+        .filter(|p| {
+            p.get_str("source")
+                .map(|s| s.eq_ignore_ascii_case("BUILTIN"))
+                .unwrap_or(false)
+        })
+        .filter_map(|p| p.get_str("name"))
+        .collect();
+    let preview: Vec<&str> = builtin_names.iter().copied().take(8).collect();
+    let list_preview = if preview.is_empty() {
+        String::new()
+    } else if builtin_names.len() > preview.len() {
+        format!(" [{}, ...]", preview.join(", "))
+    } else {
+        format!(" [{}]", preview.join(", "))
+    };
+    CheckRow {
+        component: "Built-in Plugins".to_string(),
+        level: CheckLevel::Ok,
+        detail: format!("{} built-in{list_preview}", builtin_names.len()),
+    }
+}
+
 fn fetch_json(client: &HttpClient, url: &ParsedUrl, label: &str) -> Result<JsonValue, String> {
     let resp = client.get(url).map_err(|e| format!("unreachable: {e}"))?;
     if resp.status != 200 {
@@ -394,4 +506,76 @@ fn render_doctor_table<W: Write>(
     };
     writeln!(out, "Overall: {summary}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssl_provider_row_formats_boringssl_jdk_and_missing() {
+        let boring = JsonValue::parse(r#"{"sslProvider":"OPENSSL","openSslAvailable":true}"#)
+            .expect("valid json");
+        let row_ok = build_ssl_provider_row(&boring);
+        assert_eq!(row_ok.component, "SSL Provider");
+        assert_eq!(row_ok.level, CheckLevel::Ok);
+        assert!(row_ok.detail.contains("OPENSSL (BoringSSL"));
+        assert!(row_ok.detail.contains("native=true"));
+
+        let jdk = JsonValue::parse(r#"{"sslProvider":"JDK","openSslAvailable":false}"#)
+            .expect("valid json");
+        let row_warn = build_ssl_provider_row(&jdk);
+        assert_eq!(row_warn.level, CheckLevel::Warn);
+        assert!(row_warn.detail.contains("JDK"));
+        assert!(row_warn.detail.contains("openSslAvailable=false"));
+
+        let legacy = JsonValue::parse(r#"{"up":true}"#).expect("valid json");
+        let row_skip = build_ssl_provider_row(&legacy);
+        assert_eq!(row_skip.level, CheckLevel::Skip);
+    }
+
+    #[test]
+    fn io_transport_row_formats_native_fallback_and_gc_collectors() {
+        let epoll = JsonValue::parse(
+            r#"{"ioTransport":"EPOLL","reusePort":true,"tcpFastOpen":256,"gcCollectors":["ZGC Minor Cycles","ZGC Major Cycles"]}"#,
+        )
+        .expect("valid json");
+        let row_epoll = build_io_transport_row(&epoll);
+        assert_eq!(row_epoll.component, "IO Transport");
+        assert_eq!(row_epoll.level, CheckLevel::Ok);
+        assert!(row_epoll.detail.contains("EPOLL (native"));
+        assert!(row_epoll.detail.contains("reusePort=true"));
+        assert!(row_epoll.detail.contains("tcpFastOpen=256"));
+        assert!(row_epoll.detail.contains("ZGC Minor Cycles, ZGC Major Cycles"));
+
+        let nio = JsonValue::parse(r#"{"ioTransport":"NIO","reusePort":false,"tcpFastOpen":0}"#)
+            .expect("valid json");
+        let row_nio = build_io_transport_row(&nio);
+        assert_eq!(row_nio.level, CheckLevel::Warn);
+        assert!(row_nio.detail.contains("NIO (fallback"));
+
+        let legacy = JsonValue::parse(r#"{"up":true}"#).expect("valid json");
+        let row_skip = build_io_transport_row(&legacy);
+        assert_eq!(row_skip.level, CheckLevel::Skip);
+    }
+
+    #[test]
+    fn builtin_plugins_row_filters_builtin_source_and_handles_legacy() {
+        let payload = JsonValue::parse(
+            r#"{"plugins":[{"name":"jwt-auth","source":"BUILTIN"},{"name":"waf","source":"BUILTIN"},{"name":"my-custom","source":"CUSTOM"}]}"#,
+        )
+        .expect("valid json");
+        let plugins = payload.get_array("plugins").expect("array");
+        let row = build_builtin_plugins_row(plugins, 3);
+        assert_eq!(row.component, "Built-in Plugins");
+        assert_eq!(row.level, CheckLevel::Ok);
+        assert!(row.detail.contains("2 built-in"));
+        assert!(row.detail.contains("jwt-auth, waf"));
+        assert!(!row.detail.contains("my-custom"));
+
+        let legacy = JsonValue::parse(r#"{"plugins":[{"name":"cors"}]}"#).expect("valid json");
+        let legacy_row = build_builtin_plugins_row(legacy.get_array("plugins").unwrap(), 1);
+        assert_eq!(legacy_row.level, CheckLevel::Ok);
+        assert!(legacy_row.detail.contains("1 registered"));
+    }
 }

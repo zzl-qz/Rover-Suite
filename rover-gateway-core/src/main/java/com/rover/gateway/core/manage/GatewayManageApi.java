@@ -3,12 +3,24 @@ package com.rover.gateway.core.manage;
 import com.rover.common.config.RuntimeConfigManager;
 import com.rover.common.constants.ManageApiPaths;
 import com.rover.common.constants.RoverComponent;
+import com.rover.common.json.JsonCodec;
 import com.rover.common.manage.AbstractManageApi;
+import com.rover.common.security.StrictSecurity;
+import com.rover.common.security.TokenAuth;
+import com.rover.common.spi.discovery.ServiceDiscoveryStatus;
+import com.rover.gateway.core.config.GatewayOptions;
 import com.rover.gateway.core.runtime.GatewayRuntime;
+import com.rover.gateway.core.server.IoTransport;
+import com.rover.gateway.core.tls.TlsContextFactory;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
 
@@ -39,7 +51,7 @@ public class GatewayManageApi extends AbstractManageApi {
         this.isolationHandler = new ManageIsolationHandler(runtime);
         this.configActionHandler = new ManageConfigActionHandler(runtime);
         this.getRoutes = Map.of(
-                ManageApiPaths.STATUS, (ctx, req) -> runtimeHandler.handleStatus(ctx),
+                ManageApiPaths.STATUS, (ctx, req) -> handleStatus(ctx),
                 ManageApiPaths.METRICS_LIVE, runtimeHandler::handleMetricsLive,
                 ManageApiPaths.METRICS, (ctx, req) -> runtimeHandler.handleMetrics(ctx),
                 ManageApiPaths.METRICS_ROUTES, runtimeHandler::handleMetricsRoutes,
@@ -96,6 +108,55 @@ public class GatewayManageApi extends AbstractManageApi {
             return true;
         }
         return handleConfigs(ctx, request, path);
+    }
+
+    private void handleStatus(ChannelHandlerContext ctx) {
+        sendJson(ctx, HttpResponseStatus.OK, buildStatusJson());
+    }
+
+    /** 组装 GET /_manage/status 的 JSON 内容（含 BoringSSL/Epoll/SO_REUSEPORT/TCP_FASTOPEN/GC 诊断字段）。 */
+    String buildStatusJson() {
+        Map<String, Object> status = new LinkedHashMap<>();
+        status.put("component", RoverComponent.GATEWAY.id());
+        status.put("up", true);
+        status.put("port", runtime.getPort());
+        status.put("adminTokenConfigured", !TokenAuth.isBlank(runtime.getAdminToken()));
+        status.put("strictSecurity", StrictSecurity.enabled());
+        status.put("discoveryType", runtime.getDiscoveryType().name());
+        if (runtime.getServiceDiscovery() instanceof ServiceDiscoveryStatus discoveryStatus) {
+            status.put("discovery", discoveryStatus.status());
+        }
+        status.put("routeCount", runtime.getRouteMatcher().listRoutes().size());
+        status.put("filterEnabled", runtime.getFilterSettings().isEnabled());
+        status.put("loadBalanceStrategy", runtime.getLoadBalanceStrategy().get());
+        status.put("requestTimeoutMillis", runtime.getProxyClient().getRequestTimeoutMillis());
+        status.put("connectTimeoutMillis", runtime.getConnectTimeoutMillis());
+        GatewayOptions options = runtime.getOptions();
+        status.put("maxConnectionsPerEventLoop", options.maxConnectionsPerEventLoop());
+        status.put("maxPendingAcquires", options.maxPendingAcquires());
+        status.put("maxInflight", runtime.maxInflight());
+        status.put("inflightUsed", runtime.inflightUsed());
+        status.put("inboundIdleTimeoutSeconds", options.inboundIdleTimeoutSeconds());
+        status.put("requestIdleTimeoutSeconds", options.requestIdleTimeoutSeconds());
+        status.put("outboundIdleTimeoutSeconds", options.outboundIdleTimeoutSeconds());
+        status.put("sslProvider", TlsContextFactory.activeSslProviderName());
+        status.put("openSslAvailable", TlsContextFactory.isOpenSslAvailable());
+        status.put("ioTransport", IoTransport.resolve(options.ioTransport()).name());
+        status.put("reusePort", options.reusePort());
+        status.put("tcpFastOpen", options.tcpFastOpen());
+        status.put("gcCollectors", activeGcCollectors());
+        return JsonCodec.toJson(status);
+    }
+
+    private static List<String> activeGcCollectors() {
+        List<GarbageCollectorMXBean> beans = ManagementFactory.getGarbageCollectorMXBeans();
+        List<String> names = new ArrayList<>(beans.size());
+        for (GarbageCollectorMXBean bean : beans) {
+            if (bean != null && bean.getName() != null && !bean.getName().isBlank()) {
+                names.add(bean.getName());
+            }
+        }
+        return names;
     }
 
     static void sendJson(ChannelHandlerContext ctx, HttpResponseStatus status, String json) {

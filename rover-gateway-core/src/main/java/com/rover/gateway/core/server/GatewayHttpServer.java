@@ -34,7 +34,9 @@ import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.WriteBufferWaterMark;
+import io.netty.channel.epoll.EpollChannelOption;
 import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.unix.UnixChannelOption;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpServerKeepAliveHandler;
 import io.netty.handler.ssl.SslContext;
@@ -142,99 +144,57 @@ public class GatewayHttpServer {
     }
 
     /** 指定端口、路由、body 上限和代理超时。 */
-    public GatewayHttpServer(
-            int port,
-            List<RouteConfig> routes,
-            int maxContentLengthBytes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings) {
+    public GatewayHttpServer(int port, List<RouteConfig> routes, int maxContentLengthBytes,
+            int connectTimeoutMillis, int requestTimeoutMillis, FilterSettings filterSettings) {
         this(port, routes, maxContentLengthBytes, connectTimeoutMillis, requestTimeoutMillis,
                 filterSettings, DiscoverySettings.staticDefaults());
     }
 
     /** 全参数构造，组装 GatewayRuntime 并加载配置 overlay。 */
-    public GatewayHttpServer(
-            int port,
-            List<RouteConfig> routes,
-            int maxContentLengthBytes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
+    public GatewayHttpServer(int port, List<RouteConfig> routes, int maxContentLengthBytes,
+            int connectTimeoutMillis, int requestTimeoutMillis, FilterSettings filterSettings,
             DiscoverySettings discoverySettings) {
         this(port, routes, maxContentLengthBytes, connectTimeoutMillis, requestTimeoutMillis,
                 filterSettings, discoverySettings, LoadBalancer.ROUND_ROBIN);
     }
 
     /** 全参数构造（含负载均衡策略名）。 */
-    public GatewayHttpServer(
-            int port,
-            List<RouteConfig> routes,
-            int maxContentLengthBytes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            String loadBalanceStrategy) {
+    public GatewayHttpServer(int port, List<RouteConfig> routes, int maxContentLengthBytes,
+            int connectTimeoutMillis, int requestTimeoutMillis, FilterSettings filterSettings,
+            DiscoverySettings discoverySettings, String loadBalanceStrategy) {
         this(port, routes, maxContentLengthBytes, connectTimeoutMillis, requestTimeoutMillis,
                 filterSettings, discoverySettings, loadBalanceStrategy, new CorsSettings());
     }
 
     /** 全参数构造（含负载均衡策略名和 CORS 配置）。 */
-    public GatewayHttpServer(
-            int port,
-            List<RouteConfig> routes,
-            int maxContentLengthBytes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            String loadBalanceStrategy,
-            CorsSettings corsSettings) {
+    public GatewayHttpServer(int port, List<RouteConfig> routes, int maxContentLengthBytes,
+            int connectTimeoutMillis, int requestTimeoutMillis, FilterSettings filterSettings,
+            DiscoverySettings discoverySettings, String loadBalanceStrategy, CorsSettings corsSettings) {
         this(port, routes, maxContentLengthBytes, connectTimeoutMillis, requestTimeoutMillis,
                 filterSettings, discoverySettings, loadBalanceStrategy, corsSettings,
                 GatewayDefaults.BIND_HOST, null, true);
     }
 
     /** 全参数构造（含绑定地址与管理口 token）。 */
-    public GatewayHttpServer(
-            int port,
-            List<RouteConfig> routes,
-            int maxContentLengthBytes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            String loadBalanceStrategy,
-            CorsSettings corsSettings,
-            String bindHost,
-            String adminToken) {
+    public GatewayHttpServer(int port, List<RouteConfig> routes, int maxContentLengthBytes,
+            int connectTimeoutMillis, int requestTimeoutMillis, FilterSettings filterSettings,
+            DiscoverySettings discoverySettings, String loadBalanceStrategy, CorsSettings corsSettings,
+            String bindHost, String adminToken) {
         this(port, routes, maxContentLengthBytes, connectTimeoutMillis, requestTimeoutMillis,
                 filterSettings, discoverySettings, loadBalanceStrategy, corsSettings,
-                bindHost, adminToken, true,
-                true, GatewayDefaults.METRICS_WINDOW_SECONDS,
+                bindHost, adminToken, true, true, GatewayDefaults.METRICS_WINDOW_SECONDS,
                 true, GatewayDefaults.TRACE_SLOW_THRESHOLD_MILLIS, GatewayDefaults.TRACE_SAMPLE_RATE,
                 GatewayDispatch.onEventLoop());
     }
 
     /** 全参数构造（可显式关闭 Admin 管理面）。 */
-    public GatewayHttpServer(
-            int port,
-            List<RouteConfig> routes,
-            int maxContentLengthBytes,
-            int connectTimeoutMillis,
-            int requestTimeoutMillis,
-            FilterSettings filterSettings,
-            DiscoverySettings discoverySettings,
-            String loadBalanceStrategy,
-            CorsSettings corsSettings,
-            String bindHost,
-            String adminToken,
-            boolean adminEnabled) {
+    public GatewayHttpServer(int port, List<RouteConfig> routes, int maxContentLengthBytes,
+            int connectTimeoutMillis, int requestTimeoutMillis, FilterSettings filterSettings,
+            DiscoverySettings discoverySettings, String loadBalanceStrategy, CorsSettings corsSettings,
+            String bindHost, String adminToken, boolean adminEnabled) {
         this(port, routes, maxContentLengthBytes, connectTimeoutMillis, requestTimeoutMillis,
                 filterSettings, discoverySettings, loadBalanceStrategy, corsSettings,
-                bindHost, adminToken, adminEnabled,
-                true, GatewayDefaults.METRICS_WINDOW_SECONDS,
+                bindHost, adminToken, adminEnabled, true, GatewayDefaults.METRICS_WINDOW_SECONDS,
                 true, GatewayDefaults.TRACE_SLOW_THRESHOLD_MILLIS, GatewayDefaults.TRACE_SAMPLE_RATE,
                 GatewayDispatch.onEventLoop());
     }
@@ -404,6 +364,26 @@ public class GatewayHttpServer {
         return Math.min(Math.max(MIN_AUTO_WORKER_THREADS, availableProcessors), MAX_AUTO_WORKER_THREADS);
     }
 
+    /** 按实际传输族安全应用 SO_REUSEPORT 与 TCP_FASTOPEN；NIO 不支持时仅打 INFO 提示并忽略。 */
+    static void applyNativeServerOptions(ServerBootstrap bootstrap, IoTransport io, GatewayOptions opts) {
+        if (opts.reusePort()) {
+            switch (io) {
+                case EPOLL -> bootstrap.option(EpollChannelOption.SO_REUSEPORT, true);
+                case KQUEUE -> bootstrap.option(UnixChannelOption.SO_REUSEPORT, true);
+                case NIO -> log.info("server.reusePort=true 在 NIO 传输下不支持，已自动忽略（仅 Epoll/KQueue 生效）");
+            }
+        }
+        int tcpFastOpen = opts.tcpFastOpen();
+        if (tcpFastOpen > 0) {
+            if (io == IoTransport.EPOLL || io == IoTransport.KQUEUE) {
+                bootstrap.option(ChannelOption.TCP_FASTOPEN, tcpFastOpen);
+            } else {
+                log.info("server.tcpFastOpen={} 在 NIO 传输下不支持，已自动忽略（仅 Epoll/KQueue 生效）",
+                        tcpFastOpen);
+            }
+        }
+    }
+
     /** 启动服务发现、Netty 服务端并开始监听。 */
     public void start() {
         serviceDiscovery.start();
@@ -436,15 +416,17 @@ public class GatewayHttpServer {
                             initChildPipeline(ch, inboundIdleSeconds);
                         }
                     });
+            applyNativeServerOptions(bootstrap, io, options);
 
             serverChannel = bootstrap.bind(bindHost, port).sync().channel();
             warnIfAdminTokenBlank();
-            log.info("Rover Gateway {} server listening on {}:{}, ioTransport={}, workerThreads={}, discovery={}, "
-                            + "tlsEnabled={}, sslProvider={}, clientAuth={}, http2Enabled={}, adminEnabled={}, "
-                            + "dispatchOnEventLoop={}, inboundIdleTimeoutSeconds={}, requestIdleTimeoutSeconds={}, managePrefix={}",
+            log.info("Rover Gateway {} server listening on {}:{}, ioTransport={}, workerThreads={}, "
+                            + "reusePort={}, tcpFastOpen={}, discovery={}, tlsEnabled={}, sslProvider={}, "
+                            + "clientAuth={}, http2Enabled={}, adminEnabled={}, dispatchOnEventLoop={}, "
+                            + "inboundIdleTimeoutSeconds={}, requestIdleTimeoutSeconds={}, managePrefix={}",
                     isTlsEnabled() ? "HTTPS" : "HTTP", bindHost, port, io.name().toLowerCase(),
-                    workerThreads, runtime.getDiscoveryType(), isTlsEnabled(),
-                    TlsContextFactory.activeSslProviderName(),
+                    workerThreads, options.reusePort(), options.tcpFastOpen(), runtime.getDiscoveryType(),
+                    isTlsEnabled(), TlsContextFactory.activeSslProviderName(),
                     isTlsEnabled() ? sniCertRegistry.currentSettings().clientAuth() : "NONE",
                     isTlsEnabled() && sniCertRegistry.currentSettings().http2Enabled(),
                     adminEnabled, dispatchOnEventLoop, inboundIdleSeconds, requestIdleSeconds,

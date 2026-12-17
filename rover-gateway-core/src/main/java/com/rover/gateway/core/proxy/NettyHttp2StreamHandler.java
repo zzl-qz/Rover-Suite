@@ -5,6 +5,7 @@ import com.rover.gateway.core.config.GatewayDefaults;
 import com.rover.gateway.core.config.GatewaySystemProperties;
 import com.rover.gateway.core.filter.GatewayRequestContext;
 import com.rover.gateway.core.server.GatewayHttpServerHandler;
+import com.rover.gateway.core.tls.GatewayAlpnHandler;
 import com.rover.gateway.core.trace.W3cTraceContext;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -14,7 +15,6 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.EventLoop;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpContent;
-import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.EmptyHttpHeaders;
@@ -64,7 +64,6 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
     private static final int DEFAULT_HTTPS_PORT = 443;
     private static final int INFORMATIONAL_STATUS_MIN = 100;
     private static final int INFORMATIONAL_STATUS_MAX = 200;
-    private static final int ASCII_CASE_OFFSET = 'a' - 'A';
     private static final String SCHEME_SEPARATOR = "://";
     private static final String HTTP_PREFIX = "http://";
     private static final String HTTPS_PREFIX = "https://";
@@ -85,28 +84,14 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
             AsciiString.cached(HttpConstants.FORWARDED_HOST_HEADER.toLowerCase(Locale.ROOT));
     private static final AsciiString FORWARDED_FOR_HEADER =
             AsciiString.cached(HttpConstants.FORWARDED_FOR_HEADER.toLowerCase(Locale.ROOT));
-    private static final AsciiString SCHEME_HTTP_VALUE = AsciiString.cached(HttpConstants.SCHEME_HTTP);
-    private static final AsciiString SCHEME_HTTPS_VALUE = AsciiString.cached(HttpConstants.SCHEME_HTTPS);
-    private static final AsciiString TE_TRAILERS_VALUE = AsciiString.cached(HttpConstants.TE_TRAILERS);
-    private static final AsciiString ZERO_CONTENT_LENGTH = AsciiString.cached("0");
+    private static final AsciiString SCHEME_HTTP_VALUE = GatewayAlpnHandler.SCHEME_HTTP;
+    private static final AsciiString SCHEME_HTTPS_VALUE = GatewayAlpnHandler.SCHEME_HTTPS;
+    private static final AsciiString TE_TRAILERS_VALUE = GatewayAlpnHandler.TE_TRAILERS;
+    private static final AsciiString ZERO_CONTENT_LENGTH = GatewayAlpnHandler.GRPC_STATUS_OK;
     private static final AsciiString TRACEPARENT_HEADER =
             AsciiString.cached(W3cTraceContext.TRACEPARENT_HEADER.toLowerCase(Locale.ROOT));
     private static final AsciiString TRACESTATE_HEADER =
             AsciiString.cached(W3cTraceContext.TRACESTATE_HEADER.toLowerCase(Locale.ROOT));
-    private static final AsciiString X_API_KEY_HEADER = AsciiString.cached("x-api-key");
-    private static final AsciiString GRPC_TIMEOUT_HEADER = AsciiString.cached("grpc-timeout");
-    private static final AsciiString GRPC_ENCODING_HEADER = AsciiString.cached("grpc-encoding");
-    private static final AsciiString GRPC_ACCEPT_ENCODING_HEADER = AsciiString.cached("grpc-accept-encoding");
-    private static final AsciiString[] COMMON_LOWER_HEADERS = {
-            HttpHeaderNames.DATE, HttpHeaderNames.RANGE, HttpHeaderNames.ACCEPT, HttpHeaderNames.COOKIE,
-            HttpHeaderNames.ORIGIN, HttpHeaderNames.PRAGMA, HttpHeaderNames.REFERER, X_API_KEY_HEADER,
-            HttpHeaderNames.USER_AGENT, HttpHeaderNames.CONTENT_TYPE, GRPC_TIMEOUT_HEADER,
-            HttpHeaderNames.AUTHORIZATION, HttpHeaderNames.CACHE_CONTROL, GRPC_ENCODING_HEADER,
-            HttpHeaderNames.IF_NONE_MATCH, HttpHeaderNames.ACCEPT_LANGUAGE,
-            HttpHeaderNames.IF_MODIFIED_SINCE, GRPC_ACCEPT_ENCODING_HEADER
-    };
-    private static final int MAX_COMMON_HEADER_LEN = 20;
-    private static final AsciiString[][] COMMON_LOWER_BY_LEN = buildCommonHeadersByLength();
 
     private final NettyHttp2UpstreamClient client;
     private final StreamExchange exchange;
@@ -222,6 +207,7 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
         CharSequence inboundTe = null;
         CharSequence contentLength = null;
 
+        boolean trustedLowercase = GatewayAlpnHandler.isAllLowercaseAsciiHeaders(inbound.headers());
         Iterator<Map.Entry<CharSequence, CharSequence>> it = inbound.headers().iteratorCharSequence();
         while (it.hasNext()) {
             Map.Entry<CharSequence, CharSequence> entry = it.next();
@@ -247,7 +233,8 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
                 }
                 continue;
             }
-            outHeaders.add(toLowerCaseHeaderName(name), entry.getValue());
+            CharSequence outName = trustedLowercase ? name : toLowerCaseHeaderName(name);
+            outHeaders.add(outName, GatewayAlpnHandler.normalizeCommonHeaderValue(outName, entry.getValue()));
         }
 
         outHeaders.add(REQUEST_ID_HEADER, isBlank(requestId) ? RequestIds.next() : requestId);
@@ -278,6 +265,7 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
     /** 将入站请求的尾部 Trailers 转为合法全小写 {@link Http2Headers}（过滤伪头与 hop-by-hop 头）。 */
     static Http2Headers buildHttp2OutboundTrailers(HttpHeaders trailingHeaders) {
         DefaultHttp2Headers trailers = new DefaultHttp2Headers(false);
+        boolean trustedLowercase = GatewayAlpnHandler.isAllLowercaseAsciiHeaders(trailingHeaders);
         Iterator<Map.Entry<CharSequence, CharSequence>> it = trailingHeaders.iteratorCharSequence();
         while (it.hasNext()) {
             Map.Entry<CharSequence, CharSequence> entry = it.next();
@@ -287,7 +275,8 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
                     || HopByHopHeaders.isHopByHop(name)) {
                 continue;
             }
-            trailers.add(toLowerCaseHeaderName(name), entry.getValue());
+            CharSequence outName = trustedLowercase ? name : toLowerCaseHeaderName(name);
+            trailers.add(outName, GatewayAlpnHandler.normalizeCommonHeaderValue(outName, entry.getValue()));
         }
         return trailers;
     }
@@ -297,66 +286,7 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
      * 已全小写直接零分配原样返回；常见混合大小写头命中常量表零分配返回；其余单次 byte[] 转小写。
      */
     static CharSequence toLowerCaseHeaderName(CharSequence name) {
-        int len = name.length();
-        int firstUpper = -1;
-        for (int i = 0; i < len; i++) {
-            char c = name.charAt(i);
-            if (c >= 'A' && c <= 'Z') {
-                firstUpper = i;
-                break;
-            }
-        }
-        if (firstUpper < 0) {
-            return name;
-        }
-        AsciiString common = matchCommonLowerHeaderName(name, len);
-        if (common != null) {
-            return common;
-        }
-        byte[] lower = new byte[len];
-        for (int i = 0; i < firstUpper; i++) {
-            lower[i] = (byte) name.charAt(i);
-        }
-        for (int i = firstUpper; i < len; i++) {
-            char c = name.charAt(i);
-            lower[i] = (byte) (c >= 'A' && c <= 'Z' ? c + ASCII_CASE_OFFSET : c);
-        }
-        return new AsciiString(lower, false);
-    }
-
-    private static AsciiString matchCommonLowerHeaderName(CharSequence name, int len) {
-        if (len > MAX_COMMON_HEADER_LEN) {
-            return null;
-        }
-        AsciiString[] bucket = COMMON_LOWER_BY_LEN[len];
-        if (bucket == null) {
-            return null;
-        }
-        for (AsciiString candidate : bucket) {
-            if (candidate.contentEqualsIgnoreCase(name)) {
-                return candidate;
-            }
-        }
-        return null;
-    }
-
-    private static AsciiString[][] buildCommonHeadersByLength() {
-        AsciiString[][] table = new AsciiString[MAX_COMMON_HEADER_LEN + 1][];
-        int[] counts = new int[MAX_COMMON_HEADER_LEN + 1];
-        for (AsciiString header : COMMON_LOWER_HEADERS) {
-            counts[header.length()]++;
-        }
-        for (int len = 0; len <= MAX_COMMON_HEADER_LEN; len++) {
-            if (counts[len] > 0) {
-                table[len] = new AsciiString[counts[len]];
-                counts[len] = 0;
-            }
-        }
-        for (AsciiString header : COMMON_LOWER_HEADERS) {
-            int len = header.length();
-            table[len][counts[len]++] = header;
-        }
-        return table;
+        return GatewayAlpnHandler.toLowerCaseHeaderName(name);
     }
 
     /** 将入站请求体分片直接写为原生 {@link DefaultHttp2DataFrame}（末块附带 Trailers 时自动补尾帧），全程 {@code voidPromise()}。 */
@@ -442,7 +372,8 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
         responseHeadersReceived = true;
         exchange.statusCode = statusCode;
 
-        DefaultHttpHeaders outHeaders = new DefaultHttpHeaders(false);
+        GatewayAlpnHandler.LowercaseTrackingHttpHeaders outHeaders =
+                GatewayAlpnHandler.newLowercaseTrackingHeaders(h2Headers.size() + 1);
         CharSequence contentLength = null;
         CharSequence contentType = null;
         for (Map.Entry<CharSequence, CharSequence> entry : h2Headers) {
@@ -456,22 +387,24 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
                 }
                 continue;
             }
+            CharSequence value = GatewayAlpnHandler.normalizeCommonHeaderValue(name, entry.getValue());
             if (contentType == null && HttpHeaderNames.CONTENT_TYPE.contentEqualsIgnoreCase(name)) {
-                contentType = entry.getValue();
+                contentType = value;
             }
-            outHeaders.add(name, entry.getValue());
+            outHeaders.addTrustedLowercase(name, value);
         }
+        outHeaders.finishTrustedWrite();
         ProxyHeaderSupport.applyResponseHeaderOps(outHeaders, exchange.options.responseHeaderOps());
         boolean inboundH2 = ProxyHeaderSupport.isHttp2Channel(exchange.clientCtx);
 
         if (frame.isEndStream()) {
             // 单帧响应（gRPC Trailers-Only / 204 / HEAD / 空体 200）：原样回写单帧 HEADERS(END_STREAM)
             if (contentLength != null) {
-                outHeaders.set(HttpHeaderNames.CONTENT_LENGTH, contentLength);
+                outHeaders.setTrustedLowercase(HttpHeaderNames.CONTENT_LENGTH, contentLength);
             } else if (!inboundH2 && statusCode >= INFORMATIONAL_STATUS_MAX
                     && statusCode != 204 && statusCode != 304
                     && !HttpMethod.HEAD.equals(exchange.inbound.method())) {
-                outHeaders.set(HttpHeaderNames.CONTENT_LENGTH, ZERO_CONTENT_LENGTH);
+                outHeaders.setTrustedLowercase(HttpHeaderNames.CONTENT_LENGTH, ZERO_CONTENT_LENGTH);
             }
             DefaultFullHttpResponse full = new DefaultFullHttpResponse(
                     HttpVersion.HTTP_1_1, status, Unpooled.EMPTY_BUFFER, outHeaders, EmptyHttpHeaders.INSTANCE);
@@ -490,12 +423,12 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
             }
         }
         if (exchange.streaming && !inboundH2) {
-            outHeaders.set(HttpHeaderNames.TRANSFER_ENCODING, HttpHeaderValues.CHUNKED);
+            outHeaders.setTrustedLowercase(HttpHeaderNames.TRANSFER_ENCODING, HttpHeaderValues.CHUNKED);
         } else if (!exchange.streaming) {
             if (contentLength != null) {
-                outHeaders.set(HttpHeaderNames.CONTENT_LENGTH, contentLength);
+                outHeaders.setTrustedLowercase(HttpHeaderNames.CONTENT_LENGTH, contentLength);
             } else if (!inboundH2) {
-                outHeaders.set(HttpHeaderNames.TRANSFER_ENCODING, HttpHeaderValues.CHUNKED);
+                outHeaders.setTrustedLowercase(HttpHeaderNames.TRANSFER_ENCODING, HttpHeaderValues.CHUNKED);
             }
         }
 
@@ -553,7 +486,8 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
         if (source.isEmpty()) {
             return EmptyHttpHeaders.INSTANCE;
         }
-        DefaultHttpHeaders trailers = new DefaultHttpHeaders(false);
+        GatewayAlpnHandler.LowercaseTrackingHttpHeaders trailers =
+                GatewayAlpnHandler.newLowercaseTrackingHeaders(source.size());
         for (Map.Entry<CharSequence, CharSequence> entry : source) {
             CharSequence name = entry.getKey();
             if (name == null || name.isEmpty() || name.charAt(0) == ':'
@@ -561,8 +495,9 @@ final class NettyHttp2StreamHandler extends ChannelInboundHandlerAdapter {
                     || HopByHopHeaders.isHopByHop(name)) {
                 continue;
             }
-            trailers.add(name, entry.getValue());
+            trailers.addTrustedLowercase(name, GatewayAlpnHandler.normalizeCommonHeaderValue(name, entry.getValue()));
         }
+        trailers.finishTrustedWrite();
         return trailers.isEmpty() ? EmptyHttpHeaders.INSTANCE : trailers;
     }
 
