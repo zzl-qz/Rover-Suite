@@ -29,7 +29,7 @@
 
 </div>
 
-> Lightweight, high-throughput microservice infrastructure combining a Netty-based API Gateway, service registry & discovery, runtime Admin console, zero-dependency Rust ops CLI, and an approval-gated Ops Agent — built so small teams never have to hardcode backend addresses across Nginx or frontend configs.
+> Lightweight, high-throughput microservice infrastructure combining a Netty-based API Gateway, service registry & discovery, lightweight runtime Admin console, and zero-dependency Rust ops CLI — built so small teams never have to hardcode backend addresses across Nginx or frontend configs.
 
 ## Quick Start
 
@@ -57,7 +57,7 @@ Open Admin at <http://127.0.0.1:9090>. See the [Docker Compose demo](deploy/dock
 - **Polyglot Netty UDS plugin runners & zero-dependency SDKs:** `ext-plugin-pre-req` runs on a Netty EventLoop non-blocking TCP & native UDS (`EpollDomainSocketChannel` / `KQueueDomainSocketChannel`) pool for Rust & Python runners in [`ext-runners/`](ext-runners/README.md); register/discover services from Java (`rover-nameserver-starter`) or zero-dependency Python / Node.js / Go SDKs in [`clients/`](clients/README.md).
 - **Cloud-native K8s, Helm Chart & Observability pack:** Includes a zero-SDK Kubernetes `Ingress` / Gateway API `HTTPRoute` watch adapter (`K8sGatewaySyncAdapter`), production Helm Chart ([`deploy/helm/rover-suite/`](deploy/helm/README.md)), Grafana v10+ dashboard & Prometheus alert rules ([`deploy/observability/`](deploy/observability/README.md)), `/healthz` + `/readyz` probes, and W3C `traceparent` + async OTLP/HTTP tracing.
 - **Zero-dependency Rust CLI (`roverctl`):** Offline-buildable single binary covering declarative route `diff`, optimistic-locked `apply`, cluster `doctor` (verifying `SSL Provider: OPENSSL (BoringSSL)`, `IO Transport`, `gcCollectors`, and `18 registered` plugins), and HTTP/1.1 Keep-Alive `bench` (see [`docs-public/ROVERCTL.zh-CN.md`](docs-public/ROVERCTL.zh-CN.md)).
-- **Unified multi-database storage & modern Admin console:** Embedded SQLite by default with drop-in MySQL / PostgreSQL / H2 switching; framed-sheet Admin UI with Radix route editor, 18-plugin orchestration center, security hardening, and tabbed Ops Agent Workbench (see [Rover Ops Agent](docs-public/ops-agent.md)).
+- **Unified multi-database storage & modern Admin console:** Embedded SQLite by default with drop-in MySQL / PostgreSQL / H2 switching; framed-sheet Admin UI focused purely on gateway control with Radix route editor, 18-plugin orchestration center, live RBAC & security hardening, historical log queries, and DB-backed HA leader leases (see [Admin User Guide](docs-public/admin-guide.md)).
 
 ## Performance Highlights
 
@@ -91,7 +91,7 @@ Identical `--cpus=4 --memory=4g`, network, upstream, TLS cert, and clients (Ngin
 Rover-Suite is built for small teams running multiple monoliths, side services, or mixed-language apps that outgrow hardcoded upstream addresses. Providers register with Nameserver, Gateway routes to healthy instances with rich Layer-7 governance, and teams operate routes via Admin or `roverctl`.
 
 - Gateway route changes commit route snapshots and operation receipts in the same database transaction (default SQLite; configurable MySQL / PostgreSQL / H2), survive restart, and reject reused `operationId`s with mismatched payloads. See [receipt retention and recovery boundaries](docs-public/gateway-operation-receipts.zh-CN.md).
-- Resource identity, live RBAC authorization, machine ingress tokens, durable jobs/budgets (default SQLite WAL; configurable MySQL / PostgreSQL / H2), audit/event replay, write-stop gates, and backups are documented in the [single Admin foundation guide (Chinese)](docs-public/agent-single-admin-foundation.zh-CN.md); the Ops Agent remains a single-node preview.
+- Admin provides session authentication, live RBAC authorization, CSRF/brute-force hardening, telemetry & diagnostic log history (`/api/logs`), and multi-replica HA leader leases (`rover_cluster_leases`, `/api/cluster/lease`) backed by SQLite, MySQL, PostgreSQL, or H2. See [Admin User Guide](docs-public/admin-guide.md).
 
 ## Screenshots
 
@@ -134,7 +134,7 @@ Screenshots use real local processes and simulated HTTP traffic.
 | External route plugins in Rust or Python (TCP / native UDS) | [External Plugin Runners](ext-runners/README.md) |
 | Declarative CLI ops (`diff` / `apply` / `doctor` / `bench`) | [`roverctl` Guide (ZH)](docs-public/ROVERCTL.zh-CN.md) |
 | Kubernetes Helm Chart & Grafana/Prometheus pack | [Helm Chart](deploy/helm/README.md) · [Observability Pack](deploy/observability/README.md) |
-| Runtime configuration, metrics & Ops Agent | [Admin User Guide](docs-public/admin-guide.md) · [Admin API](docs-public/admin-api.md) |
+| Runtime configuration, metrics & HA lease | [Admin User Guide](docs-public/admin-guide.md) · [Admin API](docs-public/admin-api.md) |
 | Custom Java SPI (`RoutePluginFactory` / `Filter` / `LoadBalancer`) | [Plugin Development](docs-public/plugin-development.md) |
 
 ## Documentation map
@@ -149,22 +149,19 @@ Screenshots use real local processes and simulated HTTP traffic.
 | Deploy, harden, and observe in production / K8s | [Production Deployment](docs-public/production-deployment.md) · [Helm Chart](deploy/helm/README.md) · [Observability Pack](deploy/observability/README.md) · [Small-team go-live](docs-public/small-team-go-live.md) · [Production Templates](deploy/production/README.md) |
 | Troubleshoot and benchmark | [Troubleshooting](docs-public/troubleshooting.md) · [Benchmark Guide](docs-public/benchmark-guide.md) · [Performance Report](docs-public/performance-report.md) · [Data-Plane Benchmark (ZH)](docs-public/PERFORMANCE_BENCHMARK.zh-CN.md) |
 | Change source code or maintain docs | [Development Guide](docs-public/development-guide.md) · [Release Checklist](docs-public/release-checklist.md) |
-| Understand the ops agent positioning | [Rover Ops Agent](docs-public/ops-agent.md) |
 
 See [docs-public/README.md](docs-public/README.md) for the complete English/Chinese index.
 
 ## Project structure
 
-The repository contains **12 Maven sub-modules** (13 `pom.xml` files including the root parent) plus standalone polyglot toolchains:
+The repository contains **10 Maven sub-modules** (11 `pom.xml` files including the root parent) plus standalone polyglot toolchains:
 
 | Directory | Responsibility |
 | :--- | :--- |
 | `rover-common` | Protocol frames, SPI interfaces (`RoutePluginFactory` / `Filter` / `LoadBalancer`), unified multi-DB layer (`com.rover.common.db`), record store, and `Checks` |
 | `rover-nameserver-*` (4 modules) | `core`, `bootstrap` (`target/app.jar`), `client`, and `starter` — in-memory registry, TCP + HTTP registration & discovery, lease expiry, snapshot push |
 | `rover-gateway-*` (3 modules) | `core`, `bootstrap` (`target/app.jar`), and optional `adapter-nacos` — Netty BoringSSL/mTLS/HTTP2/gRPC/SSE/WS data plane, Radix routing, 18 built-in plugins, Lettuce Redis, K8s `Ingress`/`HTTPRoute` watch adapter, Redis/PG sync bus, W3C/OTLP tracing |
-| `rover-admin` | Optional runtime management console (`target/app.jar`), framed-sheet UI, RBAC & security hardening, HA leader lease (`/api/cluster/lease`), telemetry collector, model gateway |
-| `rover-agent-core` | Pure-Java Ops Agent domain & ports (no Spring / Jackson) |
-| `rover-agent-runtime` | Ops Agent runtime: Spring AI tool loop, investigation lifecycle, controlled weight/config action state machines, multi-DB JDBC store & `JdbcDistributedLeaseManager` |
+| `rover-admin` | Optional lightweight runtime management console (`target/app.jar`): framed-sheet UI, Radix route & 18-plugin center, live RBAC & security hardening, telemetry/log store, and DB-backed HA leader lease (`JdbcDistributedLeaseManager`, `/api/cluster/lease`) |
 | `rover-gateway-test/backend` | Demo backend (`rover-demo`) and verification frontend/stream-lab |
 | `roverctl/` | Zero-dependency Rust ops & benchmark CLI (`diff` / `apply` / `doctor` / `bench`) |
 | `ext-runners/` | Zero-dependency Rust & Python external route-plugin runners (`ext-plugin-pre-req`) |
@@ -178,7 +175,6 @@ The repository contains **12 Maven sub-modules** (13 `pom.xml` files including t
 
 - Nameserver cluster high availability while retaining lease-based soft state.
 - Public Maven Central SDK & GitHub Release binary distribution for `roverctl` and `ext-runners`.
-- Expanded Ops Agent controlled runbooks with multi-step verification and automated rollback guardrails.
 
 ## Feedback and license
 

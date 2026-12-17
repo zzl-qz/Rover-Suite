@@ -211,11 +211,9 @@ Admin 侧栏「指标诊断」或路由行的「诊断」入口可直接查看�
 
 ## 6. 当前边界
 
-- **异常自动停推**尚未实现。运维可结合版本指标和样本量，把某版本权重置 `0`；Agent 提议的变更仍需人工批准。
-- Agent 已支持一类受控变更：提议版本权重调整，人工批准后预检、提交与回读，并保存变更记录；成功后可补偿回滚。
-  不支持自动批准、摘实例、删除路由或任意配置修改，详见 [Ops Agent](./ops-agent.zh-CN.md)。
-- 不做多节点逐节点生效确认；Admin 当前只面向单个 `gatewayUrl`。
+- **异常自动停推**尚未实现。运维可结合版本指标和样本量，通过 Admin、`POST /api/routes/targets/weight` 或 `roverctl apply` 把某版本权重置 `0`。
+- 多副本 Gateway 之间通过 `rover.gateway.sync.*`（Redis Pub/Sub 或 PostgreSQL `LISTEN/NOTIFY`）异步广播已提交路由变更，不做同步逐节点生效确认。
 - 除上述原语外，网关侧不做自动护栏（按 5xx 率自动降权重）。
 - Nameserver 不提供独立的「暂停接流 / 恢复接流」状态；版本分流靠 `group` 已可实现。
-- Gateway 路由变更与操作回执已同事务持久化到 Gateway 路由事务库（默认 SQLite `config/routes.overlay.json.state.db`，可配 MySQL / PostgreSQL / H2，完整回执默认保留 30 天；仅内存中用于一键回滚的历史快照窗口保留最近 `5` 次）；Admin 侧亦默认通过 SQLite WAL（`./rover-logs/rover.db`，可配 MySQL / PostgreSQL / H2）持久化 Agent 变更记录与作业状态。
-- 发布操作使用现有路由编辑和 Agent 审批入口，没有独立的发布控制台。
+- Gateway 路由变更与操作回执已同事务持久化到 Gateway 路由事务库（默认 SQLite `config/routes.overlay.json.state.db`，可配 MySQL / PostgreSQL / H2，完整回执默认保留 30 天；仅内存中用于一键回滚的历史快照窗口保留最近 `5` 次）。
+- 发布操作使用现有 Admin 路由编辑、`/api/routes/targets/weight` 或 `roverctl`，没有独立的发布控制台。

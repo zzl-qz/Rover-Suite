@@ -1,10 +1,10 @@
 # Rover-Suite 5~10 分钟源码导读地图
 
-> 这份文档面向**第一次打开源码的人类程序员**。不需要通读全部 12 个 Maven 子模块，顺着下面的 6 条主干链路和速查表在 IDE 里点击核心类，5~10 分钟即可掌握 **Gateway + Nameserver + Ops Agent + Admin + 多数据库存储 + 多语言工具链** 的全套架构。
+> 这份文档面向**第一次打开源码的人类程序员**。不需要通读全部 10 个 Maven 子模块，顺着下面的 5 条主干链路和速查表在 IDE 里点击核心类，5~10 分钟即可掌握 **Gateway + Nameserver + Admin + 多数据库存储 + 多语言工具链** 的全套架构。
 
 ---
 
-## 0. 全景模块地图（12 个 Maven 子模块 + 根父 POM = 13 POMs + 多语言工具链）
+## 0. 全景模块地图（10 个 Maven 子模块 + 根父 POM = 11 POMs + 多语言工具链）
 
 | 层次 | 模块 / 目录 | 核心职责 |
 | :--- | :--- | :--- |
@@ -13,13 +13,11 @@
 | | `rover-nameserver-bootstrap` | Nameserver 独立启动器与 YAML 配置装配（产物 `target/app.jar`） |
 | | `rover-nameserver-client` | Java TCP 客户端（注册、心跳、重连、订阅与状态重放） |
 | | `rover-nameserver-starter` | Spring Boot 自动注册 Starter |
-| **网关数据面** | `rover-gateway-core` | Netty 异步 HTTP/HTTPS/HTTP2(`h2`/`h2c`)/gRPC(`grpc`/`grpcs`)/SSE/WebSocket(`ws`/`wss`) 全协议代理、TLS/SNI 热重载、Radix Tree 多维路由、12 大内置路由级插件（含抗 ReDoS `waf` / `fault-injection` / `traffic-mirror` / `ext-plugin-pre-req`）、主动上游健康检查与 K8s `/healthz` `/readyz` 探针、W3C `traceparent` + 异步 OTLP 导出、单 EventLoop 无锁池与时间轮、无锁指标窗口、灰度/熔断/限流/隔离与管理 API |
+| **网关数据面** | `rover-gateway-core` | Netty 异步 HTTP/HTTPS(BoringSSL/mTLS)/HTTP2(`h2`/`h2c`)/gRPC(`grpc`/`grpcs`)/SSE/WebSocket(`ws`/`wss`) 全协议代理、TLS/SNI 热重载、Radix Tree 多维路由、18 大内置路由级插件（含抗 ReDoS `waf` / `jwt-auth` / `rate-limit` / `proxy-cache` / `response-compress` / `access-log` / `circuit-breaker` / `request-validation` / `grpc-transcode` / `ext-plugin-pre-req` 等）、共享 Lettuce Redis、多节点实时同步总线（Redis/PG）、K8s Watch 适配器、主动上游健康检查与 K8s `/healthz` `/readyz` 探针、W3C `traceparent` + 异步 OTLP 导出、单 EventLoop 无锁池与时间轮、无锁指标窗口、灰度/熔断/限流/隔离与管理 API |
 | | `rover-gateway-bootstrap` | Gateway 启动器（产物 `target/app.jar`），将 `YAML > -D > 默认值` 收敛为不可变 `GatewayOptions` 及 `TlsSettings` / `HealthCheckSettings` / `OtlpSettings` |
 | | `rover-gateway-adapter-nacos` | 可选 Nacos 服务发现适配器（Maven `nacos` profile） |
 | | `rover-gateway-test/backend` | 网关端到端演示服务与回归测试（`rover-demo`），旁配测试前端与 `stream-lab` |
-| **运维 Agent** | `rover-agent-core` | 零框架依赖的纯领域层：会话/任务/事件/计划/动作/时间线模型与读写端口（`port`） |
-| | `rover-agent-runtime` | Agent 编排引擎：调查循环、规则证据门控、受控权重/配置动作状态机、变更时间线与多库 JDBC 持久化 |
-| **控制台** | `rover-admin` | Spring Boot 控制台（产物 `target/app.jar`）：framed-sheet UI、可视化 Radix 路由与 12 插件中心（`js/pages/plugins.js`）、模块化 Ops Workbench（`js/pages/workbench/`，含会话搜索/重命名/删除）、安全响应头/防爆破/自助改密/RBAC 与双人恢复写停控制、遥测采集、大模型网关、Agent 端口适配器 |
+| **控制台** | `rover-admin` | Spring Boot 轻量控制台（产物 `target/app.jar`）：framed-sheet UI、可视化 Radix 路由与 18 插件中心（`js/pages/plugins.js`）、安全响应头/防爆破/自助改密/实时 RBAC、遥测采集与历史日志查询（`/api/logs`），以及数据库主备 HA 租约（`JdbcDistributedLeaseManager`、`/api/cluster/lease`） |
 | **多语言工具链与 SDK** | `roverctl/` | 零三方依赖 Rust 运维与压测 CLI（`diff` / `apply` / `doctor` / `bench`，详见 [`ROVERCTL.zh-CN.md`](./ROVERCTL.zh-CN.md)） |
 | | `ext-runners/` | 零三方依赖 Rust & Python 外部路由插件 Runner（对接 `ext-plugin-pre-req`，详见 [`ext-runners/README.md`](../ext-runners/README.md)） |
 | | `clients/` | 零三方依赖 Python / Node.js / Go Nameserver HTTP 注册与 ETag 304 发现 SDK（详见 [`clients/README.md`](../clients/README.md)） |
@@ -62,9 +60,11 @@
       RouteMatchFilter       (MIN+250)  RadixRouteTree O(L) 多维路由匹配（精确/参数 :id/通配 *path/前缀 + Host/Method/Header/Query/优先级），未命中即 404
       ── 第 2 段 ──
       RoutePluginFilter      (MIN+275)  路由级插件引擎（详见 ROUTE_PLUGINS.zh-CN.md）：按优先级执行预编译不可变 CompiledPlugin[]
-                                        12 大内置插件：mock-response / ip-restriction / waf (Aho-Corasick 线性抗 ReDoS) / cors /
-                                        fault-injection / key-auth / jwt-auth / ext-plugin-pre-req (Rust/Python 二进制 RPC) /
-                                        rate-limit / header-rewrite / response-rewrite / traffic-mirror
+                                        18 大内置插件：access-log / mock-response / proxy-cache / ip-restriction /
+                                        request-validation / waf (Aho-Corasick 线性抗 ReDoS) / cors / circuit-breaker /
+                                        fault-injection / key-auth / jwt-auth / ext-plugin-pre-req (Netty TCP/UDS RPC) /
+                                        rate-limit (本地 GCRA / Redis Lua) / grpc-transcode / header-rewrite /
+                                        response-rewrite / response-compress (gzip/deflate) / traffic-mirror
                                         （无插件零分配直通；启用路由级 rate-limit 时跳过全局限流）
       RateLimitFilter        (MIN+300)  本地限流（令牌桶 / 滑动窗口）
       [外部 SPI / 配置插件]   (默认 0)    全局 Filter 扩展（此时已可直接读取命中的 RouteConfig 与路径参数）
@@ -151,97 +151,43 @@ RegisterListener / HeartbeatListener / ...              │
 
 ---
 
-## 4. Ops Agent：调查、计划、审批与效果核验闭环
+## 4. Admin 控制台：安全过滤链、服务聚合与 HA 主备租约
 
-Ops Agent 采用**六边形架构**，严格隔离纯领域逻辑、运行时编排与 Spring Web 接入：
+`rover-admin` 是可选旁路轻量控制台，**不进入 Gateway 转发热路径**，主要由四条清晰子链路组成：
 
-```text
-用户提问 / 告警事件 (/api/agent/events/ingest) / 发布事件 (/api/agent/releases/ingest)
-  │
-  ▼
-rover-admin (com.rover.admin.agent.*)
-  AgentController（含会话重命名 PATCH / 删除 DELETE）/ AgentActionController / AgentPlanController /
-  GatewayConfigActionController / AutoExecutionPolicyController / ChangeTimelineController
-  │
-  ▼
-rover-agent-core (com.rover.agent.core.*)
-  ├─ model/ + port/             零框架依赖的纯领域记录与只读/受控写端口契约
-  └─ capability/                CapabilityExecutor（门面）→ CapabilityEvidenceSupport +
-                                GatewayTopologyCapabilityReader / ObservabilityCapabilityReader /
-                                HistoryAndTelemetryCapabilityReader
-  │
-  ▼
-rover-agent-runtime (com.rover.agent.runtime.*)
-  ├─ AgentOrchestrator          会话与调查任务入口，维护单会话互斥与 SSE 事件流
-  ├─ task/ + llm/ + tool/       异步 Worker、模型弹性调用（ProviderIsolation）、只读运维工具集（OpsTools）
-  ├─ action/                    AgentActionService（灰度权重变更门面，拆分为 ActionAccessSupport /
-  │                             ActionProposalCoordinator / ActionApprovalCoordinator /
-  │                             ActionExecutionCoordinator / ActionCertificationCoordinator）
-  │                             与 GatewayConfigActionService（受限配置动作）
-  │                             —— 预检 → 不可变 RemediationPlan → 人工审批/预授权 → 执行 → 业务效果核验/补偿
-  ├─ timeline/                  ChangeTimelineService + JdbcChangeTimeline（聚合路由/实例/配置/发布变更时间线）
-  ├─ knowledge/ + journal/      版本化知识库草稿审批、事件复盘与资源历史结论
-  └─ repository/                AgentStore → JdbcAgentStore（门面）+ AgentJdbcTemplate +
-                                AgentSchemaMigrations / AgentSchemaGovernanceMigrations（跨库迁移）+
-                                分域仓储（JdbcSessionRepositories / JdbcTaskRepositories / JdbcActionRepositories /
-                                JdbcGatewayConfigActionRepository / JdbcGovernanceRepositories /
-                                JdbcKnowledgeRepositories / JdbcDurableJobSupport / JdbcCaseQuerySupport）
-  │
-  ▼ (通过 rover-agent-core/.../port 定义的纯接口反向回调)
-rover-admin (com.rover.admin.agent.adapter.*)
-  只读端口：AdminRouteReadAdapter / AdminInstanceReadAdapter / AdminMetricReadAdapter /
-           AdminTraceReadAdapter / AdminEventReadAdapter / AdminConfigReadAdapter
-  受控写端口：AdminRouteControlAdapter / AdminGatewayConfigActionAdapter
-```
-
-> **核心安全红线**：Agent 绝不绕过管理口直连业务服务；所有路由与配置变更都必须携带 `expectedRevision` / `resourceUid` / `generation` / `operationId`，遇到超时或 5xx 时必须按原 `operationId` 回查对账，禁止盲目重试。
-
----
-
-## 5. Admin 控制台：安全过滤链、服务聚合与大模型网关
-
-`rover-admin` 是可选旁路控制台，**不进入 Gateway 转发热路径**，主要由四条清晰子链路组成：
-
-### 5.1 请求安全、防爆破、自助改密与写停控制（`com.rover.admin.security`）
+### 4.1 请求安全、防爆破、自助改密与实时 RBAC（`com.rover.admin.security`）
 
 ```text
 HTTP Request
   ├─ [0] AdminSecurityConfiguration           安全响应头（CSP / X-Frame-Options / Referrer-Policy 等）+ LoginRateLimiter 登录防爆破
-  ├─ [1] AgentSecurityFilters.ReleasePayload  限制发布/告警事件请求体 <= 16KiB
-  ├─ [2] AgentSecurityFilters.Machine         校验 Bearer rvr_* 机器令牌（ALERT / RELEASE 分流）
-  ├─ [3] Spring Security Session / CSRF       AdminUserStore（BCrypt，禁止停用最后一个管理员）+ AdminAuthController
+  ├─ [1] Spring Security Session / CSRF       AdminUserStore（BCrypt，禁止停用最后一个管理员）+ AdminAuthController
   │                                           （usingDefaultPassword 检测与 POST /api/auth/password 自助改密 + Session ID 轮换）
-  └─ [4] AgentSecurityFilters.Permissions     按路径+方法实时检查 RBAC 权限与全局写停开关
+  └─ [2] AdminSecurityFilters.Permissions     按路径+方法实时检查 RBAC 权限（READ / MANAGE_SYSTEM）与优雅停机停写守卫
                                                 │
                                                 ▼
-                                       AgentSecurityService (实现 AgentAccess)
-                                         ├─ WriteStopControl    代次化写停 + 15 分钟双人恢复审批
-                                         ├─ MachineTokenStore   机器令牌签发/撤销（仅存 SHA-256 哈希）
-                                         └─ SecurityJdbcSupport 统一事务提交/回滚 + agent_audit 落盘
+                                       AdminSecurityService (实现 AdminAccess)
+                                         └─ SecurityJdbcSupport 统一事务提交/回滚与审计落盘
 ```
 
-### 5.2 管理口聚合与遥测采集（`com.rover.admin.service` / `log` / `client`）
+### 4.2 管理口聚合与遥测采集（`com.rover.admin.service` / `log` / `client`）
 
 - **`AdminConfigService`** 作为统一服务门面：
   - **写控制链路**：直接经 `ManageHttpClient` 调用 Gateway / Nameserver `/_manage/**`，并通过 `AdminAuditLogger` 写入 `RecordStore`（`CONFIG_CHANGE` / `ROLLBACK` / `ERROR`）；
   - **只读观测链路**：委托 `AdminObservabilityReader` 并行拉取 status / live / metrics / traces / instances / events / configs；
-- **`TelemetryCollector`** 通过 `PeriodicTask` 定时驱动：
-  - 调用 `TimelineObservationCollector` 采集路由、实例与白名单配置快照喂给 `ChangeTimelineService`；
-  - 将组件/实例健康翻转、指标采样与去重后的慢/错误链路写入 `RecordStore`。
+- **`TelemetryCollector`** 通过 `PeriodicTask` 定时驱动，将组件/实例健康翻转、指标采样与去重后的慢/错误链路写入 `RecordStore`（供 `GET /api/logs` 历史查询）。
 
-### 5.3 大模型配置与路由网关（`com.rover.admin.agent.model`）
+### 4.3 多副本 HA 分布式租约（`com.rover.admin.cluster`）
 
-- `AdminModelController` → `AdminModelConfigService` → `ModelConfigStore` + `SecretCipher`（AES-GCM 加密保存 `model.properties`）；
-- `AdminChatModelGateway` 实现 `ChatModelGateway`：按请求用途区分主模型（允许深度思考）与轻量/快速模型（禁用深度思考、收紧超时并按超时秒数缓存客户端），支持智谱 / DeepSeek（解析 `reasoning_content`）与 OpenAI 兼容协议（Ollama / vLLM 等）。
+- `ClusterLeaseConfiguration` + `ClusterLeaseProperties`（`rover.cluster.lease.*`）装配 `JdbcDistributedLeaseManager`；
+- 基于共享数据库的 `rover_cluster_leases` 表维护主备领导权与单调递增 `fencingToken`（防脑裂），并由 `ClusterLeaseController` 暴露只读端点 `GET /api/cluster/lease`。
 
-### 5.4 前端模块化 SPA（`rover-admin/src/main/resources/static/js/pages/`）
+### 4.4 前端模块化 SPA（`rover-admin/src/main/resources/static/js/pages/`）
 
-- **Framed-sheet 控制面板与插件中心**：`pages/plugins.js` + `pages/routes.js` 提供 Radix 多维路由编辑、12 大内置插件一键预设、模板管理、SRE 安全姿态横幅、搜索筛选、实时暂停、自助改密弹窗与多语言 SDK 接入引导；
-- **模块化 Ops Workbench**：原巨石 `workbench.js` 拆分为 6 个内聚模块（`pages/workbench/{helpers,stream,sessions,timeline,approvals,operations}.js`）+ 轻量编排入口 `pages/workbench.js`，支持标签化 Inspector、会话搜索、会话重命名/删除、动态提示词与真实 `storageType` 展示，由 `rover-admin/src/test/js/*.test.cjs` 守护。
+- **Framed-sheet 控制面板与 18 插件中心**：`pages/plugins.js` + `pages/routes.js` 等页面提供 Radix 多维路由编辑、18 大内置插件一键预设、模板管理、SRE 安全姿态横幅、搜索筛选、实时暂停、自助改密弹窗与多语言 SDK 接入引导，由 `rover-admin/src/test/js/*.test.cjs` 守护。
 
 ---
 
-## 6. 统一多数据库存储层（SQLite 默认，可切换 MySQL / PostgreSQL / H2）
+## 5. 统一多数据库存储层（SQLite 默认，可切换 MySQL / PostgreSQL / H2）
 
 全套组件共享 `rover-common` 下的 [`com.rover.common.db`](../rover-common/src/main/java/com/rover/common/db/package-info.java) 抽象层：
 
@@ -254,13 +200,13 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 
 各组件持久化落点：
 - **Gateway**（默认嵌入式 SQLite 单文件 `config/routes.overlay.json.state.db`，`DELETE` + `FULL` 同步，`rover.gateway.storage.*`）：`RouteOperationStore`（路由快照与幂等回执）、`RouteInstanceIsolationStore` + `RouteIsolationCodec`（持久实例隔离）、`GatewayConfigActionStore`（配置动作回执）；
-- **Admin / Agent**（默认嵌入式 SQLite WAL `./rover-logs/rover.db`，`rover.admin.storage.type=sqlite`）：`JdbcAgentStore`（委托 `AgentJdbcTemplate`、`AgentSchemaMigrations`/`AgentSchemaGovernanceMigrations` 与分域仓储持久化会话/任务/计划/动作/时间线/知识库/审计）、`JdbcRecordStore`（遥测与操作记录）、`AdminUserStore`（控制台账号）、`SecurityJdbcSupport`（写停开关/双人审批/机器令牌）。
+- **Admin**（默认嵌入式 SQLite WAL `./rover-logs/rover.db`，`rover.admin.storage.type=sqlite`）：`JdbcRecordStore`（遥测与操作诊断记录）、`AdminUserStore`（控制台账号）、`SecurityJdbcSupport`（审计记录）、`JdbcDistributedLeaseManager`（多副本 HA 租约 `rover_cluster_leases`）。
 
 > 生产切换 MySQL / PostgreSQL 示例见 [`deploy/production/README.md`](../deploy/production/README.md) 与 [`configuration-reference.zh-CN.md`](./configuration-reference.zh-CN.md)。
 
 ---
 
-## 7. 配置如何从 YAML / `-D` 流入核心模块（零隐式暗渠）
+## 6. 配置如何从 YAML / `-D` 流入核心模块（零隐式暗渠）
 
 - **唯一合并边界**：Gateway 启动时 `GatewayConfig.toGatewayOptions()` 按 **`YAML > -D > GatewayDefaults`** 生成不可变强类型对象 [`GatewayOptions`](../rover-gateway-core/src/main/java/com/rover/gateway/core/config/GatewayOptions.java)。
 - **核心约束**：不再使用 `System.setProperty(...)` 跨层回写；`GatewayHttpServer`、`GatewayRuntime`、`GatewayHttpServerHandler`、`HttpProxyClient`、`NettyUpstreamClient`、`NettyHttp2UpstreamClient`、`WebSocketProxyClient`、`StreamAdmission`、`RouteValidator` 全部显式消费 `GatewayOptions`。
@@ -268,14 +214,14 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 
 ---
 
-## 8. 模块与核心包速查表
+## 7. 模块与核心包速查表
 
 | 我想改什么 | 直接打开这些文件 |
 | :--- | :--- |
 | **加一个全局网关过滤器** | `rover-common/.../spi/filter/Filter.java`、`GatewayFilterAssembler.java` |
-| **配置或扩展路由级插件（推荐，12 内置）** | `rover-common/.../spi/plugin/RoutePluginFactory.java`、`RoutePluginFilter.java`、`RoutePluginCompiler.java`、`plugin/builtin/*`（含 `WafPluginFactory` / `FaultInjectionPluginFactory` / `TrafficMirrorPluginFactory` / `ExtPluginPreReqFactory` 等）、`plugin/waf/*`、`plugin/ext/*`、[`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
+| **配置或扩展路由级插件（推荐，18 内置）** | `rover-common/.../spi/plugin/RoutePluginFactory.java`、`RoutePluginFilter.java`、`RoutePluginCompiler.java`、`plugin/builtin/*`、`plugin/waf/*`、`plugin/ext/*`、[`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md) |
 | **改路由匹配规则（Radix/前缀/参数/域名/方法/Header）** | `RouteConfig.java`、`RadixRouteTree.java`、`RoutePathPattern.java`、`RouteCondition.java`、`RouteMatcher.java`、`RouteMatchFilter.java` |
-| **改原生 TLS/SNI 热重载、ALPN 与明文 `h2c` 检测** | `core/tls/TlsSettings.java`、`SniCertRegistry.java`、`TlsContextFactory.java`、`GatewayAlpnHandler.java`、`OutboundTlsSupport.java`、`core/server/Http2CleartextDetector.java` |
+| **改原生 TLS/SNI 热重载、BoringSSL/mTLS、ALPN 与 `h2c` 检测** | `core/tls/TlsSettings.java`、`SniCertRegistry.java`、`TlsContextFactory.java`、`GatewayAlpnHandler.java`、`OutboundTlsSupport.java`、`core/server/Http2CleartextDetector.java` |
 | **改端到端 HTTP/2（`h2`/`h2c`）与 gRPC 多路复用代理** | `core/proxy/NettyHttp2UpstreamClient.java`、`NettyHttp2StreamHandler.java`、`HttpProxyClient.java` |
 | **改数据面热路径无锁池 / 时间轮 / 零拷贝 / 无锁指标** | `core/proxy/EventLoopChannelPool.java`、`UpstreamTimeoutWheel.java`、`ParsedTarget.java`、`ProxyHeaderSupport.java`、`core/server/InboundRequestStall.java`、`core/metrics/FinalResponseWindow.java`、`MetricsRegistry.java` |
 | **改主动健康检查与 K8s `/healthz` `/readyz` 探针** | `core/health/HealthCheckSettings.java`、`InstanceHealthTracker.java`、`ActiveHealthChecker.java`、`GatewayRuntime.java`、`GatewayHttpServerHandler.java` |
@@ -295,17 +241,14 @@ DatabaseType (SQLITE | MYSQL | POSTGRESQL | H2)
 | **改非 Java HTTP 注册与 ETag 服务发现 API** | `rover-nameserver-core/.../clientapi/NameserverClientApi.java`、`NameserverHttpManageServer.java` |
 | **改多数据库方言或连接池初始化** | `rover-common/.../db/RoverDataSource.java`、`DatabaseConfig.java`、`SqlDialect.java`、`SqlSchemaHelper.java` |
 | **复用通用前置参数校验** | `rover-common/.../util/Checks.java` |
-| **改 Admin 安全加固、登录防爆破、改密、写停或机器令牌** | `rover-admin/.../security/AdminSecurityConfiguration.java`、`LoginRateLimiter.java`、`AdminAuthController.java`、`AgentSecurityFilters.java`、`AgentSecurityService.java`、`WriteStopControl.java`、`MachineTokenStore.java` |
+| **改 Admin 安全加固、登录防爆破、改密与实时 RBAC** | `rover-admin/.../security/AdminSecurityConfiguration.java`、`LoginRateLimiter.java`、`AdminAuthController.java`、`AdminSecurityFilters.java`、`AdminSecurityService.java`、`AdminUserStore.java` |
 | **改 Admin 仪表盘聚合或管理口代理** | `rover-admin/.../web/AdminConfigController.java`、`AdminPluginController.java`、`service/AdminConfigService.java`、`service/AdminObservabilityReader.java`、`service/AdminAuditLogger.java` |
-| **改 Admin 遥测采样或变更时间线采集** | `rover-admin/.../log/TelemetryCollector.java`、`log/TimelineObservationCollector.java` |
-| **改大模型协议适配或主/快模型路由** | `rover-admin/.../agent/model/AdminChatModelGateway.java`、`AdminModelConfigService.java`、`ModelConfigStore.java` |
-| **改 Ops Agent 只读取数能力** | `rover-agent-core/.../capability/CapabilityExecutor.java` → `GatewayTopologyCapabilityReader` / `ObservabilityCapabilityReader` / `HistoryAndTelemetryCapabilityReader` |
-| **改 Ops Agent 受控变更审批与执行** | `rover-agent-runtime/.../action/AgentActionService.java` → `ActionProposalCoordinator` / `ActionApprovalCoordinator` / `ActionExecutionCoordinator` / `ActionCertificationCoordinator` |
-| **改 Ops Agent JDBC 持久化或迁移** | `rover-agent-runtime/.../repository/JdbcAgentStore.java`、`AgentJdbcTemplate.java`、`AgentSchemaMigrations.java`、`AgentSchemaGovernanceMigrations.java` |
+| **改 Admin 遥测采样与历史日志落盘** | `rover-admin/.../log/TelemetryCollector.java`、`config/LogStoreConfiguration.java` |
+| **改 Admin HA 分布式主备租约** | `rover-admin/.../cluster/JdbcDistributedLeaseManager.java`、`ClusterLeaseProperties.java`、`web/ClusterLeaseController.java` |
 
 ---
 
-## 9. 可读性底线护栏（离线可用）
+## 8. 可读性底线护栏（离线可用）
 
 根目录 [`pom.xml`](../pom.xml) 已集成 `maven-checkstyle-plugin` 与 [`config/checkstyle/checkstyle.xml`](../config/checkstyle/checkstyle.xml)，在 `validate` 阶段自动检查所有主源码（`src/main/java`）：
 

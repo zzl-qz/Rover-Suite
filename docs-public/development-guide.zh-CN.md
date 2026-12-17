@@ -42,9 +42,9 @@ mvn clean install -DskipTests
 
 ## 2. 模块地图
 
-仓库根 [`pom.xml`](../pom.xml) 包含 **12 个 Maven 子模块**，并配套 3 个多语言独立目录（`roverctl/`、`ext-runners/`、`clients/`）：
+仓库根 [`pom.xml`](../pom.xml) 包含 **10 个 Maven 子模块**（连同根父 POM 共 11 个 `pom.xml`），并配套 3 个多语言独立目录（`roverctl/`、`ext-runners/`、`clients/`）：
 
-### 12 个 Maven 子模块
+### 10 个 Maven 子模块
 
 | 模块 | 职责 |
 | :--- | :--- |
@@ -53,12 +53,10 @@ mvn clean install -DskipTests
 | [`rover-nameserver-bootstrap`](../rover-nameserver-bootstrap/) | Nameserver YAML 映射与可执行进程装配 |
 | [`rover-nameserver-client`](../rover-nameserver-client/) | Java TCP 客户端、重连/恢复、缓存、查询、订阅 |
 | [`rover-nameserver-starter`](../rover-nameserver-starter/) | Spring Boot 自动配置与服务提供方生命周期 |
-| [`rover-gateway-core`](../rover-gateway-core/) | Netty Server（原生 TLS/SNI/h2/h2c）、Radix 多维路由、12 个路由级预编译插件、四段式过滤器链、HTTP/HTTPS/WSS/HTTP2/gRPC 代理、主动健康检查、W3C/OTLP、发现、负载均衡与持久化路由事务库 |
+| [`rover-gateway-core`](../rover-gateway-core/) | Netty Server（原生 BoringSSL TLS/SNI/mTLS/h2/h2c）、Radix 多维路由、18 个路由级预编译插件、共享 Lettuce Redis、多节点 Redis/PG 配置同步、K8s Watch 适配器、四段式过滤器链、HTTP/HTTPS/WSS/HTTP2/gRPC 代理、主动健康检查、W3C/OTLP、发现、负载均衡与持久化路由事务库 |
 | [`rover-gateway-bootstrap`](../rover-gateway-bootstrap/) | Gateway YAML 映射与可执行进程装配 |
 | [`rover-gateway-adapter-nacos`](../rover-gateway-adapter-nacos/) | 可选 Nacos 服务发现适配器 |
-| [`rover-agent-core`](../rover-agent-core/) | Ops Agent 领域与规则层：领域对象、只读端口、中立快照与诊断规则，不依赖 Spring / Jackson |
-| [`rover-agent-runtime`](../rover-agent-runtime/) | Ops Agent 运行层：Spring AI + StateGraph 编排、任务生命周期、模型解读；由 `rover-admin` 装配 |
-| [`rover-admin`](../rover-admin/) | 可选 UI/Server（默认 SQLite WAL，可切 MySQL/PG/H2），通过 HTTP 调用管理 API，不依赖两个 core 模块 |
+| [`rover-admin`](../rover-admin/) | 可选轻量 UI/Server（默认 SQLite WAL，可切 MySQL/PG/H2），通过 HTTP 调用管理 API，并内建数据库主备 HA 租约（`JdbcDistributedLeaseManager`、`/api/cluster/lease`）；不依赖两个 core 模块 |
 | [`rover-gateway-test/backend`](../rover-gateway-test/backend/) | Spring Boot Starter 接入示例与网关功能验证后端 |
 
 ### 多语言与运维配套目录
@@ -75,7 +73,7 @@ mvn clean install -DskipTests
 
 | 需求 | 推荐扩展方式 |
 | :--- | :--- |
-| 按路由挂载鉴权、WAF、限流、CORS、改写、Mock、故障注入、流量镜像 | 内置 12 路由级插件或自定义 [`RoutePluginFactory`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePluginFactory.java) SPI（支持 `pluginConfigs` 模板与热更新），详见 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) |
+| 按路由挂载鉴权、WAF、限流、缓存、压缩、gRPC 转码、CORS、改写、Mock、故障注入、流量镜像 | 内置 18 路由级插件或自定义 [`RoutePluginFactory`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePluginFactory.java) SPI（支持 `pluginConfigs` 模板与热更新），详见 [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) |
 | 使用 Rust / Python 等非 Java 语言写网关路由前置插件 | 内置 `ext-plugin-pre-req` + [`ext-runners/`](../ext-runners/README.md)（RVRP v1 外部 Runner） |
 | 非 Java 服务注册与发现 | 优先复用 [`clients/`](../clients/README.md)（Python / Node.js / Go 零依赖 SDK）；其他语言按 OpenAPI 实现 HTTP Client API，无需改服务端 |
 | 全网关统一拦截、跨路由审计或配合 `ConfigurablePlugin` 动态调参 | 全局 `Filter` 插件 JAR |

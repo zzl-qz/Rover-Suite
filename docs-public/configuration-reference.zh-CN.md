@@ -22,38 +22,32 @@
 
 ## Admin 启动配置
 
-Agent 外部遥测使用 `rover.agent.telemetry.sources`（默认空）与 `rover.agent.telemetry.limits`，重启生效。范围、读取预算和标签要求见 [S2-05 接入说明](agent-telemetry-connectors.zh-CN.md)，可用配置见 [追加配置示例](../deploy/production/agent-telemetry.example.yml)。它与 Admin 指标导出的 Prometheus 开关是两条独立链路。
-
-模型任务隔离使用 `rover.agent.llm.isolation.failure-threshold`（`3`）、`cooldown-seconds`（`30`）、`max-concurrent`（`4`），重启生效；按端点与凭证分组，半开仅允许一个探测，不排队等待并发槽。冷却与调用超时是不同参数。配置与预算账本语义见 [S2-06 说明](agent-model-resilience.zh-CN.md)。
-
 | 配置 | 默认值 | 说明 | 生效方式 |
 | --- | --- | --- | --- |
 | `server.port` | `9090` | Admin HTTP 端口 | 重启 |
 | `rover.admin.gateway-url` | `http://127.0.0.1:80` | Gateway 管理口基地址 | 重启 |
 | `rover.admin.nameserver-manage-url` | `http://127.0.0.1:8889` | Nameserver 管理口基地址 | 重启 |
 | `rover.admin.admin-token` | 空 | Admin 调用下游时发送的 `X-Rover-Admin-Token`；与登录鉴权无关 | 重启 |
-| `rover.admin.bootstrap-password` | 空 | 首次建库写入默认 `admin` 账号时的初始口令（环境变量 `ROVER_ADMIN_BOOTSTRAP_PASSWORD`）。留空在非生产模式写入默认 `admin/admin` 并在控制台展示提醒横幅；`rover.agent.production-mode=true` 时禁止默认口令，首次建库必须显式设置。已有账号记录不会被覆盖；登录后可通过控制台或 `POST /api/auth/password` 自助改密 | 首次建库 |
+| `rover.admin.bootstrap-password` | 空 | 首次建库写入默认 `admin` 账号时的初始口令（环境变量 `ROVER_ADMIN_BOOTSTRAP_PASSWORD`，配置时须至少 12 位）。留空则写入默认 `admin/admin` 并在控制台展示高风险提醒横幅。已有账号记录不会被覆盖；登录后可通过控制台或 `POST /api/auth/password` 自助改密 | 首次建库 |
 | `rover.admin.storage.type` | `sqlite` | 持久化存储引擎：`sqlite`（默认内置单文件 WAL，零配置开箱即用）、`mysql`、`postgresql`（别名 `pg`）、`h2`（历史兼容）；环境变量 `ROVER_ADMIN_STORAGE_TYPE` | 重启 |
 | `rover.admin.storage.path` | 空（沿用 `log-store-path`） | 嵌入式库（`sqlite` / `h2`）文件路径；留空沿用 `rover.admin.log-store-path`（SQLite 自动补 `.db` 后缀，默认 `./rover-logs/rover.db`）；环境变量 `ROVER_ADMIN_STORAGE_PATH` | 重启 |
 | `rover.admin.storage.url` | 空 | 外置集中式数据库（`mysql` / `postgresql`）完整 JDBC URL，支撑多节点共享同一库；环境变量 `ROVER_ADMIN_STORAGE_URL` | 重启 |
 | `rover.admin.storage.username` | 空 | 外置数据库用户名（H2 留空默认 `sa`）；环境变量 `ROVER_ADMIN_STORAGE_USERNAME` | 重启 |
 | `rover.admin.storage.password` | 空 | 外置数据库密码；环境变量 `ROVER_ADMIN_STORAGE_PASSWORD` | 重启 |
 | `rover.admin.storage.max-pool-size` | `0`（自动） | 连接池大小；`<=0` 按类型取默认（嵌入式 `4`，外置 MySQL/PostgreSQL `10`）；环境变量 `ROVER_ADMIN_STORAGE_MAX_POOL_SIZE` | 重启 |
-| `rover.admin.log-store-path` | `./rover-logs/rover` | 兼容旧版配置：当 `storage.path` 与 `storage.url` 均为空时作为嵌入式库路径（默认 SQLite 实际文件 `./rover-logs/rover.db`；切 `h2` 时为 `<路径>.mv.db`），目录缺失自动创建；环境变量 `ROVER_ADMIN_LOG_STORE_PATH`。同一份库承载运行证据（`records`）、控制台账号（`admin_user`）、Agent 会话与调查聚合、安全恢复点（`agent_checkpoint`）与资源笔记（`resource_note`） | 重启 |
+| `rover.admin.log-store-path` | `./rover-logs/rover` | 兼容旧版配置：当 `storage.path` 与 `storage.url` 均为空时作为嵌入式库路径（默认 SQLite 实际文件 `./rover-logs/rover.db`；切 `h2` 时为 `<路径>.mv.db`），目录缺失自动创建；环境变量 `ROVER_ADMIN_LOG_STORE_PATH`。同一份库承载运行证据与遥测（`records`）、控制台账号（`admin_user`）、审计记录与 HA 分布式租约（`rover_cluster_leases`） | 重启 |
 | `rover.admin.log-retention-days` | `30` | 诊断证据类保留天数（配置变更 / 回滚 / 错误 / 实例健康翻转），超期清理 | 重启 |
 | `rover.admin.log-telemetry-retention-days` | `3` | 遥测类保留天数（指标采样 / 慢与 5xx 链路）：量大，短保留防膨胀 | 重启 |
 | `rover.admin.log-collect-interval-seconds` | `30` | 遥测采集间隔（秒）：周期拉取 Gateway / Nameserver 的状态、指标、实例与链路写进存储（下限 5，首轮延迟一个周期） | 重启 |
 | `rover.admin.log-queue-capacity` | `8192` | 普通（遥测）队列容量：best-effort，满了直接丢弃，绝不让业务请求等待 | 重启 |
 | `rover.admin.log-critical-capacity` | `16384` | 高优（诊断证据）队列容量：满了短暂等待，尽量不丢 | 重启 |
-| `rover.admin.model.config-file` | 空 = 工作目录下 `config/admin-model.properties` | 模型配置文件路径（UTF-8 properties，含 `api-key-enc` 密文）；文件缺失时启动自动创建空配置，整个 `config/` 已在 `.gitignore` 中；环境变量 `ROVER_ADMIN_MODEL_CONFIG_FILE` | 重启 |
-| `rover.admin.model.master-key` | 空 | base64 解出 32 字节则直接用作 AES 密钥，否则按口令 PBKDF2-HMAC-SHA256（65536 轮）派生；环境变量 `ROVER_ADMIN_MASTER_KEY` | 重启 |
-| `rover.admin.model.master-key-file` | 空 = 配置文件同级 `master.key` | 主密钥文件；首次加密时自动生成 32 字节随机主密钥并落盘；环境变量 `ROVER_ADMIN_MASTER_KEY_FILE` | 重启 |
 | `server.servlet.session.timeout` | `30m` | 控制台会话超时 | 重启 |
 | `server.servlet.session.cookie.name` | `ROVERADMIN_SESSION` | 会话 Cookie 名 | 重启 |
 | `server.servlet.session.cookie.http-only` | `true` | 会话 Cookie 仅 HTTP 可用 | 重启 |
 | `server.servlet.session.cookie.same-site` | `strict` | 会话 Cookie 的 SameSite 策略 | 重启 |
 | `management.server.address` | `127.0.0.1` | Actuator 独立管理口监听地址（环境变量 `ROVER_ADMIN_MANAGEMENT_ADDRESS`），避免 `/actuator/**` 暴露在 9090 对外端口 | 重启 |
 | `management.server.port` | `9091` | Actuator 独立管理口端口（环境变量 `ROVER_ADMIN_MANAGEMENT_PORT`） | 重启 |
+| `management.endpoints.web.exposure.include` | `health,info` | Actuator 暴露的端点；配合 `management.metrics.export.prometheus.enabled=true` 加入 `prometheus` 即可抓取指标 | 重启 |
 | `rover.cluster.lease.enabled` | `true` | 开启基于数据库的 Admin HA 分布式主租约（`JdbcDistributedLeaseManager`，表 `rover_cluster_leases`）；数据库不可用或关闭时自动退回单机模式 | 重启 |
 | `rover.cluster.lease.node-id` | 空（自动 `<hostname>-<uuid>`） | 当前 Admin 节点唯一标识，写入 `rover_cluster_leases` 并通过 `GET /api/cluster/lease` 返回 | 重启 |
 | `rover.cluster.lease.name` | `rover-admin-leader` | 分布式主租约名称 | 重启 |
@@ -62,53 +56,17 @@ Agent 外部遥测使用 `rover.agent.telemetry.sources`（默认空）与 `rove
 
 `rover.admin.admin-token` 只在 Admin 调用 Gateway/Nameserver 时作为 `X-Rover-Admin-Token` 发送，与登录鉴权无关。
 
-控制台页面与全部 `/api/*` 必须先登录：未登录时页面 302 跳 `/login.html`，`/api/*` 回 `401`。账号存储在数据库 `admin_user` 表中，首次建库若未设置 `ROVER_ADMIN_BOOTSTRAP_PASSWORD` 则默认写入 `admin` / `admin`（生产模式禁止默认口令）。登录接口内置按「来源 IP + 账号」的防爆破限流（默认 5 分钟内失败 10 次触发锁定），改密可通过控制台弹窗或 `POST /api/auth/password` 完成并自动轮换会话。会话 Cookie 为 `ROVERADMIN_SESSION`（HttpOnly、SameSite=Strict），超时取 `server.servlet.session.timeout`。
-
-### 主密钥隔离与启动告警
-
-`api-key-enc` 的密文强度取决于主密钥是否与配置分开保存：默认 `master.key` 与 `admin-model.properties` 同目录，拷走目录就能连密文一起解密，等同于未加密。此时启动打一条 `[SECURITY WARNING]`（不阻断启动，也不取消自动生成机制）。生产环境二选一即可：设置环境变量 `ROVER_ADMIN_MASTER_KEY`（或 `rover.admin.model.master-key`），或用 `rover.admin.model.master-key-file` 把主密钥指到独立目录/独立挂载卷。密钥、明文口令与密文都不会进日志或响应。
+控制台页面与全部 `/api/*` 必须先登录：未登录时页面 302 跳 `/login.html`，`/api/*` 回 `401`。账号存储在数据库 `admin_user` 表中，首次建库若未设置 `ROVER_ADMIN_BOOTSTRAP_PASSWORD` 则默认写入 `admin` / `admin` 并在仪表盘顶部显示高风险提示横幅。登录接口内置按「来源 IP + 账号」的防爆破限流（默认 5 分钟内失败 10 次触发锁定），改密可通过控制台弹窗或 `POST /api/auth/password` 完成并自动轮换会话。会话 Cookie 为 `ROVERADMIN_SESSION`（HttpOnly、SameSite=Strict），超时取 `server.servlet.session.timeout`。
 
 ### 持久化存储与记录库（`rover.admin.storage.*` & `rover.admin.log-*`）
 
-Admin 的运行证据、遥测采样、控制台账号、安全策略与 Agent 会话/任务/检查点共用同一套存储引擎：
+Admin 的运行证据、遥测采样、控制台账号、审计记录与 HA 分布式租约共用同一套存储引擎：
 
 - **默认 SQLite WAL（`storage.type=sqlite`）**：自动在 `./rover-logs/rover.db` 建库（启用 `journal_mode=WAL`、`synchronous=FULL`、`busy_timeout=5000`），零外部依赖，适合单节点 Admin 开箱即用；它是本机数据（`rover-logs/` 已在 `.gitignore` 中），备份前建议先停进程或使用 SQLite 在线备份。
-- **集中式 MySQL / PostgreSQL（`storage.type=mysql|postgresql`）**：填写 `url`、`username`、`password` 后自动通过 HikariCP 连接并初始化表结构，适合多节点 Admin 共享同一状态与审计库。
+- **集中式 MySQL / PostgreSQL（`storage.type=mysql|postgresql`）**：填写 `url`、`username`、`password` 后自动通过 HikariCP 连接并初始化表结构，适合多节点 Admin 共享同一状态、审计与租约库（`rover_cluster_leases`）。
 - **历史兼容 H2（`storage.type=h2`）**：继续支持旧 `<path>.mv.db` 文件读取与过渡。
 
-写入采用异步双队列（诊断证据优先、遥测 best-effort），清理任务每 60 分钟按保留期各清一类。写入内容与 Agent 读取方式见 [Rover Ops Agent §6.3](./ops-agent.zh-CN.md#63-运行证据落库与遥测采集)。
-
-## Agent Workbench 配置
-
-| 配置 | 默认值 | 说明 | 生效方式 |
-| --- | --- | --- | --- |
-| `rover.agent.production-mode` | `false` | 生产模式开关（环境变量 `ROVER_AGENT_PRODUCTION_MODE`）；开启后禁止默认 `admin/admin` 口令、强制严格审批与生产安全约束 | 重启 |
-| `rover.agent.start-writes-stopped` | `false` | 启动时是否默认冻结所有写动作（环境变量 `ROVER_AGENT_START_WRITES_STOPPED`） | 重启 |
-| `rover.agent.limits.task-timeout-seconds` | `300` | 单个调查/对话任务总超时（秒）；从 Worker 开始执行计时，持续输出不会延长时限 | 重启 |
-| `rover.agent.limits.max-model-calls` | `20` | 单任务模型调用总预算（目标解析、重试、规划与工具循环共享） | 重启 |
-| `rover.agent.limits.max-output-tokens` | `4096` | 单次模型输出 token 上限 | 重启 |
-| `rover.agent.limits.max-total-tokens` | `100000` | 单任务累计 token 预算（含输入、输出与思考；服务商未返回 usage 时本地估算） | 重启 |
-| `rover.agent.limits.max-repeated-tool-results` | `3` | 连续重复工具结果截断阈值，防止模型陷入循环调用 | 重启 |
-| `rover.agent.execution.worker-threads` | `2` | 调查工作线程数（1~32）；模型与只读端口的阻塞调用只占这些线程，不阻塞 Servlet 请求线程 | 重启 |
-| `rover.agent.execution.queue-capacity` | `16` | 执行队列容量（1~1000）；队列满时提交回 `429`，不使用无界队列 | 重启 |
-| `rover.agent.execution.task-capacity` | `200` | 任务登记容量（1~10000）；已结束的任务可被保留策略淘汰，执行中的任务不会被丢 | 重启 |
-| `rover.agent.context.recent-message-limit` | `8` | 追问时带上的最近消息条数（环境变量 `ROVER_AGENT_CONTEXT_MESSAGE_LIMIT`） | 重启 |
-| `rover.agent.alerts.owner-user-id` | 空 | 新告警的处理账号；空时归属认证调用者。环境变量 `ROVER_AGENT_ALERT_OWNER`，仅影响新会话 | 重启 |
-| `rover.agent.planning.max-rounds` | `3` | 单次动态调查最多规划轮数（>0）；触顶后停止采集并如实记录判断边界 | 重启 |
-| `rover.agent.planning.max-tool-calls` | `10` | 单次调查最多只读能力调用次数（>0）；触顶后不再发起任何调用，未执行的步骤如实上报 | 重启 |
-| `rover.agent.planning.max-plan-steps` | `6` | 单轮计划最多步骤数（>0）；超出部分由计划校验截断，未登记的写能力一律被丢弃 | 重启 |
-| `rover.agent.llm.target-timeout-seconds` | `10` | 轻量目标识别/规划超时上限（秒，兼容旧键 `rover.agent.llm.quick-timeout-seconds`，环境变量 `ROVER_AGENT_TARGET_TIMEOUT_SECONDS`） | 重启 |
-| `rover.agent.llm.report-timeout-seconds` | `30` | 报告生成超时上限（秒，环境变量 `ROVER_AGENT_REPORT_TIMEOUT_SECONDS`） | 重启 |
-| `rover.agent.metrics.enabled` | `true` | Agent 运行指标总开关；`false` 为应急降级，不注册任何 Meter，业务逻辑不变 | 重启 |
-| `management.metrics.export.prometheus.enabled` | `false` | 指标对外出口开关：置 `true` 后注册表切换为 `PrometheusMeterRegistry`，由 `/actuator/prometheus` 供抓取；指标名与标签口径不变（`rover.agent.*`）。需同步在 `management.endpoints.web.exposure.include` 中加入 `prometheus` | 重启 |
-| `management.endpoints.web.exposure.include` | `health,info` | Actuator 暴露的端点；加入 `prometheus` 即可抓取指标 | 重启 |
-| `spring.ai.tools.limits.max-total-tool-calls` | `30` | 对话主路径单次任务的工具调用总预算，需与 `OpsTools.MAX_CALLS` 对齐 | 重启 |
-| `spring.ai.tools.limits.max-calls-per-tool-default` | `10` | 该预算内单个工具的调用上限 | 重启 |
-| `spring.ai.openai.fast-base-url` / `fast-model` / `fast-api-key` | 空 | 可选的小模型，承接目标解析 / 调查规划这类廉价结构化调用；未配置时回落主模型并关闭 thinking | 重启 |
-
-三个执行参数与三个规划限制越界时启动直接失败，让配置错误在启动期暴露，而不是运行期表现为「任务莫名被拒」或「调查提前收尾」。
-
-指标口径（前缀 `rover.agent.`，写在宿主进程的同一个 `MeterRegistry` 上）：`task.submitted` / `task.completed` / `task.failed` / `task.rejected` 为计数，`task.active` / `task.queue.size` / `sse.connections` 为当前值；`task.duration`（标签 `status`）、`model.duration`（标签 `model`、`scene`）、`model.calls`（标签 `model`、`scene`、`outcome`）与 `model.tokens`（标签 `model`、`scene`、`kind`，取值 `prompt` / `completion`；拿不到用量就不上报、不记 0）分别记录耗时、调用次数与 token 用量。原 `model.error` 已移除，现由 `model.calls` 的 `outcome` 标签（`ok` / `not_configured` / `unavailable` / `timeout` / `error` / `empty` / `rejected`）区分失败原因。标签只允许 `status`、`reason`、`model`、`scene`、`outcome`、`kind` 六种有限取值，不引入标签基数风险。
+写入采用异步双队列（诊断证据优先、遥测 best-effort），清理任务每 60 分钟按保留期各清一类，历史记录可通过 `GET /api/logs` 查询。
 
 ## Gateway 启动配置
 

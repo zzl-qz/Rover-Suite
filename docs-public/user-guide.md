@@ -332,7 +332,7 @@ hardening measures it needs:
 
 Rover-Suite currently targets single-node or trusted-network deployments for small teams rather than a tenant-aware
 public control plane. The deployer chooses hardening when exposing control ports; see the
-[Architecture non-goals](./architecture.md#7-explicit-non-goals).
+[Architecture non-goals](./architecture.md#7-explicit-non-goals-nameserver-core).
 
 ## 9. Current runtime boundaries
 

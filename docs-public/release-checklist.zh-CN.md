@@ -88,7 +88,7 @@ docker compose -f deploy/docker/docker-compose.yml down
 - 中英文 README、Admin 使用手册、API、配置、部署、故障排查、插件（含 [`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md)）、[`ROVERCTL.zh-CN.md`](./ROVERCTL.zh-CN.md)、[`CODEBASE_TOUR.zh-CN.md`](./CODEBASE_TOUR.zh-CN.md) 和兼容性说明已同步。
 - Admin 截图中的地址、服务名、时间、实例和请求数据已确认是演示数据或完成脱敏。
 - 架构 GIF、PNG 和交互 HTML 来自同一份源图；指标诊断已核对全局 P99、路由/版本/实例、空或不足样本，以及累计与窗口口径。
-- Agent 变更已核对人工审批、回读、结果未知时原操作号确认及回滚前提；HTTP 200 本身不代表 `SUCCESS`。
+- 路由变更已核对乐观锁（`revision`）、`operationId` 幂等回执回查，以及多副本 Admin HA 租约故障切换（`GET /api/cluster/lease` 与防脑裂单调递增 `fencingToken`）。
 - Docker Compose 示例中的 token、端口映射、镜像 Tag 和 ACL 已替换为发布环境值；
   生产请改用 [`deploy/production/`](../deploy/production/)。
 - 性能边界文档已补充目标机器、JDK、CPU、内存、压测工具和真实 P50/P95/P99 数据

@@ -29,7 +29,7 @@
 
 </div>
 
-> 轻量、高吞吐的微服务基础设施：集 Netty API 网关、服务注册发现、可视化控制台、零依赖 Rust 运维 CLI 与人工审批驱动的运维 Agent 于一体，告别在每个 Nginx 或前端配置里手动维护后端地址。
+> 轻量、高吞吐的微服务基础设施：集 Netty API 网关、服务注册发现、轻量可视化控制台与零依赖 Rust 运维 CLI 于一体，告别在每个 Nginx 或前端配置里手动维护后端地址。
 
 ## 快速开始
 
@@ -57,7 +57,7 @@ Admin 地址：<http://127.0.0.1:9090>。停止、验收脚本和生产安全提
 - **Netty 原生 UDS 多语言插件 Runner 与零依赖 SDK：** `ext-plugin-pre-req` 已升级 Netty EventLoop 非阻塞 TCP 与原生 UDS（`EpollDomainSocketChannel` / `KQueueDomainSocketChannel`）连接池，对接 [`ext-runners/`](ext-runners/README.md) 中的 Rust / Python Runner；服务注册与发现支持 Java Starter 及 [`clients/`](clients/README.md) 零依赖 Python / Node.js / Go SDK。
 - **云原生 K8s、Helm Chart 与 Grafana/Prometheus 套件：** 内置零三方 SDK 依赖的 K8s `Ingress` / Gateway API `HTTPRoute` Watch 适配器（`K8sGatewaySyncAdapter`）、生产级 Helm Chart（[`deploy/helm/rover-suite/`](deploy/helm/README.md)）、Grafana v10+ 大盘与 Prometheus 告警规则（[`deploy/observability/`](deploy/observability/README.md)）、`/healthz` `/readyz` 探针以及 W3C + OTLP 链路追踪。
 - **零依赖 Rust 运维 CLI（`roverctl`）：** 纯 Rust 标准库离线编译单二进制，提供声明式路由 `diff`、乐观锁 `apply`、集群体检 `doctor`（直接核验 `SSL Provider: OPENSSL (BoringSSL)`、`IO Transport`、`gcCollectors` 与 `18 registered` 插件）及 Keep-Alive `bench`（详见 [`ROVERCTL.zh-CN.md`](docs-public/ROVERCTL.zh-CN.md)）。
-- **统一多数据库存储与现代 Admin 控制台：** 默认嵌入式 SQLite 并可一键切换 MySQL / PostgreSQL / H2；Framed-sheet 控制台内置 Radix 路由编辑、18 插件编排中心、安全加固与 Ops Agent Workbench（详见 [Rover Ops Agent](docs-public/ops-agent.zh-CN.md)）。
+- **统一多数据库存储与现代 Admin 控制台：** 默认嵌入式 SQLite 并可一键切换 MySQL / PostgreSQL / H2；Framed-sheet 轻量控制台聚焦纯粹网关管理，内置 Radix 路由编辑、18 插件编排中心、实时 RBAC 安全加固、落盘历史日志查询与数据库主备 HA 租约（详见 [Admin 使用手册](docs-public/admin-guide.zh-CN.md)）。
 
 ## 性能亮点
 
@@ -91,7 +91,7 @@ Admin 地址：<http://127.0.0.1:9090>。停止、验收脚本和生产安全提
 Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的小团队。服务地址变化时，业务服务注册到 Nameserver，Gateway 在数据面完成全协议代理与七层治理，运维团队通过 Admin 或 `roverctl` 安全变更路由，不再到处修改 Nginx 或前端硬编码配置。
 
 - Gateway 路由变更已支持路由快照与操作回执同事务提交（默认 SQLite；可切 MySQL / PostgreSQL / H2）、重启回查及同 `operationId` 异参拒绝。期限与恢复边界见[持久操作回执](docs-public/gateway-operation-receipts.zh-CN.md)。
-- 单 Admin 的资源 UID、实时角色授权、机器告警令牌、持久 Job/预算恢复（默认 SQLite WAL；可切 MySQL / PostgreSQL / H2）、审计与 SSE 重放、停写和备份见[运行基础与验收入口](docs-public/agent-single-admin-foundation.zh-CN.md)；Ops Agent 整体仍是单机预览版。
+- Admin 提供会话登录、实时 RBAC 授权、CSRF 与防爆破加固、历史遥测/诊断日志查询（`/api/logs`）以及多副本 HA 主备租约（`rover_cluster_leases`、`/api/cluster/lease`），底层共用 SQLite / MySQL / PostgreSQL / H2。详见 [Admin 使用手册](docs-public/admin-guide.zh-CN.md)。
 
 ## 截图
 
@@ -134,7 +134,7 @@ Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的�
 | 使用 Rust / Python 编写外部路由插件（TCP / 原生 UDS） | [外部插件 Runner 指南](ext-runners/README.md) |
 | 命令行路由编排与压测（`diff` / `apply` / `doctor` / `bench`） | [`roverctl` 使用指南](docs-public/ROVERCTL.zh-CN.md) |
 | Kubernetes Helm Chart 与 Grafana/Prometheus 套件 | [Helm Chart](deploy/helm/README.md) · [可观测性套件](deploy/observability/README.md) |
-| 查看或更新运行时配置、指标与 Ops Agent | [Admin 使用手册](docs-public/admin-guide.zh-CN.md) · [Admin API](docs-public/admin-api.zh-CN.md) |
+| 查看或更新运行时配置、指标与 HA 租约 | [Admin 使用手册](docs-public/admin-guide.zh-CN.md) · [Admin API](docs-public/admin-api.zh-CN.md) |
 | Java SPI 扩展（`RoutePluginFactory` / `Filter` / `LoadBalancer`） | [插件开发与接入](docs-public/plugin-development.zh-CN.md) |
 
 ## 文档地图
@@ -149,22 +149,19 @@ Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的�
 | 部署、加固、K8s 与可观测上线 | [生产部署](docs-public/production-deployment.zh-CN.md) · [Helm Chart](deploy/helm/README.md) · [可观测性套件](deploy/observability/README.md) · [小团队上线 10 条](docs-public/small-team-go-live.zh-CN.md) · [生产配置模板](deploy/production/README.md) |
 | 排查问题和验证性能 | [故障排查](docs-public/troubleshooting.zh-CN.md) · [性能测试指南](docs-public/benchmark-guide.zh-CN.md) · [性能报告](docs-public/performance-report.zh-CN.md) · [数据面压测与调优报告](docs-public/PERFORMANCE_BENCHMARK.zh-CN.md) |
 | 修改源码或维护公开文档 | [二次开发指南](docs-public/development-guide.zh-CN.md) · [发布前检查清单](docs-public/release-checklist.zh-CN.md) |
-| 了解运维 Agent 的定位与边界 | [Rover Ops Agent](docs-public/ops-agent.zh-CN.md) |
 
 完整的中英文索引见 [docs-public/README.md](docs-public/README.md)。
 
 ## 项目结构
 
-仓库包含 **12 个 Maven 子模块**（连同根父 POM 共 13 个 `pom.xml`）及独立的多语言工具链目录：
+仓库包含 **10 个 Maven 子模块**（连同根父 POM 共 11 个 `pom.xml`）及独立的多语言工具链目录：
 
 | 目录 | 职责 |
 | :--- | :--- |
 | `rover-common` | 协议帧、SPI 扩展接口（`RoutePluginFactory` / `Filter` / `LoadBalancer`）、统一多库层（`com.rover.common.db`）、落盘记录库与轻量断言 `Checks` |
 | `rover-nameserver-*`（4 个模块） | `core`、`bootstrap`（`target/app.jar`）、`client`、`starter` —— 纯内存注册表、TCP + HTTP 注册发现、租约扫描与快照推送 |
 | `rover-gateway-*`（3 个模块） | `core`、`bootstrap`（`target/app.jar`）与可选 `adapter-nacos` —— Netty BoringSSL/mTLS/HTTP2/gRPC/SSE/WS 数据面、Radix 路由、18 内置插件、Lettuce Redis、K8s `Ingress`/`HTTPRoute` Watch 适配器、Redis/PG 同步总线与 W3C/OTLP 追踪 |
-| `rover-admin` | 可选运行时管理控制台（`target/app.jar`）、framed-sheet UI、RBAC 与安全加固、HA 主备租约（`/api/cluster/lease`）、遥测采集、大模型网关 |
-| `rover-agent-core` | Ops Agent 零框架纯领域与端口层（不依赖 Spring / Jackson） |
-| `rover-agent-runtime` | Ops Agent 运行层：Spring AI 工具循环、调查任务生命周期、受控权重/配置动作状态机、多库 JDBC 持久化与 `JdbcDistributedLeaseManager` |
+| `rover-admin` | 可选轻量运行时管理控制台（`target/app.jar`）：framed-sheet UI、Radix 路由与 18 插件编排中心、实时 RBAC 与安全加固、遥测与日志落盘，以及数据库主备 HA 租约（`JdbcDistributedLeaseManager`、`/api/cluster/lease`） |
 | `rover-gateway-test/backend` | Demo 后端（`rover-demo`）与验证前端 / `stream-lab` |
 | `roverctl/` | 零三方依赖 Rust 运维与压测 CLI（`diff` / `apply` / `doctor` / `bench`） |
 | `ext-runners/` | 零三方依赖 Rust & Python 外部路由插件 Runner（对接 `ext-plugin-pre-req`） |
@@ -178,7 +175,6 @@ Rover-Suite 面向多单体、旁路服务和混合语言服务逐渐变多的�
 
 - Nameserver 集群高可用，继续保持租约软状态模型。
 - 发布 Maven Central 公共 SDK 与 `roverctl` / `ext-runners` 预编译二进制产物。
-- 扩展 Ops Agent 受控变更剧本，支持多步核验与更丰富的自动补偿保护。
 
 ## 反馈与许可证
 

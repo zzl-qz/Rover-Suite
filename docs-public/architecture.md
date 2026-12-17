@@ -4,7 +4,7 @@
 
 > Companion to [README.zh-CN.md](../README.zh-CN.md) / [README.md](../README.md).  
 > See [Service Registration](./service-registration.md) for the HTTP contract and client lifecycle,
-> [Route Plugins Guide (ZH)](./ROUTE_PLUGINS.zh-CN.md) for the 12 built-in route plugins, and
+> [Route Plugins Guide (ZH)](./ROUTE_PLUGINS.zh-CN.md) for the 18 built-in route plugins, and
 > [Development Guide](./development-guide.md) for local build and extension workflows.
 
 ---
@@ -13,7 +13,7 @@
   <img src="./assets/rover-suite-architecture.gif" alt="Rover-Suite animated system architecture" width="100%">
 </p>
 
-> Animated signals cover requests and discovery, full metrics diagnostics, and Agent investigation with human approval. They illustrate dependencies and data direction, not live traffic or automatic approval. If GIF playback is unavailable, use the static preview or interactive diagram below.
+> Animated signals cover requests and discovery, full metrics diagnostics, and control-plane workflows. They illustrate dependencies and data direction, not live traffic. If GIF playback is unavailable, use the static preview or interactive diagram below.
 
 <div align="center">
 
@@ -21,7 +21,7 @@
 
 </div>
 
-The GIF, PNG, [SVG](./assets/rover-suite-architecture.svg), and interactive diagram share one [architecture specification](./assets/rover-suite-architecture.architecture.json). The viewer has three chapters: requests and discovery, full metrics diagnostics, and investigation with human approval.
+The GIF, PNG, [SVG](./assets/rover-suite-architecture.svg), and interactive diagram share one [architecture specification](./assets/rover-suite-architecture.architecture.json).
 
 ## 1. Overview
 
@@ -29,7 +29,7 @@ Rover-Suite separates the high-throughput request data plane from the registrati
 
 ```text
 Clients (HTTP/1.1, HTTPS/TLS, h2, h2c, gRPC, SSE, WS/WSS)
-  → Rover-Gateway  (Four-stage Netty data plane: Radix Routing → 12 Plugins → Upstream Select → Proxy)
+  → Rover-Gateway  (Four-stage Netty data plane: Radix Routing → 18 Plugins → Upstream Select → Proxy)
       → Business Services (http / https / h2 / h2c / grpc / grpcs / ws / wss)
 
 Business Services (Java Starter · Python / Node / Go SDKs · HTTP Registrars)
@@ -41,20 +41,19 @@ Rover-Nameserver
 Rover-Gateway
   → Rover-Nameserver       (initial query and periodic reconciliation)
 
-Admin / roverctl / Ops Agent
+Admin / roverctl
   → Gateway & Nameserver   (/_manage/** control, telemetry, diff/apply/doctor/bench)
 ```
 
 | Component | Responsibility |
 | :--- | :--- |
 | Nameserver | In-memory soft-state registry, lease expiry, TCP query/subscription/snapshot push, and HTTP+JSON registration & ETag discovery (`GET /v1/client/instances`) |
-| Gateway | Native TLS/SNI/ALPN & `h2c` ingress, $O(L)$ Radix Tree routing, 12 compiled route plugins (+ Rust/Python external runners), active health checks & `/healthz`/`/readyz`, W3C `traceparent` + async OTLP export, local discovery cache, and multiplexed Netty HTTP/1.1, HTTPS, HTTP/2, gRPC, SSE & WS/WSS proxying |
+| Gateway | Native BoringSSL TLS/SNI/ALPN, inbound/outbound mTLS & `h2c` ingress, $O(L)$ Radix Tree routing, 18 compiled route plugins (+ Rust/Python external runners), shared Lettuce Redis, multi-node Redis/PG config sync, K8s `Ingress`/`HTTPRoute` watch adapter, active health checks & `/healthz`/`/readyz`, W3C `traceparent` + async OTLP export, local discovery cache, and multiplexed Netty HTTP/1.1, HTTPS, HTTP/2, gRPC, SSE & WS/WSS proxying |
 | Java Client / Starter | TCP registration, heartbeat, reconnect, state replay, and Spring Boot lifecycle integration |
 | Cross-language HTTP SDKs & Registrars | Zero-dependency Python, Node.js, and Go SDKs in [`clients/`](../clients/README.md) (registration, heartbeat, graceful unregister, and `ETag`/`If-None-Match` 304 discovery) plus minimal Registrar examples in [`examples/http-registration/`](../examples/http-registration/README.md) |
-| External Plugin Runners (`ext-runners/`) | Zero-dependency Rust and Python binary-RPC runners invoked by Gateway's `ext-plugin-pre-req` route plugin |
+| External Plugin Runners (`ext-runners/`) | Zero-dependency Rust and Python binary-RPC runners invoked over Netty TCP/UDS by Gateway's `ext-plugin-pre-req` route plugin |
 | Ops CLI (`roverctl/`) | Zero-dependency Rust single binary for declarative route `diff`, optimistic-locked `apply`, cluster `doctor`, and Keep-Alive `bench` |
-| Admin | Optional framed-sheet console with live dashboard, full metrics diagnostics, visual Radix/plugin orchestration, RBAC & security hardening, model configuration, and human approval; off the proxy hot path |
-| Ops Agent | Runs inside the Admin JVM to investigate alerts/incidents with read-only tools and file approval-gated version-weight or config changes |
+| Admin | Optional lightweight framed-sheet console with live dashboard, full metrics diagnostics, visual Radix/18-plugin orchestration, live RBAC & security hardening, historical log queries (`/api/logs`), and DB-backed HA leader leases (`/api/cluster/lease`); off the proxy hot path |
 | Unified multi-DB storage | `com.rover.common.db` defaults to embedded **SQLite** (Admin WAL `./rover-logs/rover.db`; Gateway transactional route/receipt/isolation store `config/routes.overlay.json.state.db` with `DELETE` + `FULL` sync) and supports drop-in switching to **MySQL**, **PostgreSQL**, or **H2**; strictly separate from Nameserver's in-memory registry |
 
 The Nameserver supports two provider-side transports while keeping one registration domain model:
@@ -88,7 +87,7 @@ flowchart TB
         NS -->|"Snapshot push"| Cache["Gateway Discovery / local cache"]
         Cache -.->|"Initial + periodic query"| NS
         Nacos["Optional Nacos adapter"] -.->|"Event snapshots"| Cache
-        Admin["Admin / Ops Agent / roverctl"] -.->|"/_manage/** + SQLite/MySQL/PG/H2"| GW
+        Admin["Admin / roverctl"] -.->|"/_manage/** + SQLite/MySQL/PG/H2"| GW
     end
 
     Cache -.->|"Request-time local read"| GW
@@ -111,7 +110,7 @@ flowchart TB
 | Nameserver HTTP listener | `8889` | `/_manage/**` and optional `/v1/client/**` Registration & Discovery API |
 | Gateway | configured in `rover-gateway.yml` (default `80`, Docker `8080`) | Public traffic entry (HTTP/1.1, TLS/SNI, `h2`/`h2c`, gRPC, SSE, WS/WSS), `/healthz`, `/readyz`, and `/_manage/**` |
 | `rover-demo` | `8081` | Example business service |
-| Admin | `9090` | Optional management console & Ops Agent JVM |
+| Admin | `9090` | Optional lightweight management console JVM |
 
 Ports `8888` and `8889` belong to the same Nameserver process. The HTTP client API does not add a
 sidecar, daemon, separate server process, or separate deployment JAR. It is disabled by default and must be
@@ -120,15 +119,15 @@ configure `rover.nameserver.token`, narrow the bind address, or add outer networ
 
 ---
 
-### 2.1 Admin, Ops Agent, and Unified Multi-DB Storage
+### 2.1 Admin, HA Leader Lease, and Unified Multi-DB Storage
 
-Admin reads Gateway and Nameserver through management APIs. The visible dashboard polls live once per second; visible diagnostics reads full snapshots about every 10 seconds. Global metrics show P99, route/instance metrics show P95, and a version reports the maximum instance P95. See the [Admin guide](./admin-guide.md) for the metric semantics.
+Admin reads Gateway and Nameserver through management APIs. The visible dashboard polls live once per second; visible diagnostics reads full snapshots about every 10 seconds. Global metrics show P99, route/instance metrics show P95, and a version reports the maximum instance P95. See the [Admin guide](./admin-guide.md) and [Admin API](./admin-api.md) for the metric semantics and control-plane endpoints.
 
-Ops Agent runs in the Admin JVM. An available model helps with conversation, planning, and explanation; read-only tools query runtime facts and a proposal tool files pending weight changes. After human approval, the executor checks the revision and previous weight, submits under Gateway's optimistic lock with a pre-persisted `operationId`, and reads back. A successful change can be compensated on request; uncertain outcomes reconcile by querying the original `operationId`. The model cannot directly call a write port. See [Ops Agent](./ops-agent.md) and the [Admin API](./admin-api.md).
+For multi-replica deployments sharing MySQL or PostgreSQL, Admin runs `JdbcDistributedLeaseManager` (`rover.cluster.lease.*`) against the `rover_cluster_leases` table to coordinate active/standby leadership with a monotonic anti-split-brain `fencingToken`, exposed read-only at `GET /api/cluster/lease`.
 
-**Unified storage layer (`com.rover.common.db`):** Both Admin/Agent and Gateway share `DatabaseType` (`SQLITE | MYSQL | POSTGRESQL | H2`), `DatabaseConfig`, `RoverDataSource` (HikariCP + automatic SQLite WAL/busy_timeout setup), `SqlDialect`, and `SqlSchemaHelper`:
+**Unified storage layer (`com.rover.common.db`):** Both Admin and Gateway share `DatabaseType` (`SQLITE | MYSQL | POSTGRESQL | H2`), `DatabaseConfig`, `RoverDataSource` (HikariCP + automatic SQLite WAL/busy_timeout setup), `SqlDialect`, and `SqlSchemaHelper`:
 
-- **Admin & Ops Agent** default to embedded **SQLite WAL** (`./rover-logs/rover.db`, `rover.admin.storage.type=sqlite`), persisting sessions, tasks, plans, actions, change timelines, knowledge base, audit logs, users, write-stop state, machine tokens, and telemetry records.
+- **Admin** defaults to embedded **SQLite WAL** (`./rover-logs/rover.db`, `rover.admin.storage.type=sqlite`), persisting sign-in accounts, audit logs, telemetry & diagnostic log history (`/api/logs`), and HA distributed leases (`rover_cluster_leases`).
 - **Gateway** defaults to embedded **SQLite** single-file mode (`config/routes.overlay.json.state.db`, `DELETE` journal + `FULL` synchronous, `rover.gateway.storage.*`), committing route snapshots, idempotent operation receipts, route-generation instance isolations, and config actions transactionally.
 - Both can switch cleanly to **MySQL**, **PostgreSQL**, or **H2** via configuration without code changes. The Nameserver online instance registry remains strictly in memory.
 
@@ -351,7 +350,7 @@ Rover-Gateway is a pure Netty asynchronous reverse proxy engineered for low-late
 ```mermaid
 flowchart LR
     In["GatewayHttpServer\nTLS/SNI + ALPN h2/h1\nHttp2CleartextDetector\n/healthz & /readyz"] --> F1["Stage 1\nRouteMatchFilter\nRadixRouteTree O(L)"]
-    F1 --> F2["Stage 2\nRoutePluginFilter (12 Compiled)\n+ ext-plugin-pre-req\n+ RateLimitFilter"]
+    F1 --> F2["Stage 2\nRoutePluginFilter (18 Compiled)\n+ ext-plugin-pre-req\n+ RateLimitFilter"]
     F2 --> F3["Stage 3\nUpstreamSelectFilter\nGray · Isolation · ActiveHealth\nCircuitBreaker · LB"]
     F3 --> F4["Stage 4\nProxyForwardFilter\nW3C traceparent + OTLP\nEventLoopChannelPool / H2 / WS"]
     F4 --> Up["Upstreams\nhttp/https · h2/h2c\ngrpc/grpcs · ws/wss"]
@@ -376,7 +375,7 @@ flowchart LR
 1. **Stage 1 — `RouteMatchFilter` (`MIN+250`):** Matches requests in $O(L)$ via compressed [`RadixRouteTree`](../rover-gateway-core/src/main/java/com/rover/gateway/core/route/RadixRouteTree.java) across `hosts`, `methods`, `priority`, `conditions` (headers/query/cookie), exact paths, `:param` parameters, `*wildcard`, and prefix rules. Unmatched requests short-circuit with `404`.
 2. **Stage 2 — `RoutePluginFilter` (`MIN+275`) & `RateLimitFilter` (`MIN+300`):**
    - Executes immutable pre-compiled `CompiledPlugin[]` arrays built at route-apply time (zero JSON parsing on the hot path; zero-allocation pass-through when no plugin is mounted).
-   - 12 built-in plugins: `mock-response`, `ip-restriction`, linear-time Aho-Corasick anti-ReDoS `waf`, `cors`, `fault-injection`, `key-auth`, `jwt-auth`, `ext-plugin-pre-req` (binary RPC to Rust/Python external runners), `rate-limit` (overrides global limiter when attached to a route), `header-rewrite`, `response-rewrite`, and `traffic-mirror`. Reusable `pluginConfigs` templates can be referenced by ID across routes.
+   - 18 built-in plugins: `access-log`, `mock-response`, `proxy-cache`, `ip-restriction`, `request-validation`, linear-time Aho-Corasick anti-ReDoS `waf`, `cors`, `circuit-breaker`, `fault-injection`, `key-auth`, `jwt-auth` (HS/RS256/ES256 + JWKS/OIDC), `ext-plugin-pre-req` (Netty TCP/UDS binary RPC to Rust/Python external runners), `rate-limit` (local GCRA + Redis cluster Lua, overrides global limiter when attached to a route), `grpc-transcode`, `header-rewrite`, `response-rewrite`, `response-compress` (`gzip`/`deflate`), and `traffic-mirror`. Reusable `pluginConfigs` templates can be referenced by ID across routes.
    - Global user SPI `Filter` plugins execute right after `RateLimitFilter`, with the matched `RouteConfig` and path parameters already populated in the lazily allocated `GatewayRequestContext`.
 3. **Stage 3 — `UpstreamSelectFilter` (`MAX-100`):**
    - Reads the local discovery cache (never queries Nameserver synchronously on the hot path), selects weighted target versions (`WeightedTargetRouter`), filters out route-generation isolated instances, applies active upstream health state ([`ActiveHealthChecker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/ActiveHealthChecker.java) + [`InstanceHealthTracker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/InstanceHealthTracker.java)) and process-local circuit breaking, and invokes the configured `LoadBalancer`.
@@ -398,7 +397,7 @@ flowchart LR
 
 ## 9. Module dependency
 
-The repository contains **12 Maven sub-modules** (13 `pom.xml` files including the root parent) plus standalone polyglot toolchains (`roverctl/`, `ext-runners/`, `clients/`). `A → B` means **B depends on A**.
+The repository contains **10 Maven sub-modules** (11 `pom.xml` files including the root parent) plus standalone polyglot toolchains (`roverctl/`, `ext-runners/`, `clients/`). `A → B` means **B depends on A**.
 
 ```mermaid
 flowchart TB
@@ -416,19 +415,13 @@ flowchart TB
     ST --> DM["rover-gateway-test/backend"]
     CM --> AD["rover-admin"]
 
-    AC["rover-agent-core"]
-    AR["rover-agent-runtime"]
-
-    AC --> AR
-    AR --> AD
-
     classDef shared fill:#F8FAFC,stroke:#64748B,color:#0F172A,stroke-width:2px;
     classDef core fill:#EAF4FF,stroke:#2563EB,color:#172554;stroke-width:1.5px;
     classDef app fill:#ECFDF5,stroke:#10B981,color:#064E3B;stroke-width:1.5px;
     classDef experimental fill:#FFF7ED,stroke:#F97316,color:#7C2D12;stroke-width:1.5px;
     class CM shared;
-    class NC,NK,GC,AC core;
-    class ST,NS,GB,DM,AD,AR app;
+    class NC,NK,GC core;
+    class ST,NS,GB,DM,AD app;
     class NA experimental;
 ```
 
@@ -436,10 +429,8 @@ Conventions:
 
 - `rover-common` holds shared contracts, SPI interfaces (`RoutePluginFactory`, `Filter`, `LoadBalancer`), protocol primitives, unified multi-DB layer (`com.rover.common.db`), record store, and `Checks`.
 - `*-core` modules hold core business logic; `*-bootstrap` modules and `rover-admin` package executable `target/app.jar` artifacts.
-- `rover-admin` calls Gateway and Nameserver management APIs over HTTP; it does not compile against Nameserver or Gateway core modules.
-- `rover-agent-core` is the pure-Java Ops Agent domain & ports layer (no Spring, Jackson, or Spring AI); `rover-agent-runtime` hosts Spring AI orchestration and multi-DB repositories (`rover-admin` → `rover-agent-runtime` → `rover-agent-core`). See [Rover Ops Agent](./ops-agent.md#61-code-layout-and-module-boundaries).
-- `rover-agent-runtime` depends only on `ChatModelGateway`; `rover-admin` supplies the hot-swappable OpenAI-compatible `AdminChatModelGateway` plus `ModelConfigStore`, `SecretCipher`, `ModelVendor`, and `ModelPresets`.
-- Admin security: `AdminSecurityConfiguration` wires security headers and `SecurityFilterChain`, `LoginRateLimiter` protects against login brute-force before `UsernamePasswordAuthenticationFilter`, `AdminAuthController` handles auth state and self-service password rotation with session ID rotation, and `AgentSecurityFilters` enforces RBAC, machine tokens, and write-stop gates.
+- `rover-admin` calls Gateway and Nameserver management APIs over HTTP; it does not compile against Nameserver or Gateway core modules, and owns its DB-backed HA leader lease (`com.rover.admin.cluster.JdbcDistributedLeaseManager`, `/api/cluster/lease`).
+- Admin security: `AdminSecurityConfiguration` wires security headers and `SecurityFilterChain`, `LoginRateLimiter` protects against login brute-force before `UsernamePasswordAuthenticationFilter`, `AdminAuthController` handles auth state and self-service password rotation with session ID rotation, and `AdminSecurityFilters` / `AdminSecurityService` enforce live RBAC (`READ` / `MANAGE_SYSTEM`) and graceful-shutdown write gating.
 - `rover-gateway-adapter-nacos` is an optional Nacos discovery adapter enabled via the `nacos` Maven profile.
 - Companion non-Maven toolchains: [`roverctl/`](./ROVERCTL.zh-CN.md) (Rust CLI), [`ext-runners/`](../ext-runners/README.md) (Rust & Python external route-plugin runners), [`clients/`](../clients/README.md) (Python, Node.js & Go zero-dependency SDKs), and [`examples/http-registration/`](../examples/http-registration/README.md).
 

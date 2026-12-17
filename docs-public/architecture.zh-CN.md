@@ -3,7 +3,7 @@
 [English](./architecture.md) · [公开文档索引](./README.md) · [源码导读地图](./CODEBASE_TOUR.zh-CN.md)
 
 > 本文与 [中文 README](../README.zh-CN.md) / [English README](../README.md) 配套阅读。  
-> HTTP 契约与客户端生命周期见[服务注册指南](./service-registration.zh-CN.md)，12 大内置路由插件见
+> HTTP 契约与客户端生命周期见[服务注册指南](./service-registration.zh-CN.md)，18 大内置路由插件见
 > [路由级插件手册](./ROUTE_PLUGINS.zh-CN.md)，本地构建与扩展流程见[二次开发指南](./development-guide.zh-CN.md)。
 
 ---
@@ -12,7 +12,7 @@
   <img src="./assets/rover-suite-architecture.gif" alt="Rover-Suite 动态系统架构" width="100%">
 </p>
 
-> 动态信号覆盖请求与发现、完整指标诊断、Agent 调查与人工审批；仅示意依赖和数据方向，不代表实时流量或自动批准。如果阅读器不播放 GIF，请使用静态预览或交互图。
+> 动态信号覆盖请求与发现、完整指标诊断与控制面管理链路；仅示意依赖和数据方向，不代表实时流量。如果阅读器不播放 GIF，请使用静态预览或交互图。
 
 <div align="center">
 
@@ -20,7 +20,7 @@
 
 </div>
 
-GIF、PNG、[SVG](./assets/rover-suite-architecture.svg) 与交互图使用同一份[架构源文件](./assets/rover-suite-architecture.architecture.json)。交互图可按「请求与发现」「完整指标诊断」「调查与人工审批」三个章节查看。
+GIF、PNG、[SVG](./assets/rover-suite-architecture.svg) 与交互图使用同一份[架构源文件](./assets/rover-suite-architecture.architecture.json)。
 
 ## 1. 概览
 
@@ -28,7 +28,7 @@ Rover-Suite 将高吞吐请求数据面与注册发现、运维治理控制面�
 
 ```text
 客户端（HTTP/1.1、HTTPS/TLS、h2、h2c、gRPC、SSE、WS/WSS）
-  → Rover-Gateway（四段式 Netty 数据面：Radix 路由 → 12 插件 → 选点 → 代理）
+  → Rover-Gateway（四段式 Netty 数据面：Radix 路由 → 18 插件 → 选点 → 代理）
       → 业务服务（http / https / h2 / h2c / grpc / grpcs / ws / wss）
 
 业务服务（Java Starter · Python / Node / Go 零依赖 SDK · HTTP Registrar）
@@ -40,20 +40,19 @@ Rover-Nameserver
 Rover-Gateway
   → Rover-Nameserver       （首次查询与周期对账）
 
-Admin / roverctl / Ops Agent
+Admin / roverctl
   → Gateway & Nameserver   （/_manage/** 控制面、遥测、diff/apply/doctor/bench）
 ```
 
 | 组件 | 职责 |
 | :--- | :--- |
 | Nameserver | 纯内存软状态注册表、租约过期、TCP 查询/订阅/快照推送，以及 HTTP+JSON 注册与 ETag 服务发现（`GET /v1/client/instances`） |
-| Gateway | 原生 TLS/SNI/ALPN 与 `h2c` 入站、$O(L)$ Radix Tree 路由、12 个编译态内置路由插件（含 Rust/Python 外部 Runner）、主动健康检查与 `/healthz`/`/readyz`、W3C `traceparent` + 异步 OTLP 导出、本地发现缓存及 Netty 多路复用 HTTP/1.1、HTTPS、HTTP/2、gRPC、SSE 与 WS/WSS 代理 |
+| Gateway | 原生 BoringSSL TLS/SNI/ALPN、双向 mTLS 与 `h2c` 入站、$O(L)$ Radix Tree 路由、18 个编译态内置路由插件（含 Rust/Python 外部 Runner）、共享 Lettuce Redis、多节点 Redis/PG 实时配置同步、K8s `Ingress`/`HTTPRoute` Watch 适配器、主动健康检查与 `/healthz`/`/readyz`、W3C `traceparent` + 异步 OTLP 导出、本地发现缓存及 Netty 多路复用 HTTP/1.1、HTTPS、HTTP/2、gRPC、SSE 与 WS/WSS 代理 |
 | Java Client / Starter | TCP 注册、心跳、重连、状态重放与 Spring Boot 生命周期集成 |
 | 跨语言 HTTP SDK 与 Registrar | [`clients/`](../clients/README.md) 提供零依赖 Python / Node.js / Go SDK（注册、心跳、优雅注销与 `ETag`/`If-None-Match` 304 发现），[`examples/http-registration/`](../examples/http-registration/README.md) 保留极简可复制参考脚本 |
-| 外部插件 Runner（`ext-runners/`） | 零依赖 Rust 与 Python 二进制 RPC 外部插件进程，由 Gateway `ext-plugin-pre-req` 插件调用 |
+| 外部插件 Runner（`ext-runners/`） | 零依赖 Rust 与 Python 二进制 RPC 外部插件进程，由 Gateway `ext-plugin-pre-req` 插件经 Netty TCP/UDS 调用 |
 | 运维 CLI（`roverctl/`） | 零依赖纯 Rust 单二进制工具，覆盖声明式路由 `diff`、乐观锁 `apply`、集群体检 `doctor` 与 Keep-Alive `bench` |
-| Admin | 可选 framed-sheet 管理台：实时 Dashboard、完整指标诊断、可视化 Radix 路由与 12 插件编排、RBAC 与安全加固、大模型配置及人工审批；不进入转发热路径 |
-| Ops Agent | 在 Admin JVM 内通过只读工具查询运行事实、调查告警，并登记人工审批驱动的版本权重或受控配置变更 |
+| Admin | 可选轻量 framed-sheet 管理台：实时 Dashboard、完整指标诊断、可视化 Radix 路由与 18 插件编排、实时 RBAC 与安全加固、历史日志查询（`/api/logs`）及数据库主备 HA 租约（`/api/cluster/lease`）；不进入转发热路径 |
 | 统一多库存储层 | `com.rover.common.db` 默认使用嵌入式 **SQLite**（Admin WAL `./rover-logs/rover.db`；Gateway 路由事务库 `config/routes.overlay.json.state.db`，`DELETE` + `FULL` 同步），支持零改码切换 **MySQL**、**PostgreSQL** 或 **H2**；独立于 Nameserver 纯内存注册表 |
 
 Nameserver 保留两种服务提供方传输方式，但只维护一套注册领域模型：
@@ -87,7 +86,7 @@ flowchart TB
         NS -->|"实例快照推送"| Cache["Gateway Discovery / 本地缓存"]
         Cache -.->|"首次查询 + 周期对账"| NS
         Nacos["可选 Nacos 适配器"] -.->|"事件快照"| Cache
-        Admin["Admin / Ops Agent / roverctl"] -.->|"/_manage/** + SQLite/MySQL/PG/H2"| GW
+        Admin["Admin / roverctl"] -.->|"/_manage/** + SQLite/MySQL/PG/H2"| GW
     end
 
     Cache -.->|"请求时读取本地实例"| GW
@@ -110,21 +109,21 @@ flowchart TB
 | Nameserver HTTP 监听器 | `8889` | `/_manage/**` 与可选的 `/v1/client/**` 注册发现 API |
 | Gateway | 在 `rover-gateway.yml` 中配置（默认 `80`，Docker 为 `8080`） | 对外全协议流量入口（HTTP/1.1、TLS/SNI、`h2`/`h2c`、gRPC、SSE、WS/WSS）、`/healthz`、`/readyz` 与 `/_manage/**` |
 | `rover-demo` | `8081` | 示例业务服务 |
-| Admin | `9090` | 可选管理台与 Ops Agent JVM |
+| Admin | `9090` | 可选轻量管理台 JVM |
 
 `8888` 与 `8889` 属于同一个 Nameserver 进程。HTTP 客户端 API 不会增加 Sidecar、守护进程、独立 Server 进程或额外部署 JAR。该 API 默认关闭，需要显式配置 `rover.nameserver.clientApiEnabled: true`。部署跨越信任边界时，请配置 `rover.nameserver.token`、收紧监听地址或增加外层网络/TLS 策略。
 
 ---
 
-### 2.1 Admin、Ops Agent 与统一多数据库存储
+### 2.1 Admin、HA 主备租约与统一多数据库存储
 
-Admin 通过管理 API 读取 Gateway 与 Nameserver；Dashboard 可见时每秒请求 live，指标诊断可见时约每 10 秒读取完整快照。全局展示 P99，路由/实例展示 P95；版本耗时取实例 P95 的最大值。统计口径见 [Admin 手册](./admin-guide.zh-CN.md)。
+Admin 通过管理 API 读取 Gateway 与 Nameserver；Dashboard 可见时每秒请求 live，指标诊断可见时约每 10 秒读取完整快照。全局展示 P99，路由/实例展示 P95；版本耗时取实例 P95 的最大值。统计口径与控制面端点见 [Admin 手册](./admin-guide.zh-CN.md) 与 [Admin API](./admin-api.zh-CN.md)。
 
-Ops Agent 与 Admin 同一 JVM 运行。可用模型参与对话、规划和解释，只读工具查询运行事实，提议工具登记待审批权重变更。人工批准后，执行器核对 `revision` 和原权重，携带预持久化 `operationId` 在乐观锁下提交并回读；成功后可人工补偿回滚，结果未知时按原 `operationId` 对账确认。模型不能直接调用写端口。流程见 [Ops Agent](./ops-agent.zh-CN.md) 与 [Admin API](./admin-api.zh-CN.md)。
+在多副本共享 MySQL / PostgreSQL 部署中，Admin 内置 `JdbcDistributedLeaseManager`（`rover.cluster.lease.*`），通过 `rover_cluster_leases` 表协调主备选主并维护单调递增防脑裂 `fencingToken`，由 `GET /api/cluster/lease` 提供只读状态观测。
 
-**统一多库存储层（`com.rover.common.db`）：** Admin/Agent 与 Gateway 共用 `DatabaseType`（`SQLITE | MYSQL | POSTGRESQL | H2`）、`DatabaseConfig`、`RoverDataSource`（HikariCP + 自动初始化 SQLite WAL/busy_timeout）、`SqlDialect` 与 `SqlSchemaHelper`：
+**统一多库存储层（`com.rover.common.db`）：** Admin 与 Gateway 共用 `DatabaseType`（`SQLITE | MYSQL | POSTGRESQL | H2`）、`DatabaseConfig`、`RoverDataSource`（HikariCP + 自动初始化 SQLite WAL/busy_timeout）、`SqlDialect` 与 `SqlSchemaHelper`：
 
-- **Admin 与 Ops Agent** 默认使用嵌入式 **SQLite WAL**（`./rover-logs/rover.db`，`rover.admin.storage.type=sqlite`），持久化会话、任务、计划、动作、变更时间线、知识库、审计日志、账号、写停状态、机器令牌与遥测记录。
+- **Admin** 默认使用嵌入式 **SQLite WAL**（`./rover-logs/rover.db`，`rover.admin.storage.type=sqlite`），持久化登录账号、审计日志、遥测与诊断日志历史（`/api/logs`）及多副本 HA 分布式租约（`rover_cluster_leases`）。
 - **Gateway** 默认使用嵌入式 **SQLite** 单文件模式（`config/routes.overlay.json.state.db`，`DELETE` + `FULL` 同步，`rover.gateway.storage.*`），同事务提交路由快照、幂等操作回执、路由代次实例隔离与配置动作。
 - 两者均可通过配置零改码切换至 **MySQL**、**PostgreSQL** 或 **H2**。Nameserver 在线注册表始终保持纯内存软状态。
 
@@ -323,7 +322,7 @@ Rover-Gateway 是面向低延迟、热路径无锁化的纯 Netty 异步反向�
 ```mermaid
 flowchart LR
     In["GatewayHttpServer\nTLS/SNI + ALPN h2/h1\nHttp2CleartextDetector\n/healthz & /readyz"] --> F1["第 1 段\nRouteMatchFilter\nRadixRouteTree O(L)"]
-    F1 --> F2["第 2 段\nRoutePluginFilter（12 编译态）\n+ ext-plugin-pre-req\n+ RateLimitFilter"]
+    F1 --> F2["第 2 段\nRoutePluginFilter（18 编译态）\n+ ext-plugin-pre-req\n+ RateLimitFilter"]
     F2 --> F3["第 3 段\nUpstreamSelectFilter\n灰度 · 隔离 · 主动健康检查\n熔断 · LB"]
     F3 --> F4["第 4 段\nProxyForwardFilter\nW3C traceparent + OTLP\nEventLoopChannelPool / H2 / WS"]
     F4 --> Up["上游服务\nhttp/https · h2/h2c\ngrpc/grpcs · ws/wss"]
@@ -348,7 +347,7 @@ flowchart LR
 1. **第 1 段 — `RouteMatchFilter`（`MIN+250`）：** 通过压缩前缀树 [`RadixRouteTree`](../rover-gateway-core/src/main/java/com/rover/gateway/core/route/RadixRouteTree.java) 以 $O(L)$ 复杂度完成多维匹配（`hosts`、`methods`、`priority`、`conditions`、精确路径、`:param` 路径参数、`*wildcard` 与前缀），未命中直接返回 `404`。
 2. **第 2 段 — `RoutePluginFilter`（`MIN+275`）与 `RateLimitFilter`（`MIN+300`）：**
    - 执行路由热更新时预编译好的不可变 `CompiledPlugin[]` 数组（热路径零 JSON 解析；无插件路由零分配直通）。
-   - 内置 12 大插件：`mock-response`、`ip-restriction`、线性时间 Aho-Corasick 抗 ReDoS `waf`、`cors`、`fault-injection`、`key-auth`、`jwt-auth`、`ext-plugin-pre-req`（二进制 RPC 对接 Rust/Python 外部 Runner）、`rate-limit`（挂载路由时跳过全局限流）、`header-rewrite`、`response-rewrite` 与 `traffic-mirror`，并支持 `pluginConfigs` 模板跨路由复用。
+   - 内置 18 大插件：`access-log`、`mock-response`、`proxy-cache`、`ip-restriction`、`request-validation`、线性时间 Aho-Corasick 抗 ReDoS `waf`、`cors`、`circuit-breaker`、`fault-injection`、`key-auth`、`jwt-auth`（HS/RS256/ES256 + JWKS/OIDC）、`ext-plugin-pre-req`（Netty TCP/UDS 二进制 RPC 对接 Rust/Python 外部 Runner）、`rate-limit`（本地 GCRA + Redis 集群 Lua，挂载路由时跳过全局限流）、`grpc-transcode`、`header-rewrite`、`response-rewrite`、`response-compress`（`gzip`/`deflate`）与 `traffic-mirror`，并支持 `pluginConfigs` 模板跨路由复用。
    - 用户自定义全局 SPI `Filter` 在 `RateLimitFilter` 之后执行，此时可从按需懒分配的 `GatewayRequestContext` 直接读取命中路由与路径参数。
 3. **第 3 段 — `UpstreamSelectFilter`（`MAX-100`）：**
    - 直接读取本地发现缓存（不在热路径同步请求 Nameserver），按 `WeightedTargetRouter` 选择灰度版本，过滤路由代次级隔离实例、结合主动健康检查（[`ActiveHealthChecker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/ActiveHealthChecker.java) + [`InstanceHealthTracker`](../rover-gateway-core/src/main/java/com/rover/gateway/core/health/InstanceHealthTracker.java)）与进程内熔断器，最后由 `LoadBalancer` 选点。
@@ -370,7 +369,7 @@ flowchart LR
 
 ## 9. 模块依赖
 
-仓库包含 **12 个 Maven 子模块**（连同根父 POM 共 13 个 `pom.xml`）及独立的多语言工具链目录（`roverctl/`、`ext-runners/`、`clients/`）。`A → B` 表示 **B 依赖 A**。
+仓库包含 **10 个 Maven 子模块**（连同根父 POM 共 11 个 `pom.xml`）及独立的多语言工具链目录（`roverctl/`、`ext-runners/`、`clients/`）。`A → B` 表示 **B 依赖 A**。
 
 ```mermaid
 flowchart TB
@@ -388,19 +387,13 @@ flowchart TB
     ST --> DM["rover-gateway-test/backend"]
     CM --> AD["rover-admin"]
 
-    AC["rover-agent-core"]
-    AR["rover-agent-runtime"]
-
-    AC --> AR
-    AR --> AD
-
     classDef shared fill:#F8FAFC,stroke:#64748B,color:#0F172A,stroke-width:2px;
     classDef core fill:#EAF4FF,stroke:#2563EB,color:#172554;stroke-width:1.5px;
     classDef app fill:#ECFDF5,stroke:#10B981,color:#064E3B;stroke-width:1.5px;
     classDef experimental fill:#FFF7ED,stroke:#F97316,color:#7C2D12;stroke-width:1.5px;
     class CM shared;
-    class NC,NK,GC,AC core;
-    class ST,NS,GB,DM,AD,AR app;
+    class NC,NK,GC core;
+    class ST,NS,GB,DM,AD app;
     class NA experimental;
 ```
 
@@ -408,10 +401,8 @@ flowchart TB
 
 - `rover-common` 保存共享契约、SPI 接口（`RoutePluginFactory`、`Filter`、`LoadBalancer`）、协议原语、统一多库层（`com.rover.common.db`）、落盘记录库与 `Checks`。
 - `*-core` 模块保存核心业务逻辑；`*-bootstrap` 模块与 `rover-admin` 均产出可执行 `target/app.jar`。
-- `rover-admin` 通过 HTTP 调用管理 API，编译时不依赖 Nameserver 或 Gateway core 模块。
-- `rover-agent-core` 是纯 Java 领域与端口层（不依赖 Spring / Jackson / Spring AI）；`rover-agent-runtime` 承载 Spring AI 编排与多库仓储（单向依赖 `rover-admin` → `rover-agent-runtime` → `rover-agent-core`）。详见 [Rover Ops Agent](./ops-agent.zh-CN.md#61-代码布局与模块边界)。
-- `rover-agent-runtime` 只依赖 `ChatModelGateway` 端口；`rover-admin` 提供可热切换的 OpenAI 兼容适配器 `AdminChatModelGateway` 及 `ModelConfigStore`、`SecretCipher`、`ModelVendor`、`ModelPresets`。
-- Admin 安全链：`AdminSecurityConfiguration` 配置安全响应头与 `SecurityFilterChain`，`LoginRateLimiter` 在 `UsernamePasswordAuthenticationFilter` 之前拦截暴力登录，`AdminAuthController` 提供登录态查询与自助改密（含 Session ID 轮换），`AgentSecurityFilters` 负责 RBAC、机器令牌与全局写停门禁。
+- `rover-admin` 通过 HTTP 调用管理 API，编译时不依赖 Nameserver 或 Gateway core 模块，并直接承载数据库主备 HA 分布式租约（`com.rover.admin.cluster.JdbcDistributedLeaseManager`、`/api/cluster/lease`）。
+- Admin 安全链：`AdminSecurityConfiguration` 配置安全响应头与 `SecurityFilterChain`，`LoginRateLimiter` 在 `UsernamePasswordAuthenticationFilter` 之前拦截暴力登录，`AdminAuthController` 提供登录态查询与自助改密（含 Session ID 轮换），`AdminSecurityFilters` / `AdminSecurityService` 负责实时 RBAC 鉴权（`READ` / `MANAGE_SYSTEM`）与优雅停机停写守卫。
 - `rover-gateway-adapter-nacos` 为可选 Nacos 服务发现适配器，通过 Maven `nacos` profile 启用。
 - 非 Maven 配套工具链：[`roverctl/`](./ROVERCTL.zh-CN.md)（Rust CLI）、[`ext-runners/`](../ext-runners/README.md)（Rust & Python 外部路由插件 Runner）、[`clients/`](../clients/README.md)（Python / Node.js / Go 零依赖 SDK）与 [`examples/http-registration/`](../examples/http-registration/README.md)。
 

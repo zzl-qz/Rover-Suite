@@ -5,6 +5,12 @@ All notable changes to Rover-Suite are documented here. Releases follow
 
 ## [Unreleased]
 
+### Removed
+
+- **Removed Ops Agent (`rover-agent-core` / `rover-agent-runtime` / Workbench AI console / Spring AI dependencies):** Permanently archived the complete Ops Agent codebase, UI Workbench, and documentation under Git Tag `archive/ops-agent-v1`. Retained and migrated the Admin HA distributed lease (`rover_cluster_leases`, `JdbcDistributedLeaseManager`, `GET /api/cluster/lease`) directly into `rover-admin`, reducing total repository size by ~35%–40% and focusing the control plane purely on gateway and registry operations. (移除 Ops Agent 全部模块、Workbench AI 工作台与 Spring AI 依赖，原完整版本永久归档于 Git Tag `archive/ops-agent-v1`；保留并迁移 Admin HA 分布式租约 `rover_cluster_leases` 至 `rover-admin`，全仓代码量瘦身 ~35%~40%，控制面聚焦纯粹网关管理。)
+- Root-level `eval-*.txt` evaluation logs are no longer tracked (git-ignored).
+- Documentation links that pointed into the ignored `artifacts/` tree were replaced with plain text so a fresh clone has zero dead links.
+
 ### Added
 
 - **Native BoringSSL & inbound/outbound mTLS (`32a24d6`):** Bundled `io.netty:netty-tcnative-boringssl-static:2.0.69.Final` (auto-selected as `sslProvider=OPENSSL` with automatic JDK fallback) and added inbound mTLS (`tls.clientAuth: NONE|OPTIONAL|REQUIRE`, `trustCertPath`, anti-spoofing `forwardClientCertHeaders` forwarding verified `X-Client-Cert-CN` and 64-char SHA-256 `X-Client-Cert-Fingerprint`) plus outbound mTLS (`outboundCertPath`, `outboundKeyPath`, `outboundKeyPassword`).
@@ -29,15 +35,14 @@ All notable changes to Rover-Suite are documented here. Releases follow
 - **Active upstream health checking & Kubernetes probes:** Added `ActiveHealthChecker` + `InstanceHealthTracker` (supporting HTTPS probes with outbound TLS trust config) and unauthenticated `GET /healthz` and `GET /readyz` graceful-drain probes.
 - **W3C Distributed Tracing & async OTLP export:** Added W3C `traceparent` / `tracestate` parsing, propagation (`W3cTraceContext`, `GatewayRequestTracer`, `ProxyHeaderSupport`), parent-sampled flag honoring, and non-blocking OTLP/HTTP JSON export (`OtlpTraceExporter`).
 - **HTTP service discovery & zero-dependency polyglot SDKs (`clients/`):** Added `GET /v1/client/instances` on Nameserver HTTP listener (`8889`) with `ETag` / `If-None-Match` 304 caching and idle-timeout hardening, plus zero-dependency Python, Node.js, and Go SDKs (`clients/`) with bounded reads and Go heartbeat helpers.
-- **Admin UI modernization, Workbench upgrades & security hardening:**
-  - Redesigned Admin control panel with a framed-sheet design system, Radix route editor, visual 12-plugin orchestration & template center, SRE security posture banner, search/filter controls, live pause, and multi-language SDK integration guide.
-  - Upgraded Ops Agent Workbench with modular frontend scripts (`pages/workbench/*`), tabbed Inspector, session search, dynamic prompts, real `storageType` display, and guarded session rename/delete endpoints (`PATCH`/`DELETE /api/agent/sessions/{sessionId}`).
+- **Admin UI modernization & security hardening:**
+  - Redesigned Admin control panel with a framed-sheet design system, Radix route editor, visual 18-plugin orchestration & template center, SRE security posture banner, search/filter controls, live pause, and multi-language SDK integration guide.
   - Added Admin security response headers, login brute-force protection (`LoginRateLimiter`), default-password warnings (`usingDefaultPassword`), self-service password rotation (`POST /api/auth/password` with Session ID rotation), and Gateway security posture reporting.
 - **Readability guardrails & documentation:** Added offline Maven Checkstyle enforcement (`config/checkstyle/checkstyle.xml`: `OneStatementPerLine`, `LineLength <= 135`, `FileLength <= 750`), `Checks` assertion utilities, package-level architecture javadocs, `CODEBASE_TOUR.zh-CN.md`, `ROUTE_PLUGINS.zh-CN.md`, `ROVERCTL.zh-CN.md`, and `PERFORMANCE_BENCHMARK.zh-CN.md`.
 - **Earlier foundation additions:**
-  - GitHub Actions CI: gateway/nameserver/agent tests, admin tests, and a documentation link guard.
+  - GitHub Actions CI: gateway/nameserver tests, admin tests, and a documentation link guard.
   - Unified the project under Apache License 2.0 with third-party attribution (`NOTICE`) and Docker Compose local demo.
-  - Added telemetry collection, record store, Agent historical-log query (`LOG_QUERY`) and operational-knowledge retrieval (`KNOWLEDGE_RETRIEVAL`), and human-approved controlled action `ADJUST_ROUTE_TARGET_WEIGHT` with deterministic execution, read-back verification, and compensation rollback.
+  - Added telemetry collection, record store, and historical log queries (`/api/logs`).
   - Added full Admin metrics diagnostics (global P95/P99, routes, upstreams, version/instance observations, and cumulative reject/retry counters).
 
 ### Performance
@@ -69,8 +74,7 @@ All notable changes to Rover-Suite are documented here. Releases follow
 ### Changed
 
 - **Shared Lettuce Redis client refactor (`189796c`, `c600a6b`):** Replaced the initial hand-rolled RESP client with a shared pooled `io.lettuce:lettuce-core:6.3.2.RELEASE` client across `rate-limit`, `proxy-cache`, and `RedisConfigSyncBus`, enabling standalone, TLS (`rediss://`), Sentinel (`redisSentinelMasterId`), and Cluster (`redisClusterNodes`) deployments, and wired global `rover.gateway.accessLog.*` & `rover.gateway.sync.*` into `GatewayConfig`.
-- Refactored oversized classes across `rover-common`, `rover-gateway-core`, `rover-agent-runtime`, and `rover-admin` into cohesive domain handlers, repositories, and coordinators below the 750-line Checkstyle guardrail; eliminated implicit `System.setProperty` configuration backchannels in favor of immutable `GatewayOptions`.
-- `/api/agent/actions/**` writes, including `resolve`, are covered by the write-stop gate.
+- Refactored oversized classes across `rover-common`, `rover-gateway-core`, and `rover-admin` into cohesive domain handlers, repositories, and coordinators below the 750-line Checkstyle guardrail; eliminated implicit `System.setProperty` configuration backchannels in favor of immutable `GatewayOptions`.
 
 ### Fixed
 
@@ -85,14 +89,8 @@ All notable changes to Rover-Suite are documented here. Releases follow
 - Gateway: an enabled retry no longer writes a stray 502 after a successful response; responses without `Content-Length` use chunked framing; rate-limiter key table evicts idle keys at capacity; `least_connections` rotates scan start; request bodies flush upstream every 8 KiB with backpressure; WebSocket handshake uses its own timeout budget (`rover.gateway.proxy.websocketHandshakeTimeoutMillis`, default 10 s).
 - Common: eliminated writer/flush race in `JdbcRecordStore`.
 - Nameserver: `/_manage/events` keeps newest-first ordering after the 200-event ring buffer wraps.
-- Agent: `incident` / `session` rows save with optimistic version predicates; failed task enqueue rolls back `SESSION_BUSY`; `markRunning()` rolls back thread-bound budget on exception; 30-call read-only tool budget applies in local mode too; weight-change proposal requires explicit user instruction; durable task events share one scheduler thread.
-- Admin: eliminated routes table 1280px overflow; sorted events newest-first; hardened login redirect validation, `/api/agent/actions/{id}/resolve` (`APPROVE`), `/api/model` prefix guard, 16 KiB alert body cap, Actuator loopback management port, `spring-ai-deepseek` dependency, and `gateway.loadbalance.strategy` type detection.
+- Admin: eliminated routes table 1280px overflow; sorted events newest-first; hardened login redirect validation, Actuator loopback management port, and `gateway.loadbalance.strategy` type detection.
 - Build & Config: executable modules (`rover-gateway-bootstrap`, `rover-nameserver-bootstrap`, `rover-admin`) emit `target/app.jar` (`finalName`); shipped `application.yml` stores data under `./rover-logs` instead of a hard-coded absolute path; Compose smoke sign-in sends CSRF token and cookie.
-
-### Removed
-
-- Root-level `eval-*.txt` evaluation logs are no longer tracked (git-ignored).
-- Documentation links that pointed into the ignored `artifacts/` tree were replaced with plain text so a fresh clone has zero dead links.
 
 ## Release process
 

@@ -87,7 +87,7 @@ The account above is the local demo default. For the smoke script, override `SMO
 - Synchronize the bilingual README, Admin/API, configuration, deployment, troubleshooting, plugin (including [`ROUTE_PLUGINS.zh-CN.md`](./ROUTE_PLUGINS.zh-CN.md)), [`ROVERCTL.zh-CN.md`](./ROVERCTL.zh-CN.md), [`CODEBASE_TOUR.zh-CN.md`](./CODEBASE_TOUR.zh-CN.md), and compatibility guides.
 - Confirm that Admin screenshots contain only local demo or sanitized data, and use [`deploy/production/`](../deploy/production/) for non-demo hosts.
 - Check that the architecture GIF, PNG, and interactive HTML use the same specification. In Admin diagnostics, verify global P99, route/version/instance data, empty or insufficient samples, and cumulative versus window counts.
-- For Agent changes, verify human approval, read-back, original-operation confirmation after uncertainty, and rollback preconditions; HTTP 200 is not itself proof of `SUCCESS`.
+- Verify route optimistic-locking (`revision`), idempotent `operationId` receipt lookup, and multi-replica Admin HA lease failover (`GET /api/cluster/lease` with monotonic `fencingToken`).
 - Verify benchmark documentation includes hardware, JDK, CPU/memory, load generator, and measured P50/P95/P99 numbers (see [`PERFORMANCE_BENCHMARK.zh-CN.md`](./PERFORMANCE_BENCHMARK.zh-CN.md) and [`performance-report.md`](./performance-report.md)).
 
 The minimum release gate combines `mvn -o checkstyle:check` (0 violations), polyglot component tests, real artifact builds, and real-container smoke checks; any CI pipeline should complement rather than replace real-container verification.

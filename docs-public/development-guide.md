@@ -42,9 +42,9 @@ See [Quick Start](./quick-start.md) for the runnable end-to-end path.
 
 ## 2. Module map
 
-The root [`pom.xml`](../pom.xml) declares **12 Maven submodules**, accompanied by 3 standalone polyglot directories (`roverctl/`, `ext-runners/`, `clients/`):
+The root [`pom.xml`](../pom.xml) declares **10 Maven submodules** (11 `pom.xml` files including the root parent), accompanied by 3 standalone polyglot directories (`roverctl/`, `ext-runners/`, `clients/`):
 
-### 12 Maven submodules
+### 10 Maven submodules
 
 | Module | Responsibility |
 | :--- | :--- |
@@ -53,12 +53,10 @@ The root [`pom.xml`](../pom.xml) declares **12 Maven submodules**, accompanied b
 | [`rover-nameserver-bootstrap`](../rover-nameserver-bootstrap/) | Nameserver YAML mapping and executable assembly |
 | [`rover-nameserver-client`](../rover-nameserver-client/) | Java TCP client, reconnect/recovery, cache, query, subscription |
 | [`rover-nameserver-starter`](../rover-nameserver-starter/) | Spring Boot auto-configuration and provider lifecycle |
-| [`rover-gateway-core`](../rover-gateway-core/) | Netty server (native TLS/SNI/h2/h2c), Radix multi-dimensional router, 12 pre-compiled route plugins, 4-stage filter chain, HTTP/HTTPS/WSS/HTTP2/gRPC proxy, active health check, W3C/OTLP, discovery, load balancing, and persistent route state store |
+| [`rover-gateway-core`](../rover-gateway-core/) | Netty server (native BoringSSL TLS/SNI/mTLS/h2/h2c), Radix multi-dimensional router, 18 pre-compiled route plugins, shared Lettuce Redis, multi-node Redis/PG config sync, K8s watch adapter, 4-stage filter chain, HTTP/HTTPS/WSS/HTTP2/gRPC proxy, active health check, W3C/OTLP, discovery, load balancing, and persistent route state store |
 | [`rover-gateway-bootstrap`](../rover-gateway-bootstrap/) | Gateway YAML mapping and executable assembly |
 | [`rover-gateway-adapter-nacos`](../rover-gateway-adapter-nacos/) | Optional Nacos service-discovery adapter |
-| [`rover-agent-core`](../rover-agent-core/) | Ops Agent domain and rules layer: domain objects, read-only ports, neutral snapshots, diagnosis rules; no Spring / Jackson |
-| [`rover-agent-runtime`](../rover-agent-runtime/) | Ops Agent runtime: Spring AI + StateGraph orchestration, task lifecycle, model interpretation; wired by `rover-admin` |
-| [`rover-admin`](../rover-admin/) | Optional UI/server (SQLite WAL by default; switchable to MySQL/PG/H2) calling management APIs over HTTP; does not depend on either core module |
+| [`rover-admin`](../rover-admin/) | Optional lightweight UI/server (SQLite WAL by default; switchable to MySQL/PG/H2) calling management APIs over HTTP, plus DB-backed HA leader lease (`JdbcDistributedLeaseManager`, `/api/cluster/lease`); does not depend on either core module |
 | [`rover-gateway-test/backend`](../rover-gateway-test/backend/) | Spring Boot Starter integration example and Gateway test backend |
 
 ### Polyglot & ops companion directories
@@ -75,7 +73,7 @@ See [Architecture](./architecture.md) and [Codebase Tour](./CODEBASE_TOUR.zh-CN.
 
 | Need | Preferred extension |
 | :--- | :--- |
-| Per-route auth, WAF, rate limit, CORS, rewrite, mock, fault injection, or traffic mirror | 12 built-in route plugins or custom [`RoutePluginFactory`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePluginFactory.java) SPI (supports `pluginConfigs` templates & hot reload); see [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) |
+| Per-route auth, WAF, rate limit, caching, compression, gRPC transcode, CORS, rewrite, mock, fault injection, or traffic mirror | 18 built-in route plugins or custom [`RoutePluginFactory`](../rover-common/src/main/java/com/rover/common/spi/plugin/RoutePluginFactory.java) SPI (supports `pluginConfigs` templates & hot reload); see [ROUTE_PLUGINS.zh-CN.md](./ROUTE_PLUGINS.zh-CN.md) |
 | Write per-route pre-request plugins in Rust / Python without Java | Built-in `ext-plugin-pre-req` + [`ext-runners/`](../ext-runners/README.md) (RVRP v1 external runner) |
 | Non-Java service registration & discovery | Reuse [`clients/`](../clients/README.md) (zero-dependency Python / Node.js / Go SDKs), or implement the HTTP Client API from OpenAPI for other languages with no server change |
 | Gateway-wide cross-cutting interception, global audit, or dynamic settings via `ConfigurablePlugin` | Global `Filter` plugin JAR |

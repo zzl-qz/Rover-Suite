@@ -284,15 +284,10 @@ show P95. See the [Admin guide](./admin-guide.md) for cumulative rejects, empty 
 ## 6. Current boundaries
 
 - **Automatic stop on anomalies** (auto-lowering weights on a 5xx rate) is not
-  implemented. Operators can set a version's weight to `0` using version metrics and sample thresholds;
-  Agent proposals still require human approval.
-- Agent supports one controlled change: propose a version-weight adjustment, then precheck, submit, verify, and
-  persist its record after human approval. A successful change can be compensated. Automatic approval, instance
-  removal, route deletion, and arbitrary configuration writes are unavailable; see [Ops Agent](./ops-agent.md).
-- No multi-node per-node apply acknowledgement; Admin currently targets a single
-  `gatewayUrl`.
-- No Gateway-side automatic guardrail beyond the primitive above.
+  implemented. Operators can set a version's weight to `0` through Admin, `POST /api/routes/targets/weight`, or `roverctl apply` using version metrics and sample thresholds.
+- Multi-node Gateway replicas propagate committed route changes asynchronously via `rover.gateway.sync.*` (Redis Pub/Sub or PostgreSQL `LISTEN/NOTIFY`); there is no per-node synchronous apply acknowledgement.
+- No Gateway-side automatic guardrail beyond the primitives above.
 - No separate Nameserver "pause / resume serving" state; version routing is
   achieved through `group`.
-- Gateway route changes and operation receipts are persisted transactionally in the Gateway route state store (embedded SQLite `config/routes.overlay.json.state.db` by default, or MySQL / PostgreSQL / H2, with 30-day receipt retention; only the in-memory fast rollback snapshot window is bounded to the latest `5` applied snapshots). Admin also persists Agent change records and job history by default in SQLite WAL (`./rover-logs/rover.db`, or MySQL / PostgreSQL / H2).
-- Release operations use the route editor and Agent approval flow; there is no separate release console.
+- Gateway route changes and operation receipts are persisted transactionally in the Gateway route state store (embedded SQLite `config/routes.overlay.json.state.db` by default, or MySQL / PostgreSQL / H2, with 30-day receipt retention; only the in-memory fast rollback snapshot window is bounded to the latest `5` applied snapshots).
+- Release operations use the Admin route editor, `/api/routes/targets/weight`, or `roverctl`; there is no separate release console.

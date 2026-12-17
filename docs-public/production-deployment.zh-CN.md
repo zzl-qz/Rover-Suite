@@ -47,8 +47,8 @@ rover:
 
 1. **开启严格安全**：在正式机设置 `ROVER_STRICT_SECURITY=true`（或 `-Drover.strictSecurity=true`），空 `adminToken` 或空 Nameserver 协议 `token` 会直接拒绝启动。
 2. **协议 token 与管理 token 分离**：均使用长随机串。当前单个 Admin 持有一个 `rover.admin.admin-token`，同时管理 Gateway 与 Nameserver 时该值需与两端 `adminToken` 一致。
-3. **修改 Admin 默认口令并启用防爆破**：首次建库前通过环境变量 `ROVER_ADMIN_BOOTSTRAP_PASSWORD`（对应 `rover.admin.bootstrap-password`）指定强口令；开启 `rover.agent.production-mode=true` 时将直接禁止默认 `admin/admin`。已建库环境首次登录后务必在控制台弹窗或 `POST /api/auth/password` 改密（自动轮换会话 ID）。Admin 登录接口内置按「来源 IP + 账号」的防爆破限流（5 分钟内失败 10 次触发锁定）。
-4. **管理面隔离与主密钥独立**：Nameserver 管理口（`8889`）、Gateway `/_manage/**`、Admin 控制台（`9090`）与 Actuator 管理口（默认绑定 `127.0.0.1:9091`）仅限运维网段或本机访问。若启用了 Ops Agent 模型加密，设置 `ROVER_ADMIN_MASTER_KEY` 或把 `master-key-file` 放到独立卷。
+3. **修改 Admin 默认口令并启用防爆破**：首次建库前通过环境变量 `ROVER_ADMIN_BOOTSTRAP_PASSWORD`（对应 `rover.admin.bootstrap-password`，至少 12 位）指定强口令，避免写入默认 `admin/admin`。已建库环境首次登录后务必在控制台弹窗或 `POST /api/auth/password` 改密（自动轮换会话 ID）。Admin 登录接口内置按「来源 IP + 账号」的防爆破限流（5 分钟内失败 10 次触发锁定）。
+4. **管理面隔离**：Nameserver 管理口（`8889`）、Gateway `/_manage/**`、Admin 控制台（`9090`）与 Actuator 管理口（默认绑定 `127.0.0.1:9091`）仅限运维网段或本机访问。
 5. **关闭不用的入口**：无跨语言服务注册/发现需求时设 `rover.nameserver.clientApiEnabled: false`；无浏览器跨域需求时设 `rover.gateway.cors.enabled: false`。
 
 ```bash
@@ -82,7 +82,7 @@ rover:
 
 ## 存储选型：单节点 SQLite vs 多节点 MySQL / PostgreSQL
 
-Gateway（路由变更回执、实例隔离、配置动作）与 Admin（运行证据、遥测、账号、Agent 状态）均已支持统一多数据库抽象：
+Gateway（路由变更回执、实例隔离、配置动作）与 Admin（运行证据、遥测、账号、审计、HA 租约）均已支持统一多数据库抽象：
 
 | 部署形态 | 推荐引擎 | 默认落盘 / 配置要点 | 备份策略 |
 | --- | --- | --- | --- |
@@ -252,8 +252,7 @@ Gateway 与 Nameserver 均内置 `logback.xml`，默认根级别为 `INFO`（`io
 
 - **备份配置与存储**：
   - 跑 `./deploy/scripts/backup-overlays.sh`（备份 YAML 与 `*-runtime.overlay.json`）；
-  - 单机 SQLite 模式另行备份 Gateway `config/routes.overlay.json.state.db`（及 `.fence.json`）与 Admin `./rover-logs/rover.db`（备份前停进程或使用 SQLite 在线备份）；MySQL / PostgreSQL 模式在升级前完成数据库快照；
-  - 独立备份 Admin 模型配置与主密钥（`master.key` / `ROVER_ADMIN_MASTER_KEY`）。
+  - 单机 SQLite 模式另行备份 Gateway `config/routes.overlay.json.state.db`（及 `.fence.json`）与 Admin `./rover-logs/rover.db`（备份前停进程或使用 SQLite 在线备份）；MySQL / PostgreSQL 模式在升级前完成数据库快照。
 - **上线前后一键诊断**：使用 [`roverctl`](ROVERCTL.zh-CN.md) 执行全栈巡检，自动核验 Gateway 与 Nameserver 健康态、已注册插件、实例隔离与自检项：
 
 ```bash

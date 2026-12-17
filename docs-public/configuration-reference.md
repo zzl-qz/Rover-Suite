@@ -22,36 +22,32 @@ See [`deploy/production/`](../deploy/production/) for copy-ready production temp
 
 ## Admin startup configuration
 
-Agent external telemetry uses `rover.agent.telemetry.sources` (empty by default) and `rover.agent.telemetry.limits` (restart to apply); see [telemetry connector notes](agent-telemetry-connectors.zh-CN.md) and [`agent-telemetry.example.yml`](../deploy/production/agent-telemetry.example.yml). Model task isolation uses `rover.agent.llm.isolation.failure-threshold` (`3`), `cooldown-seconds` (`30`), and `max-concurrent` (`4`); see [model resilience notes](agent-model-resilience.zh-CN.md).
-
 | Key | Default | Description | Apply |
 | --- | --- | --- | --- |
 | `server.port` | `9090` | Admin HTTP port | Restart |
 | `rover.admin.gateway-url` | `http://127.0.0.1:80` | Gateway management base URL | Restart |
 | `rover.admin.nameserver-manage-url` | `http://127.0.0.1:8889` | Nameserver management base URL | Restart |
 | `rover.admin.admin-token` | empty | `X-Rover-Admin-Token` sent to downstream components; unrelated to console sign-in | Restart |
-| `rover.admin.bootstrap-password` | empty | Initial password for the seeded `admin` console account on first database creation (env `ROVER_ADMIN_BOOTSTRAP_PASSWORD`). When blank in non-production mode, seeds `admin` / `admin` and displays a warning banner in the UI; forbidden when `rover.agent.production-mode=true` (must be set explicitly). Never overwrites existing users; passwords can be rotated anytime via the console or `POST /api/auth/password` | First DB init |
+| `rover.admin.bootstrap-password` | empty | Initial password for the seeded `admin` console account on first database creation (env `ROVER_ADMIN_BOOTSTRAP_PASSWORD`, at least 12 characters when set). When blank, seeds `admin` / `admin` and displays a warning banner in the UI. Never overwrites existing users; passwords can be rotated anytime via the console or `POST /api/auth/password` | First DB init |
 | `rover.admin.storage.type` | `sqlite` | Persistence backend: `sqlite` (default embedded single-file WAL, zero setup), `mysql`, `postgresql` (alias `pg`), or `h2` (legacy compatibility); env `ROVER_ADMIN_STORAGE_TYPE` | Restart |
 | `rover.admin.storage.path` | empty (inherits `log-store-path`) | Embedded DB file path (`sqlite` / `h2`); falls back to `rover.admin.log-store-path` when blank (SQLite appends `.db`, default `./rover-logs/rover.db`); env `ROVER_ADMIN_STORAGE_PATH` | Restart |
 | `rover.admin.storage.url` | empty | Full JDBC URL for external `mysql` / `postgresql` databases (enables multi-node shared storage); env `ROVER_ADMIN_STORAGE_URL` | Restart |
 | `rover.admin.storage.username` | empty | External DB username (defaults to `sa` for H2); env `ROVER_ADMIN_STORAGE_USERNAME` | Restart |
 | `rover.admin.storage.password` | empty | External DB password; env `ROVER_ADMIN_STORAGE_PASSWORD` | Restart |
 | `rover.admin.storage.max-pool-size` | `0` (auto) | Connection pool size; `<=0` selects defaults (`4` for embedded, `10` for MySQL/PostgreSQL); env `ROVER_ADMIN_STORAGE_MAX_POOL_SIZE` | Restart |
-| `rover.admin.log-store-path` | `./rover-logs/rover` | Legacy compatibility path used when both `storage.path` and `storage.url` are blank (default SQLite file `./rover-logs/rover.db`; H2 file `<path>.mv.db`); env `ROVER_ADMIN_LOG_STORE_PATH`. One database holds operational evidence (`records`), console accounts (`admin_user`), Agent sessions/investigations, checkpoints (`agent_checkpoint`), and resource notes (`resource_note`) | Restart |
+| `rover.admin.log-store-path` | `./rover-logs/rover` | Legacy compatibility path used when both `storage.path` and `storage.url` are blank (default SQLite file `./rover-logs/rover.db`; H2 file `<path>.mv.db`); env `ROVER_ADMIN_LOG_STORE_PATH`. One database holds operational evidence & telemetry (`records`), console accounts (`admin_user`), audit records, and HA distributed leases (`rover_cluster_leases`) | Restart |
 | `rover.admin.log-retention-days` | `30` | Retention for diagnostic evidence (config change / rollback / error / instance health flip); purged when older | Restart |
 | `rover.admin.log-telemetry-retention-days` | `3` | Retention for high-volume telemetry (metric samples / slow and 5xx traces) | Restart |
 | `rover.admin.log-collect-interval-seconds` | `30` | Telemetry collection interval in seconds (minimum 5; first round delayed by one cycle) | Restart |
 | `rover.admin.log-queue-capacity` | `8192` | Normal (telemetry) queue capacity; best-effort — dropped when full, never blocks requests | Restart |
 | `rover.admin.log-critical-capacity` | `16384` | Critical (diagnostic evidence) queue capacity; waits briefly when full instead of dropping | Restart |
-| `rover.admin.model.config-file` | empty = `config/admin-model.properties` | Model config file path (UTF-8 properties holding `api-key-enc` ciphertext); auto-created when missing, `config/` is gitignored; env `ROVER_ADMIN_MODEL_CONFIG_FILE` | Restart |
-| `rover.admin.model.master-key` | empty | Base64 decoding to 32 bytes is used directly as the AES key; otherwise derived via PBKDF2-HMAC-SHA256 (65536 rounds); env `ROVER_ADMIN_MASTER_KEY` | Restart |
-| `rover.admin.model.master-key-file` | empty = `master.key` next to config file | Master key file; a 32-byte random master key is generated and persisted on first encryption; env `ROVER_ADMIN_MASTER_KEY_FILE` | Restart |
 | `server.servlet.session.timeout` | `30m` | Console session timeout | Restart |
 | `server.servlet.session.cookie.name` | `ROVERADMIN_SESSION` | Session cookie name | Restart |
 | `server.servlet.session.cookie.http-only` | `true` | Session cookie is HTTP-only | Restart |
 | `server.servlet.session.cookie.same-site` | `strict` | Session cookie SameSite policy | Restart |
 | `management.server.address` | `127.0.0.1` | Dedicated Actuator bind address (env `ROVER_ADMIN_MANAGEMENT_ADDRESS`) so `/actuator/**` stays off port `9090` | Restart |
 | `management.server.port` | `9091` | Dedicated Actuator management port (env `ROVER_ADMIN_MANAGEMENT_PORT`) | Restart |
+| `management.endpoints.web.exposure.include` | `health,info` | Exposed Actuator endpoints; add `prometheus` alongside `management.metrics.export.prometheus.enabled=true` to enable scraping | Restart |
 | `rover.cluster.lease.enabled` | `true` | Enable DB-backed Admin HA distributed leader lease (`JdbcDistributedLeaseManager`, SQL table `rover_cluster_leases`); automatically runs in standalone mode when DB is unavailable or disabled | Restart |
 | `rover.cluster.lease.node-id` | empty (auto `<hostname>-<uuid>`) | Unique Admin replica identity written to `rover_cluster_leases` and returned by `GET /api/cluster/lease` | Restart |
 | `rover.cluster.lease.name` | `rover-admin-leader` | Distributed leader lease name | Restart |
@@ -60,53 +56,17 @@ Agent external telemetry uses `rover.agent.telemetry.sources` (empty by default)
 
 `rover.admin.admin-token` is only sent as `X-Rover-Admin-Token` when Admin calls Gateway/Nameserver; it is unrelated to console sign-in.
 
-Console pages and all `/api/*` endpoints require sign-in: unauthenticated page requests redirect (`302`) to `/login.html` and `/api/*` returns `401`. Accounts live in the `admin_user` table. If `ROVER_ADMIN_BOOTSTRAP_PASSWORD` is not set during first DB initialization, `admin` / `admin` is seeded (disallowed under `rover.agent.production-mode=true`). Sign-in includes built-in brute-force rate limiting per `(client IP + username)` (10 failures within 5 minutes locks further attempts), and password changes via the UI or `POST /api/auth/password` rotate the session ID automatically. The session cookie is `ROVERADMIN_SESSION` (`HttpOnly`, `SameSite=Strict`).
-
-### Master key isolation and the startup warning
-
-How strong `api-key-enc` really is depends on whether the master key is stored apart from the configuration: by default `master.key` sits next to `admin-model.properties`, so copying the directory also copies the key — equivalent to no encryption. In that case startup logs one `[SECURITY WARNING]` (it does not block startup). For production, either set `ROVER_ADMIN_MASTER_KEY` (or `rover.admin.model.master-key`), or point `rover.admin.model.master-key-file` at a separate directory or mounted volume. Keys, plaintext passwords, and ciphertext never appear in logs or responses.
+Console pages and all `/api/*` endpoints require sign-in: unauthenticated page requests redirect (`302`) to `/login.html` and `/api/*` returns `401`. Accounts live in the `admin_user` table. If `ROVER_ADMIN_BOOTSTRAP_PASSWORD` is not set during first DB initialization, `admin` / `admin` is seeded and flagged with a high-risk banner in the dashboard. Sign-in includes built-in brute-force rate limiting per `(client IP + username)` (10 failures within 5 minutes locks further attempts), and password changes via the UI or `POST /api/auth/password` rotate the session ID automatically. The session cookie is `ROVERADMIN_SESSION` (`HttpOnly`, `SameSite=Strict`).
 
 ### Persistence & record store (`rover.admin.storage.*` & `rover.admin.log-*`)
 
-Admin stores operational evidence, telemetry samples, console accounts, security policies, and Agent sessions/tasks/checkpoints in one database engine:
+Admin stores operational evidence, telemetry samples, console accounts, audit records, and HA distributed leases in one database engine:
 
 - **Default SQLite WAL (`storage.type=sqlite`)**: initializes `./rover-logs/rover.db` automatically (`journal_mode=WAL`, `synchronous=FULL`, `busy_timeout=5000`) with zero external setup — ideal for single-node Admin. Because `rover-logs/` is local (and gitignored), stop Admin or use SQLite online backup before copying the database file.
-- **Centralized MySQL / PostgreSQL (`storage.type=mysql|postgresql`)**: configure `url`, `username`, and `password` to use HikariCP with automatic schema initialization and share state across multiple Admin replicas.
+- **Centralized MySQL / PostgreSQL (`storage.type=mysql|postgresql`)**: configure `url`, `username`, and `password` to use HikariCP with automatic schema initialization and share state (including `rover_cluster_leases`) across multiple Admin replicas.
 - **Legacy H2 (`storage.type=h2`)**: retained for compatibility with existing `<path>.mv.db` files.
 
-Writes are asynchronous and dual-queued (diagnostic evidence first, telemetry best-effort), and a purge task runs every 60 minutes per retention window. See [Rover Ops Agent §6.3](./ops-agent.md#63-record-store-and-telemetry-collection) for what gets written and how the Agent queries it.
-
-## Agent Workbench configuration
-
-| Configuration | Default | Description | Applied |
-| --- | --- | --- | --- |
-| `rover.agent.production-mode` | `false` | Production mode switch (env `ROVER_AGENT_PRODUCTION_MODE`); forbids default `admin/admin` password and enforces production approval guardrails | Restart |
-| `rover.agent.start-writes-stopped` | `false` | Start with all Agent write actions halted (env `ROVER_AGENT_START_WRITES_STOPPED`) | Restart |
-| `rover.agent.limits.task-timeout-seconds` | `300` | End-to-end task timeout in seconds (counted from worker start; streaming output does not extend it) | Restart |
-| `rover.agent.limits.max-model-calls` | `20` | Shared model-call budget per task across target resolution, retries, planning, and tool loops | Restart |
-| `rover.agent.limits.max-output-tokens` | `4096` | Max output tokens per model call | Restart |
-| `rover.agent.limits.max-total-tokens` | `100000` | Cumulative token budget per task (input + output + reasoning; estimated locally when provider omits usage) | Restart |
-| `rover.agent.limits.max-repeated-tool-results` | `3` | Cutoff for consecutive identical tool results to prevent loops | Restart |
-| `rover.agent.execution.worker-threads` | `2` | Investigation worker threads (1–32); blocking model and read-port calls use only these threads, never Servlet threads | Restart |
-| `rover.agent.execution.queue-capacity` | `16` | Execution queue capacity (1–1000); full queue rejects with `429` (never unbounded) | Restart |
-| `rover.agent.execution.task-capacity` | `200` | Task registration capacity (1–10000); finished tasks may be evicted, running tasks never are | Restart |
-| `rover.agent.context.recent-message-limit` | `8` | Recent messages carried into a follow-up (env `ROVER_AGENT_CONTEXT_MESSAGE_LIMIT`) | Restart |
-| `rover.agent.alerts.owner-user-id` | empty | Handler account for new alerts; empty uses the authenticated caller (env `ROVER_AGENT_ALERT_OWNER`, affects new sessions only) | Restart |
-| `rover.agent.planning.max-rounds` | `3` | Maximum planning rounds per dynamic investigation (>0) | Restart |
-| `rover.agent.planning.max-tool-calls` | `10` | Maximum read-only capability calls per investigation (>0) | Restart |
-| `rover.agent.planning.max-plan-steps` | `6` | Maximum steps in a single round's plan (>0) | Restart |
-| `rover.agent.llm.target-timeout-seconds` | `10` | Wait cap for cheap fallback calls such as target resolution/planning (seconds; falls back to `rover.agent.llm.quick-timeout-seconds`, env `ROVER_AGENT_TARGET_TIMEOUT_SECONDS`) | Restart |
-| `rover.agent.llm.report-timeout-seconds` | `30` | Timeout cap for report generation in seconds (env `ROVER_AGENT_REPORT_TIMEOUT_SECONDS`) | Restart |
-| `rover.agent.metrics.enabled` | `true` | Master switch for Agent runtime metrics; `false` registers no meters without altering behavior | Restart |
-| `management.metrics.export.prometheus.enabled` | `false` | External metrics export switch: when `true`, switches registry to `PrometheusMeterRegistry` exposed at `/actuator/prometheus` (metric names/tags `rover.agent.*` unchanged). Also add `prometheus` to `management.endpoints.web.exposure.include` | Restart |
-| `management.endpoints.web.exposure.include` | `health,info` | Exposed Actuator endpoints; include `prometheus` to enable scraping | Restart |
-| `spring.ai.tools.limits.max-total-tool-calls` | `30` | Total tool-call budget for one conversation task (keep aligned with `OpsTools.MAX_CALLS`) | Restart |
-| `spring.ai.tools.limits.max-calls-per-tool-default` | `10` | Per-tool call limit within that budget | Restart |
-| `spring.ai.openai.fast-base-url` / `fast-model` / `fast-api-key` | empty | Optional small model for cheap structured calls (target resolution / planning); falls back to the main model with thinking off when unset | Restart |
-
-Out-of-range execution parameters or planning limits fail startup immediately so configuration mistakes never surface silently at runtime.
-
-Metric names (prefix `rover.agent.`, written to the host process's `MeterRegistry`): `task.submitted` / `task.completed` / `task.failed` / `task.rejected` are counters; `task.active` / `task.queue.size` / `sse.connections` are gauges; `task.duration` (`status`), `model.duration` (`model`, `scene`), `model.calls` (`model`, `scene`, `outcome`), and `model.tokens` (`model`, `scene`, `kind`: `prompt`/`completion`) track latency, calls, and token usage. The legacy `model.error` metric was replaced by the `outcome` tag (`ok` / `not_configured` / `unavailable` / `timeout` / `error` / `empty` / `rejected`). Tags are bounded to `status`, `reason`, `model`, `scene`, `outcome`, and `kind` to avoid cardinality explosion.
+Writes are asynchronous and dual-queued (diagnostic evidence first, telemetry best-effort), and a purge task runs every 60 minutes per retention window. Historical records are queryable through `GET /api/logs`.
 
 ## Gateway startup configuration
 

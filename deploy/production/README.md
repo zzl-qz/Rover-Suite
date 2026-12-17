@@ -11,10 +11,8 @@
 | 文件 | 用途 |
 | --- | --- |
 | [`rover-nameserver.example.yml`](rover-nameserver.example.yml) | Nameserver 内网生产配置样例 |
-| [`rover-gateway.example.yml`](rover-gateway.example.yml) | Gateway 生产配置样例（含原生 TLS/SNI、主动健康检查、OTLP、SQLite/MySQL/PG 存储与 12 插件模板示例） |
-| [`admin-application.example.yml`](admin-application.example.yml) | Admin Spring Boot 生产配置样例（含 `storage.*` 与独立回环 Actuator Prometheus 端口） |
-| [`agent-telemetry.example.yml`](agent-telemetry.example.yml) | Ops Agent 外部遥测源追加配置示例 |
-| [`prometheus-agent.rules.yml`](prometheus-agent.rules.yml) | Prometheus 告警规则模板（覆盖队列、任务失败/拒绝、模型故障与停滞） |
+| [`rover-gateway.example.yml`](rover-gateway.example.yml) | Gateway 生产配置样例（含原生 BoringSSL TLS/SNI/mTLS、主动健康检查、OTLP、SQLite/MySQL/PG 存储、多节点同步与 18 插件模板示例） |
+| [`admin-application.example.yml`](admin-application.example.yml) | Admin Spring Boot 生产配置样例（含 `storage.*`、HA 主备租约 `rover.cluster.lease.*` 与独立回环 Actuator Prometheus 端口） |
 
 仓库根目录执行 `mvn -DskipTests package` 后，三个可执行产物固定位于：
 
@@ -51,14 +49,14 @@ export ROVER_ADMIN_BOOTSTRAP_PASSWORD="REPLACE_WITH_STRONG_ADMIN_PASSWORD"
 # 或 JVM：-Drover.strictSecurity=true -Drover.log.level=INFO
 ```
 
-5. 启动顺序：**先 Nameserver，再 Gateway，再业务服务 / Admin**（Admin 只放运维网段；首次登录后确认已替换默认口令，若开启模型加密请独立保管 `ROVER_ADMIN_MASTER_KEY`）。
+5. 启动顺序：**先 Nameserver，再 Gateway，再业务服务 / Admin**（Admin 只放运维网段；首次登录后确认已替换默认口令）。
 
-6. 生产 Admin 样例默认开启 Prometheus 指标并将 Actuator 绑定在 `127.0.0.1:9091`（不经登录会话认证，仅供同机 Prometheus 或受控代理抓取，勿暴露到公网或业务网卡）。加载 [`prometheus-agent.rules.yml`](prometheus-agent.rules.yml) 前按本机队列配置与监控路由规范调整阈值。
+6. 生产 Admin 样例默认将 Actuator 绑定在 `127.0.0.1:9091`（探活与可选 Prometheus 指标不经登录会话认证，仅供同机 Prometheus 或受控代理抓取，勿暴露到公网或业务网卡）。Gateway 监控大盘与 Prometheus 告警规则见 [`../observability/README.md`](../observability/README.md)。
 
 ## 探活、巡检与备份
 
 - **Kubernetes / LB 探针（免鉴权）**：Gateway 业务口原生提供 `GET /healthz`（存活：`200 UP` / `503 DOWN`）与 `GET /readyz`（就绪：`200 READY` / 优雅摘流立即 `503 DRAINING`），不占业务在途许可；
 - **管理面探活（需 `X-Rover-Admin-Token`）**：`GET /_manage/health` 与 `GET /_manage/status`；
 - **上线巡检**：使用 [`roverctl doctor`](../../docs-public/ROVERCTL.zh-CN.md) 一次性核验 Gateway/Nameserver 健康、已注册插件、实例隔离与自检；
-- **备份**：`../scripts/backup-overlays.sh` 覆盖 YAML 与 `*-runtime.overlay.json`；单机 SQLite 库（Gateway `.state.db` 与 Admin `rover.db`）需停进程或使用 SQLite 在线备份，MySQL / PostgreSQL 使用标准数据库快照；Admin 模型配置与主密钥独立备份；
+- **备份**：`../scripts/backup-overlays.sh` 覆盖 YAML 与 `*-runtime.overlay.json`；单机 SQLite 库（Gateway `.state.db` 与 Admin `rover.db`）需停进程或使用 SQLite 在线备份，MySQL / PostgreSQL 使用标准数据库快照；
 - **其他相关**：systemd 示例见 [`../systemd/README.md`](../systemd/README.md)，本地冒烟见 `../scripts/smoke-compose.sh`。

@@ -47,8 +47,8 @@ You can terminate caller HTTPS/mTLS/h2/gRPC directly in Rover Gateway, or place 
 
 1. **Enable strict security**: set `ROVER_STRICT_SECURITY=true` (or `-Drover.strictSecurity=true`) so blank `adminToken` or Nameserver protocol `token` fail startup immediately.
 2. **Separate protocol and management tokens**: use long random values. A single Admin instance holds one `rover.admin.admin-token`; when it manages both Gateway and Nameserver, both ends must share that management token.
-3. **Replace default Admin credentials & keep brute-force protection active**: set `ROVER_ADMIN_BOOTSTRAP_PASSWORD` (`rover.admin.bootstrap-password`) before first database initialization; under `rover.agent.production-mode=true`, default `admin/admin` is rejected outright. On existing installations, change the password via the console modal or `POST /api/auth/password` (automatically rotates session IDs). Sign-in includes built-in brute-force throttling per `(client IP + username)` (10 failures within 5 minutes triggers a temporary lock).
-4. **Isolate management planes & master keys**: restrict Nameserver manage (`8889`), Gateway `/_manage/**`, Admin (`9090`), and Admin Actuator (default `127.0.0.1:9091`) to the operations network or localhost. If Ops Agent model credentials are configured, set `ROVER_ADMIN_MASTER_KEY` or store `master-key-file` on a separate volume.
+3. **Replace default Admin credentials & keep brute-force protection active**: set `ROVER_ADMIN_BOOTSTRAP_PASSWORD` (`rover.admin.bootstrap-password`, at least 12 characters) before first database initialization so the default `admin/admin` fallback is never seeded. On existing installations, change the password via the console modal or `POST /api/auth/password` (automatically rotates session IDs). Sign-in includes built-in brute-force throttling per `(client IP + username)` (10 failures within 5 minutes triggers a temporary lock).
+4. **Isolate management planes**: restrict Nameserver manage (`8889`), Gateway `/_manage/**`, Admin (`9090`), and Admin Actuator (default `127.0.0.1:9091`) to the operations network or localhost.
 5. **Disable unused surfaces**: keep `rover.nameserver.clientApiEnabled: false` when non-Java HTTP registration/discovery is unused, and `rover.gateway.cors.enabled: false` unless cross-origin browser access is required.
 
 ```bash
@@ -82,7 +82,7 @@ rover:
 
 ## Storage selection: single-node SQLite vs multi-node MySQL / PostgreSQL
 
-Both Gateway (route transaction receipts, instance isolations, config actions) and Admin (operational records, telemetry, console users, Agent state) share a unified multi-database storage layer:
+Both Gateway (route transaction receipts, instance isolations, config actions) and Admin (operational records, telemetry, console users, audit logs, HA leader leases) share a unified multi-database storage layer:
 
 | Topology | Recommended engine | Default path / config | Backup approach |
 | --- | --- | --- | --- |
@@ -252,8 +252,7 @@ Set `rover.gateway.filters.accessLog: false` to omit the access-log filter compl
 
 - **Back up config & storage**:
   - Run `./deploy/scripts/backup-overlays.sh` (YAML & `*-runtime.overlay.json`);
-  - For single-node SQLite, back up Gateway `config/routes.overlay.json.state.db` (+ `.fence.json`) and Admin `./rover-logs/rover.db` (stop the process or use SQLite online backup); for MySQL/PostgreSQL, take a DB snapshot;
-  - Back up Admin model config and master key (`master.key` / `ROVER_ADMIN_MASTER_KEY`) separately.
+  - For single-node SQLite, back up Gateway `config/routes.overlay.json.state.db` (+ `.fence.json`) and Admin `./rover-logs/rover.db` (stop the process or use SQLite online backup); for MySQL/PostgreSQL, take a DB snapshot.
 - **Pre/post-flight inspection**: run [`roverctl doctor`](ROVERCTL.zh-CN.md) to verify Gateway/Nameserver health, registered plugins, instance isolations, and self-checks in one shot:
 
 ```bash
